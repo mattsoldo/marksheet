@@ -5,7 +5,7 @@
 //! before any result is returned.  This keeps semantic edits, source patches,
 //! and undo data on the same transactional boundary.
 
-use std::{fmt, str};
+use std::{fmt, str, sync::Arc};
 
 use marksheet_calc::{
     formula::{A1Move, FormulaPatch, FormulaRewrite, FormulaRewriteError, rewrite_formula_text},
@@ -271,6 +271,51 @@ impl std::error::Error for EditError {}
 /// Returns [`EditError`] without a partial patch plan if a source precondition,
 /// operation precondition, patch invariant, or final validation fails.
 pub fn execute(source: &[u8], transaction: &EditTransaction) -> Result<EditResult, EditError> {
+    let before = check_transaction(source, transaction)?;
+    let document = parse(source);
+    let workbook = base_workbook(&document, EditErrorKind::InvalidBase)?;
+    plan_and_apply(
+        ParsedBase {
+            source: Arc::new(source.to_vec()),
+            document,
+            workbook,
+        },
+        transaction,
+        before,
+    )
+}
+
+/// A transaction base that the caller has already parsed.
+///
+/// The history layer parses the current source to capture semantic
+/// preconditions before it plans an edit. Handing that parse back leaves one
+/// parse of the base bytes on the edit path instead of two.
+pub(crate) struct ParsedBase {
+    pub(crate) source: Arc<Vec<u8>>,
+    pub(crate) document: ParsedDocument,
+    pub(crate) workbook: Workbook,
+}
+
+/// Executes a transaction against a base the caller already parsed.
+///
+/// # Errors
+///
+/// Returns the same errors as [`execute`], except that a base parse failure is
+/// reported by the caller that performed the parse.
+pub(crate) fn execute_parsed(
+    base: ParsedBase,
+    transaction: &EditTransaction,
+) -> Result<EditResult, EditError> {
+    let before = check_transaction(&base.source, transaction)?;
+    plan_and_apply(base, transaction, before)
+}
+
+/// Checks the preconditions that do not need a parsed base, and returns the
+/// fingerprint of the source they were checked against.
+fn check_transaction(
+    source: &[u8],
+    transaction: &EditTransaction,
+) -> Result<SourceFingerprint, EditError> {
     let before = SourceFingerprint::of(source);
     if let Some(expected) = &transaction.expectations.source
         && !expected.matches(source, before)
@@ -293,32 +338,47 @@ pub fn execute(source: &[u8], transaction: &EditTransaction) -> Result<EditResul
             "MoveBlock cannot be combined with another same-base operation",
         ));
     }
-    let base = ValidDocument::parse(source, EditErrorKind::InvalidBase)?;
+    Ok(before)
+}
+
+fn plan_and_apply(
+    base: ParsedBase,
+    transaction: &EditTransaction,
+    before: SourceFingerprint,
+) -> Result<EditResult, EditError> {
+    let ParsedBase {
+        source,
+        document,
+        workbook,
+    } = base;
+    let base = ValidDocument::validate(document, workbook, EditErrorKind::InvalidBase)?;
     let mut patches = Vec::new();
     for (index, operation) in transaction.operations.iter().enumerate() {
-        plan_operation(source, &base, operation, index, &mut patches)?;
+        plan_operation(&source, &base, operation, index, &mut patches)?;
     }
     patches = normalize_combined_patches(patches)?;
     patches.sort_by_key(patch_order);
-    remove_unchanged_patches(source, &mut patches)?;
+    remove_unchanged_patches(&source, &mut patches)?;
 
-    let patch_set = PatchSet::for_source(source, patches).map_err(|error| patch_error(&error))?;
+    let patch_set = PatchSet::for_shared_source(Arc::clone(&source), patches)
+        .map_err(|error| patch_error(&error))?;
     let (edited, inverse) = patch_set
-        .apply_with_inverse(source)
+        .apply_with_inverse(&source)
         .map_err(|error| patch_error(&error))?;
     let validated = ValidDocument::parse(&edited, EditErrorKind::InvalidResult)?;
     let inverse_transaction = InverseTransaction::from_patch_set(inverse.clone());
+    let after = SourceFingerprint::of(&edited);
 
     Ok(EditResult {
         operations: transaction.operations.clone(),
         patches: patch_set,
         inverse_transaction,
         inverse,
-        source: edited.clone(),
+        source: edited,
         workbook: validated.workbook,
         diagnostics: validated.diagnostics,
         before,
-        after: SourceFingerprint::of(&edited),
+        after,
     })
 }
 
@@ -332,20 +392,16 @@ struct ValidDocument {
 impl ValidDocument {
     fn parse(source: &[u8], error_kind: EditErrorKind) -> Result<Self, EditError> {
         let document = parse(source);
-        if document.has_errors() {
-            return Err(EditError::invalid_document(
-                error_kind,
-                "transaction source is not a valid Marksheet document",
-                document.diagnostics,
-            ));
-        }
-        let Some(workbook) = document.workbook.clone() else {
-            return Err(EditError::invalid_document(
-                error_kind,
-                "transaction source did not produce a complete workbook",
-                document.diagnostics,
-            ));
-        };
+        let workbook = base_workbook(&document, error_kind)?;
+        Self::validate(document, workbook, error_kind)
+    }
+
+    /// Prepares and compiles an already-parsed document and its workbook.
+    fn validate(
+        document: ParsedDocument,
+        workbook: Workbook,
+        error_kind: EditErrorKind,
+    ) -> Result<Self, EditError> {
         let prepared =
             PreparedWorkbook::build(&workbook, PrepareLimits::default()).map_err(|error| {
                 EditError::invalid_document(
@@ -391,6 +447,28 @@ impl ValidDocument {
             diagnostics,
         })
     }
+}
+
+/// Extracts the semantic workbook a parsed document must have produced before
+/// a transaction may be planned against it.
+fn base_workbook(
+    document: &ParsedDocument,
+    error_kind: EditErrorKind,
+) -> Result<Workbook, EditError> {
+    if document.has_errors() {
+        return Err(EditError::invalid_document(
+            error_kind,
+            "transaction source is not a valid Marksheet document",
+            document.diagnostics.clone(),
+        ));
+    }
+    document.workbook.clone().ok_or_else(|| {
+        EditError::invalid_document(
+            error_kind,
+            "transaction source did not produce a complete workbook",
+            document.diagnostics.clone(),
+        )
+    })
 }
 
 fn plan_operation(
