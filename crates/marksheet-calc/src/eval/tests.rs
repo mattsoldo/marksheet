@@ -26,7 +26,13 @@ impl TestContext {
 }
 
 impl EvaluationContext for TestContext {
-    fn resolve(&self, reference: &Reference, _span: ByteSpan) -> Result<ResolvedValue, CellError> {
+    fn resolve(
+        &self,
+        reference: &Reference,
+        _span: ByteSpan,
+        _limits: &EvaluationLimits,
+        _stats: EvaluationStats,
+    ) -> Result<ResolvedValue, ResolveError> {
         match reference {
             Reference::Cell { address, .. } => Ok(self
                 .cells
@@ -67,8 +73,9 @@ impl EvaluationContext for TestContext {
                 .names
                 .get(name.as_str())
                 .cloned()
-                .ok_or(CellError::Name),
-            Reference::Structured(_) => Err(CellError::Reference),
+                .ok_or(CellError::Name)
+                .map_err(ResolveError::Cell),
+            Reference::Structured(_) => Err(ResolveError::Cell(CellError::Reference)),
         }
     }
 }

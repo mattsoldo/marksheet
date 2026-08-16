@@ -10,7 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use marksheet_calc::eval::{
-    CalcValue, EvaluationContext, RectangularRange, ResolvedValue, evaluate_with_defaults,
+    CalcValue, EvaluationContext, EvaluationLimits, EvaluationStats, RectangularRange,
+    ResolveError, ResolvedValue, evaluate_with_defaults,
 };
 use marksheet_calc::formula::{
     A1Reference, Expr, ExprKind, Formula, Literal, ParseLimits, Reference, StructuredReference,
@@ -613,7 +614,13 @@ impl CorpusContext {
 }
 
 impl EvaluationContext for CorpusContext {
-    fn resolve(&self, reference: &Reference, _span: ByteSpan) -> Result<ResolvedValue, CellError> {
+    fn resolve(
+        &self,
+        reference: &Reference,
+        _span: ByteSpan,
+        _limits: &EvaluationLimits,
+        _stats: EvaluationStats,
+    ) -> Result<ResolvedValue, ResolveError> {
         match reference {
             Reference::Cell { sheet, address } => self
                 .value_at(
@@ -622,7 +629,8 @@ impl EvaluationContext for CorpusContext {
                         .map_or(&self.current_sheet, |sheet| sheet.as_str()),
                     address.coordinate,
                 )
-                .map(ResolvedValue::Scalar),
+                .map(ResolvedValue::Scalar)
+                .map_err(ResolveError::Cell),
             Reference::Range(range) => self
                 .resolve_range(
                     range
@@ -632,9 +640,10 @@ impl EvaluationContext for CorpusContext {
                     range.start.coordinate,
                     range.end.coordinate,
                 )
-                .map(ResolvedValue::Range),
-            Reference::Name { .. } => Err(CellError::Name),
-            Reference::Structured(_) => Err(CellError::Reference),
+                .map(ResolvedValue::Range)
+                .map_err(ResolveError::Cell),
+            Reference::Name { .. } => Err(ResolveError::Cell(CellError::Name)),
+            Reference::Structured(_) => Err(ResolveError::Cell(CellError::Reference)),
         }
     }
 }

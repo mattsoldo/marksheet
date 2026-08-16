@@ -146,6 +146,16 @@ pub enum FormulaRewriteError {
     /// Internal span planning found an impossible overlapping edit. Exposing
     /// this distinctly prevents an editor from accepting a partial rewrite.
     OverlappingPatches { first: ByteSpan, second: ByteSpan },
+    /// The lexer's cell tokens inside a reference span did not pair up
+    /// one-to-one with the parser's A1 endpoints for that reference. This
+    /// should be unreachable for source that parsed successfully; exposing it
+    /// as a hard error prevents a parser/lexer disagreement from silently
+    /// rewriting only some of a reference's endpoints.
+    CellTokenMismatch {
+        span: ByteSpan,
+        expected: usize,
+        actual: usize,
+    },
     /// The patch result did not parse. This is defensive: plans are built from
     /// parsed tokens, but the final check makes rewrites transactional.
     InvalidOutput(FormulaError),
@@ -200,6 +210,15 @@ impl fmt::Display for FormulaRewriteError {
                 formatter,
                 "formula rewrite patches overlap at bytes {}..{} and {}..{}",
                 first.start, first.end, second.start, second.end
+            ),
+            Self::CellTokenMismatch {
+                span,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "formula rewrite found {actual} lexed cell token(s) but {expected} parsed A1 endpoint(s) in the reference at bytes {}..{}",
+                span.start, span.end
             ),
             Self::InvalidOutput(error) => write!(
                 formatter,
@@ -550,7 +569,16 @@ fn rewrite_a1s(
             _ => None,
         })
         .collect::<Vec<_>>();
-    debug_assert_eq!(cells.len(), addresses.len());
+    if cells.len() != addresses.len() {
+        // The parser and lexer must agree on how many cell tokens a
+        // reference span contains. A release build must not fall through to
+        // `zip`, which would silently rewrite only a prefix of the endpoints.
+        return Err(FormulaRewriteError::CellTokenMismatch {
+            span: reference_span,
+            expected: addresses.len(),
+            actual: cells.len(),
+        });
+    }
     let adjusted = addresses
         .iter()
         .map(|address| transform_a1(address, reference_sheet, transform))
@@ -1092,6 +1120,53 @@ mod tests {
         assert!(matches!(
             error,
             FormulaRewriteError::InvalidMoveGeometry { .. }
+        ));
+    }
+
+    /// A genuinely parsed formula can never produce a lexer/parser cell-token
+    /// disagreement, so this internal invariant guard is exercised directly
+    /// rather than through `rewrite_formula_text`.
+    #[test]
+    fn rewrite_a1s_rejects_a_lexer_parser_token_count_mismatch() {
+        let source = "=A1";
+        let tokens = lex(source).expect("lex");
+        let reference_span = ByteSpan { start: 1, end: 3 };
+        let addresses = [
+            A1Reference {
+                coordinate: Coordinate::parse("A1").expect("A1"),
+                column_absolute: false,
+                row_absolute: false,
+            },
+            A1Reference {
+                coordinate: Coordinate::parse("B2").expect("B2"),
+                column_absolute: false,
+                row_absolute: false,
+            },
+        ];
+        let transform = A1Transform::Copy(CopyOffset::between(
+            Coordinate::parse("A1").expect("A1"),
+            Coordinate::parse("A1").expect("A1"),
+        ));
+        let mut patches = PatchSet::default();
+
+        let error = rewrite_a1s(
+            source,
+            reference_span,
+            &addresses,
+            None,
+            &transform,
+            &tokens,
+            &mut patches,
+        )
+        .expect_err("two addresses claimed against a span with only one lexed cell token");
+
+        assert!(matches!(
+            error,
+            FormulaRewriteError::CellTokenMismatch {
+                span,
+                expected: 2,
+                actual: 1,
+            } if span == reference_span
         ));
     }
 }
