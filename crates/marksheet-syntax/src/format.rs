@@ -131,9 +131,31 @@ fn format_arguments(name: &str, arguments: &str) -> String {
         "row" => format_geometry(arguments, canonical_row_range),
         _ => split_space_tokens(arguments)
             .into_iter()
-            .map(canonical_token)
+            .enumerate()
+            .map(|(index, token)| {
+                if holds_identifier(name, index) {
+                    token.to_owned()
+                } else {
+                    canonical_token(token)
+                }
+            })
             .collect::<Vec<_>>()
             .join(" "),
+    }
+}
+
+/// Reports whether an argument position holds a stable identifier rather than
+/// a cell target.
+///
+/// `canonical_target` rewrites A1-shaped text to its upper-case spelling, which
+/// is correct for anchors and references but would rewrite identifiers such as
+/// `q1` or `data1` into spellings the `[a-z][a-z0-9_]*` identifier grammar
+/// rejects, turning a valid workbook into an invalid one.
+fn holds_identifier(directive: &str, index: usize) -> bool {
+    match directive {
+        "sheet" | "table" | "style" => index == 0,
+        "apply" => index > 0,
+        _ => false,
     }
 }
 
@@ -355,6 +377,33 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&formatted)
         );
+    }
+
+    #[test]
+    fn a1_shaped_identifiers_survive_canonical_formatting() {
+        let source = b"#!marksheet 0.1\n@style h2 bold=true\n\n@sheet q1 \"Q1\"\n@table data1 A1 csv\nItem,Total\nRent,5\n@end\n@apply data1[Total] h2\n";
+
+        let formatted = canonical(source);
+        let text = String::from_utf8(formatted).expect("canonical output is UTF-8");
+
+        assert!(text.contains("@sheet q1 \"Q1\"\n"), "{text}");
+        assert!(text.contains("@table data1 A1 csv\n"), "{text}");
+        assert!(text.contains("@style h2 bold=true\n"), "{text}");
+        assert!(text.contains("@apply data1[Total] h2\n"), "{text}");
+        assert!(
+            !parse(text.as_bytes()).has_errors(),
+            "canonical formatting must not invalidate a valid workbook: {text}"
+        );
+    }
+
+    #[test]
+    fn block_anchors_are_still_canonicalized_beside_identifiers() {
+        let source = b"#!marksheet 0.1\n@sheet q1 \"Q1\"\n@table data1 b2 csv\nItem\nRent\n@end\n";
+
+        let formatted = canonical(source);
+        let text = String::from_utf8(formatted).expect("canonical output is UTF-8");
+
+        assert!(text.contains("@table data1 B2 csv\n"), "{text}");
     }
 
     #[test]
