@@ -15,6 +15,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 MARKSHEET = os.environ.get("MARKSHEET_BIN", str(ROOT / "target/debug/marksheet"))
+MAX_LIVE_RESULT_AGE = datetime.timedelta(days=90)
 
 
 class Server:
@@ -87,21 +88,45 @@ def validate_manifest() -> tuple[dict[str, Any], list[dict[str, Any]]]:
     assert all(Path(name).name == name and name.endswith(".ms") for name in referenced)
     assert referenced == {path.name for path in HERE.glob("*.ms")}
     assert all((HERE / name).is_file() for name in referenced)
+    validate_live_record(manifest)
+    return manifest, tasks
+
+
+def validate_live_record(manifest: dict[str, Any]) -> None:
+    """Check that the live acceptance record is well formed and current.
+
+    This deliberately does not assert the recorded verdict. `live.py` runs
+    hosted models against real credentials, so its result is evidence rather
+    than a hermetic test outcome; asserting `passed` would make an honest
+    failed run impossible to commit and would turn the record into a constant
+    that cannot report bad news.
+    """
     live = read_json(HERE / "live-results.json")
     assert set(live) == {"version", "verified_at", "corpus", "results"}
     assert live["version"] == "marksheet-live-harness@1"
     assert live["corpus"] == manifest["version"]
-    assert datetime.date.fromisoformat(live["verified_at"]) <= datetime.date.today()
+    verified_at = datetime.date.fromisoformat(live["verified_at"])
+    age = datetime.date.today() - verified_at
+    assert datetime.timedelta() <= age <= MAX_LIVE_RESULT_AGE, (
+        f"live results dated {verified_at} are not within the last "
+        f"{MAX_LIVE_RESULT_AGE.days} days; rerun live.py --record "
+        f"tests/harness/live-results.json"
+    )
     assert [result["harness"] for result in live["results"]] == manifest["harnesses"]
     assert all(
         set(result) == {"harness", "client", "tasks", "passed"}
         and result["tasks"] == 7
-        and result["passed"] is True
+        and isinstance(result["passed"], bool)
         and isinstance(result["client"], str)
         and result["client"]
         for result in live["results"]
     )
-    return manifest, tasks
+    for result in live["results"]:
+        verdict = "passed" if result["passed"] else "FAILED"
+        print(
+            f"live record {verified_at}: {result['harness']} {verdict}"
+            f" ({result['client']})"
+        )
 
 
 def validate_harness(name: str) -> dict[str, Any]:

@@ -16,6 +16,12 @@ run the same acceptance criteria through authenticated Codex and Claude Code
 clients; results are judged from the produced files and CLI semantics rather
 than prompt snapshots.
 
+`live-results.json` records the most recent live run. `run.py` checks that the
+record is well formed, matches the current corpus version, and was recorded
+within 90 days, and it prints each recorded verdict. It deliberately does not
+assert that the run passed: the record is release evidence rather than a
+hermetic test outcome, so a failed live run must remain committable.
+
 Run it after building the CLI:
 
 ```sh
