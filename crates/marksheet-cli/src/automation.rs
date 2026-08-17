@@ -268,6 +268,20 @@ fn apply_format(
             "formatted source cannot fit in the bounded exact-patch response",
         );
     }
+    // The base workbook already parsed and validated cleanly to reach this
+    // point, so an invalid canonical result is a formatter defect rather than
+    // an authoring problem. Unlike a non-idempotent append, formatting can be
+    // retried safely, so refuse the rewrite instead of committing it and
+    // reporting validity this envelope never checked.
+    let applied_diagnostics = if would_change {
+        let (formatted_diagnostics, complete) = revalidate(formatted);
+        if status(&formatted_diagnostics, complete) != "ok" {
+            return print_format_regression(source, formatted, &formatted_diagnostics);
+        }
+        formatted_diagnostics
+    } else {
+        diagnostics.to_vec()
+    };
     if would_change && !commands::replace_atomically_if_current(path, formatted, source)? {
         let after = match commands::read_source_bounded(path, MAX_AUTOMATION_SOURCE_BYTES)? {
             Some(current) => SourceVersion::new(&current),
@@ -302,7 +316,7 @@ fn apply_format(
         check_only: false,
         changed: would_change,
         would_change,
-        valid: !diagnostics
+        valid: !applied_diagnostics
             .iter()
             .any(|diagnostic| diagnostic.severity == Severity::Error),
         before: SourceVersion::new(source),
@@ -317,11 +331,54 @@ fn apply_format(
         } else {
             Vec::new()
         },
-        diagnostics: json_diagnostics(formatted, diagnostics),
+        // `formatted` is the source these diagnostics were derived from, and
+        // when nothing changed it is byte-identical to `source`, so spans and
+        // line index always describe the same bytes.
+        diagnostics: json_diagnostics(formatted, &applied_diagnostics),
         error: None,
     };
     print_json(&output)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Reparses candidate source through the same pipeline that admitted the base
+/// workbook, so a mutating command can report the state it actually produced.
+fn revalidate(source: &[u8]) -> (Vec<Diagnostic>, bool) {
+    let document = commands::parse_with_extensions(source);
+    let mut diagnostics = document.diagnostics.clone();
+    if let Some(workbook) = document.parsed.workbook.as_ref() {
+        diagnostics.extend(commands::validate_formulas(workbook));
+    }
+    commands::sort_and_deduplicate_diagnostics(&mut diagnostics);
+    (diagnostics, document.capabilities_complete)
+}
+
+fn print_format_regression(
+    source: &[u8],
+    formatted: &[u8],
+    diagnostics: &[Diagnostic],
+) -> Result<ExitCode, commands::CliError> {
+    let before = SourceVersion::new(source);
+    let output = FormatOutput {
+        version: "marksheet-format@1",
+        profile: "portable-a1@1",
+        status: "invalid",
+        check_only: false,
+        changed: false,
+        would_change: true,
+        valid: false,
+        after: before.clone(),
+        before,
+        proposed: Some(SourceVersion::new(formatted)),
+        patches: Vec::new(),
+        diagnostics: json_diagnostics(formatted, diagnostics),
+        error: Some(AutomationError {
+            kind: "invalid_result",
+            message: "canonical formatting would produce an invalid workbook; no write performed",
+        }),
+    };
+    print_json(&output)?;
+    Ok(ExitCode::from(1))
 }
 
 fn get_cells(

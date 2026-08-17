@@ -1401,10 +1401,11 @@ reported difference exits 1, and an operational I/O or serialization failure
 exits 2. An exit-1 command that promises structured output MUST still emit one
 complete envelope and MUST NOT emit a partial JSON document.
 
-`marksheet-check@1`, `marksheet-inspect@1`, `marksheet-get@1`, and
-`marksheet-edit@1` identify the initial validation, inspection, query, and
-focused-edit envelopes. Each contains `version`, `profile`, `status`, and
-ordered diagnostics where applicable. Source fingerprints exposed to browser
+`marksheet-check@1`, `marksheet-inspect@1`, `marksheet-get@1`,
+`marksheet-edit@1`, and `marksheet-format@1` identify the initial validation,
+inspection, query, focused-edit, and canonical-formatting envelopes. Each
+contains `version`, `profile`, `status`, and ordered diagnostics where
+applicable. Source fingerprints exposed to browser
 or JSON-number consumers encode the 64-bit hash as lowercase hexadecimal text,
 not a potentially lossy JavaScript number.
 
@@ -1429,6 +1430,14 @@ uses `status:"committed_invalid"`, `changed:true`, `valid:false`, includes the
 post-edit diagnostics, and exits 1. A tool adapter MUST preserve that committed
 state explicitly rather than label it as a refusal, because retrying a
 non-idempotent append could duplicate data.
+
+Canonical formatting is admission-checked on its own result. A formatting
+envelope MUST NOT report validity it did not verify: because the base workbook
+already validated and formatting is idempotent, a canonical result that no
+longer validates is a host defect rather than an authoring outcome, so the host
+MUST report `status:"invalid"` with `changed:false` and perform no write rather
+than replace a valid workbook. Diagnostics in a mutating envelope are reported
+against the bytes the command produced.
 
 The optional `marksheet-tools@1` local server exposes `check`, `inspect`,
 `get`, `set`, `append_table_row`, `calculate`, `format`, `convert`, and
