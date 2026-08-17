@@ -268,17 +268,17 @@ fn apply_format(
             "formatted source cannot fit in the bounded exact-patch response",
         );
     }
-    // The base workbook already parsed and validated cleanly to reach this
-    // point, so an invalid canonical result is a formatter defect rather than
-    // an authoring problem. Unlike a non-idempotent append, formatting can be
-    // retried safely, so refuse the rewrite instead of committing it and
-    // reporting validity this envelope never checked.
+    // Formatting must preserve admissibility: the canonical result has to pass
+    // the same gate the base source passed to reach this point. Failing that is
+    // a formatter defect rather than an authoring problem, and unlike a
+    // non-idempotent append it can be retried safely, so refuse the rewrite
+    // instead of committing it and reporting validity never checked.
     let applied_diagnostics = if would_change {
-        let (formatted_diagnostics, complete) = revalidate(formatted);
-        if status(&formatted_diagnostics, complete) != "ok" {
-            return print_format_regression(source, formatted, &formatted_diagnostics);
+        let revalidated = revalidate(formatted);
+        if !revalidated.admissible {
+            return print_format_regression(source, formatted, &revalidated.diagnostics);
         }
-        formatted_diagnostics
+        revalidated.diagnostics
     } else {
         diagnostics.to_vec()
     };
@@ -341,16 +341,40 @@ fn apply_format(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Reparses candidate source through the same pipeline that admitted the base
+/// Candidate source reparsed through the pipeline that admitted the base
 /// workbook, so a mutating command can report the state it actually produced.
-fn revalidate(source: &[u8]) -> (Vec<Diagnostic>, bool) {
+struct Revalidated {
+    /// Whether the source would pass the same admission gate the base source
+    /// passed: parseable, capability-complete, and free of formula errors.
+    admissible: bool,
+    diagnostics: Vec<Diagnostic>,
+}
+
+/// Rechecks candidate source against the admission gate exactly.
+///
+/// Trusted extension diagnostics are deliberately excluded, because admission
+/// excludes them too. A failed assertion is an authoring outcome that
+/// formatting neither causes nor repairs, so treating it as a formatter defect
+/// would refuse to format a workbook that was already failing that assertion
+/// before and after the rewrite.
+fn revalidate(source: &[u8]) -> Revalidated {
     let document = commands::parse_with_extensions(source);
     let mut diagnostics = document.diagnostics.clone();
+    let mut formula_errors = false;
     if let Some(workbook) = document.parsed.workbook.as_ref() {
-        diagnostics.extend(commands::validate_formulas(workbook));
+        let formula_diagnostics = commands::validate_formulas(workbook);
+        formula_errors = formula_diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error);
+        diagnostics.extend(formula_diagnostics);
     }
     commands::sort_and_deduplicate_diagnostics(&mut diagnostics);
-    (diagnostics, document.capabilities_complete)
+    Revalidated {
+        admissible: !document.parsed.has_errors()
+            && document.capabilities_complete
+            && !formula_errors,
+        diagnostics,
+    }
 }
 
 fn print_format_regression(

@@ -63,7 +63,17 @@ def read_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def validate_manifest() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def utc_today() -> datetime.date:
+    """Both the recorder and this check must use one clock, not one function.
+
+    `live.py` may record from any local timezone while CI validates in UTC, so
+    a naive `date.today()` on both sides can differ by a day and reject a
+    record made minutes earlier.
+    """
+    return datetime.datetime.now(datetime.timezone.utc).date()
+
+
+def validate_manifest() -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     manifest = read_json(HERE / "manifest.json")
     assert manifest["version"] == "marksheet-harness-corpus@1"
     assert manifest["harnesses"] == ["codex", "claude-code"]
@@ -88,11 +98,10 @@ def validate_manifest() -> tuple[dict[str, Any], list[dict[str, Any]]]:
     assert all(Path(name).name == name and name.endswith(".ms") for name in referenced)
     assert referenced == {path.name for path in HERE.glob("*.ms")}
     assert all((HERE / name).is_file() for name in referenced)
-    validate_live_record(manifest)
-    return manifest, tasks
+    return manifest, tasks, validate_live_record(manifest)
 
 
-def validate_live_record(manifest: dict[str, Any]) -> None:
+def validate_live_record(manifest: dict[str, Any]) -> dict[str, Any]:
     """Check that the live acceptance record is well formed and current.
 
     This deliberately does not assert the recorded verdict. `live.py` runs
@@ -106,9 +115,13 @@ def validate_live_record(manifest: dict[str, Any]) -> None:
     assert live["version"] == "marksheet-live-harness@1"
     assert live["corpus"] == manifest["version"]
     verified_at = datetime.date.fromisoformat(live["verified_at"])
-    age = datetime.date.today() - verified_at
-    assert datetime.timedelta() <= age <= MAX_LIVE_RESULT_AGE, (
-        f"live results dated {verified_at} are not within the last "
+    age = utc_today() - verified_at
+    assert age >= datetime.timedelta(), (
+        f"live results dated {verified_at} are in the future relative to UTC "
+        f"today; check the clock on the machine that recorded them"
+    )
+    assert age <= MAX_LIVE_RESULT_AGE, (
+        f"live results dated {verified_at} are older than "
         f"{MAX_LIVE_RESULT_AGE.days} days; rerun live.py --record "
         f"tests/harness/live-results.json"
     )
@@ -121,12 +134,15 @@ def validate_live_record(manifest: dict[str, Any]) -> None:
         and result["client"]
         for result in live["results"]
     )
+    return live
+
+
+def report_live_record(live: dict[str, Any]) -> None:
+    """Surface the recorded verdicts last, so a failure is the closing word."""
+    print(f"live acceptance record {live['verified_at']} (evidence, not a CI verdict):")
     for result in live["results"]:
         verdict = "passed" if result["passed"] else "FAILED"
-        print(
-            f"live record {verified_at}: {result['harness']} {verdict}"
-            f" ({result['client']})"
-        )
+        print(f"  {result['harness']}: {verdict} ({result['client']})")
 
 
 def validate_harness(name: str) -> dict[str, Any]:
@@ -292,10 +308,11 @@ def run_harness(name: str, tasks: list[dict[str, Any]]) -> None:
 
 
 def main() -> int:
-    manifest, tasks = validate_manifest()
+    manifest, tasks, live = validate_manifest()
     for harness in manifest["harnesses"]:
         run_harness(harness, tasks)
         print(f"{harness}: 7 tasks passed")
+    report_live_record(live)
     return 0
 
 

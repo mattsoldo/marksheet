@@ -1432,12 +1432,16 @@ state explicitly rather than label it as a refusal, because retrying a
 non-idempotent append could duplicate data.
 
 Canonical formatting is admission-checked on its own result. A formatting
-envelope MUST NOT report validity it did not verify: because the base workbook
-already validated and formatting is idempotent, a canonical result that no
-longer validates is a host defect rather than an authoring outcome, so the host
-MUST report `status:"invalid"` with `changed:false` and perform no write rather
-than replace a valid workbook. Diagnostics in a mutating envelope are reported
-against the bytes the command produced.
+envelope MUST NOT report validity it did not verify: the canonical result MUST
+pass the same admission gate its input passed, and a host that cannot produce
+an admissible canonical result MUST report `status:"invalid"` with
+`changed:false` and perform no write rather than replace an admissible
+workbook. Admission covers parse validity, capability completeness, and formula
+validity. Trusted extension assertions are outside it, because a failed
+assertion holds identically before and after a rewrite and is therefore an
+authoring outcome rather than a formatting defect; formatting such a workbook
+succeeds and continues to report `valid:false`. Diagnostics in a mutating
+envelope are reported against the bytes the command produced.
 
 The optional `marksheet-tools@1` local server exposes `check`, `inspect`,
 `get`, `set`, `append_table_row`, `calculate`, `format`, `convert`, and

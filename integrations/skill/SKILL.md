@@ -64,7 +64,8 @@ calculation, or a safe edit of existing source.
   A cell can be both: a blank field inside a column owned by an `@fill` reports
   `source:"authored"` from `get` but is still refused, because the fill owns its
   value. Treat a non-null `virtual_formula` as not settable whatever `source`
-  says, and edit the `@fill` instead.
+  says; to change it, edit the `@fill` directive in source and re-run
+  `marksheet check`. No command edits directives.
 - Preserve comments, blank lines, directive order, quoted CSV spelling, and
   opaque extension payloads. Do not run `fmt` merely to tidy an unrelated edit.
 - Use a leading apostrophe for text that would otherwise parse as a number,

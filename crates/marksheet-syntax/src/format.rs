@@ -134,7 +134,7 @@ fn format_arguments(name: &str, arguments: &str) -> String {
             .enumerate()
             .map(|(index, token)| {
                 if holds_identifier(name, index) {
-                    token.to_owned()
+                    canonical_identifier(token)
                 } else {
                     canonical_token(token)
                 }
@@ -156,6 +156,19 @@ fn holds_identifier(directive: &str, index: usize) -> bool {
         "sheet" | "table" | "style" => index == 0,
         "apply" => index > 0,
         _ => false,
+    }
+}
+
+/// Canonicalizes a token that holds a stable identifier.
+///
+/// A quoted spelling is still re-serialized so that `fmt --check` remains a
+/// meaningful canonical-form guard, but the token is never passed to
+/// `canonical_target`.
+fn canonical_identifier(token: &str) -> String {
+    if token.starts_with('"') {
+        requote(token)
+    } else {
+        token.to_owned()
     }
 }
 
@@ -216,12 +229,17 @@ fn canonical_token(token: &str) -> String {
         return format!("{key}={}", canonical_property_value(value));
     }
     if token.starts_with('"') {
-        return serde_json::from_str::<String>(token)
-            .ok()
-            .and_then(|value| serde_json::to_string(&value).ok())
-            .unwrap_or_else(|| token.to_owned());
+        return requote(token);
     }
     canonical_target(token)
+}
+
+/// Re-serializes a JSON string token into its canonical escape spelling.
+fn requote(token: &str) -> String {
+    serde_json::from_str::<String>(token)
+        .ok()
+        .and_then(|value| serde_json::to_string(&value).ok())
+        .unwrap_or_else(|| token.to_owned())
 }
 
 fn canonical_property_value(value: &str) -> String {
@@ -394,6 +412,21 @@ mod tests {
             !parse(text.as_bytes()).has_errors(),
             "canonical formatting must not invalidate a valid workbook: {text}"
         );
+    }
+
+    #[test]
+    fn quoted_identifiers_keep_their_canonical_escape_spelling() {
+        let source =
+            b"#!marksheet 0.1\n@sheet \"\\u0071\\u0031\" \"Q1\"\n@block A1 csv\nValue\n5\n@end\n";
+
+        let formatted = canonical(source);
+        let text = String::from_utf8(formatted).expect("canonical output is UTF-8");
+
+        // Skipping `canonical_target` for identifiers must not also skip JSON
+        // re-serialization, or two spellings of one identifier both pass
+        // `fmt --check`.
+        assert!(text.contains("@sheet \"q1\" \"Q1\"\n"), "{text}");
+        assert!(!parse(text.as_bytes()).has_errors(), "{text}");
     }
 
     #[test]
