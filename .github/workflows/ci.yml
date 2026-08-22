@@ -141,6 +141,9 @@ jobs:
       - name: Validate formula fixtures
         run: bash tests/formula/validate.sh
 
+      - name: Run independent Python formula oracle
+        run: bash tests/differential/validate.sh
+
       - name: Validate edit fixtures
         run: bash tests/edit/validate.sh
 
