@@ -2064,6 +2064,12 @@ fn apply_number_format(
                     Some(currency) => {
                         style.number = Some(NumberFormat::Currency);
                         style.currency = Some(currency);
+                        // Unlike a Marksheet-authored `Currency` style, which
+                        // defaults to two decimal places when omitted, an XLSX
+                        // number format spells its precision explicitly. Keep
+                        // zero as an explicit value so `#,##0` cannot become
+                        // `#,##0.00` after an XLSX -> Marksheet -> XLSX cycle.
+                        style.decimals = Some(fraction_digits(&significant));
                     }
                     None => style.number = Some(NumberFormat::Decimal),
                 }
@@ -2083,7 +2089,7 @@ fn apply_number_format(
             // it: the ONS inflation tables carry a 21-decimal format. A code
             // with no fraction part keeps the digit count derived above, so an
             // explicit zero-decimal format still re-imports exactly.
-            if let Some((_, fraction)) = lowercase.split_once('.') {
+            if let Some((_, fraction)) = significant.split_once('.') {
                 let declared = fraction
                     .chars()
                     .take_while(|character| *character == '0')
@@ -5197,6 +5203,32 @@ mod tests {
     }
 
     #[test]
+    fn currency_formats_keep_their_explicit_decimal_precision() {
+        for (format, decimals) in [
+            ("[$£-809]#,##0", 0),
+            ("[$£-809]#,##0.00", 2),
+            ("[$£-809]\"v1.0 \"#,##0", 0),
+        ] {
+            let mut style = StyleProperties::default();
+            apply_number_format(&mut style, 201, Some(&format.to_owned()), &mut false);
+
+            assert_eq!(style.number, Some(NumberFormat::Currency), "{format}");
+            assert_eq!(style.currency.as_deref(), Some("GBP"), "{format}");
+            assert_eq!(style.decimals, Some(decimals), "{format}");
+        }
+
+        let authored_without_precision = StyleProperties {
+            number: Some(NumberFormat::Currency),
+            currency: Some("GBP".to_owned()),
+            ..StyleProperties::default()
+        };
+        assert_eq!(
+            crate::xlsx::export::custom_number_format_code(&authored_without_precision).as_deref(),
+            Some("[$-GBP]#,##0.00")
+        );
+    }
+
+    #[test]
     fn locale_only_date_format_is_not_mistaken_for_currency() {
         let mut style = StyleProperties::default();
         apply_number_format(
@@ -8012,6 +8044,41 @@ mod tests {
                     reference: Some("cellXfs[0]".to_owned()),
                 })
         }));
+    }
+
+    #[test]
+    fn imported_currency_precision_survives_xlsx_round_trip() {
+        for (format, decimals) in [("[$£-809]#,##0", 0), ("[$£-809]#,##0.00", 2)] {
+            let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+            let styles = package_text(&exported.value, "xl/styles.xml")
+                .replacen(
+                    "<fonts count=\"1\">",
+                    &format!(
+                        "<numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"{format}\"/></numFmts><fonts count=\"1\">"
+                    ),
+                    1,
+                )
+                .replacen(
+                    "<cellXfs count=\"1\"><xf numFmtId=\"0\"",
+                    "<cellXfs count=\"1\"><xf numFmtId=\"164\"",
+                    1,
+                );
+            let bytes = rewrite_package(&exported.value, &[("xl/styles.xml", &styles)], &[]);
+            let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+
+            let properties = &imported.value.styles[0].properties;
+            assert_eq!(properties.number, Some(NumberFormat::Currency), "{format}");
+            assert_eq!(properties.currency.as_deref(), Some("GBP"), "{format}");
+            assert_eq!(properties.decimals, Some(decimals), "{format}");
+
+            let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+            let reimported = import_xlsx(&reexported.value, ConversionLimits::default()).unwrap();
+            assert_eq!(
+                reimported.value.styles[0].properties.decimals,
+                Some(decimals),
+                "{format}"
+            );
+        }
     }
 
     #[test]
