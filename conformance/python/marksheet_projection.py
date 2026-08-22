@@ -60,7 +60,6 @@ RANGE = re.compile(r"^([A-Za-z]+[1-9][0-9]*)(?::([A-Za-z]+[1-9][0-9]*))?$")
 SHEET_TARGET = re.compile(
     r"^([a-z][a-z0-9_]*)!([A-Za-z]+[1-9][0-9]*)(?::([A-Za-z]+[1-9][0-9]*))?$"
 )
-TABLE_TARGET = re.compile(r"^([a-z][a-z0-9_]*)\[([^\]]+)\]$")
 ERROR_TOKENS = {"#DIV/0!", "#N/A", "#NAME?", "#NUM!", "#REF!", "#VALUE!", "#CIRC!"}
 ISO_4217_SNAPSHOT = (
     Path(__file__).resolve().parents[2]
@@ -80,6 +79,36 @@ def is_iso_4217_currency_code(code: str) -> bool:
     """Return whether the frozen SIX snapshot accepts this source spelling."""
 
     return code in ISO_4217_CURRENCY_CODES
+
+
+def parse_table_target(value: str) -> tuple[str, str] | None:
+    """Decode a structured table target, including doubled closing brackets.
+
+    The outer closing bracket is not part of the header. Any closing bracket
+    remaining in the header must be escaped as ``]]``, matching the core
+    parser's bracket-target grammar.
+    """
+
+    table_id, separator, tail = value.partition("[")
+    if not separator or not IDENTIFIER.fullmatch(table_id) or not tail.endswith("]"):
+        return None
+    encoded_header = tail[:-1]
+    if not encoded_header:
+        return None
+
+    header: list[str] = []
+    index = 0
+    while index < len(encoded_header):
+        character = encoded_header[index]
+        if character != "]":
+            header.append(character)
+            index += 1
+            continue
+        if index + 1 >= len(encoded_header) or encoded_header[index + 1] != "]":
+            return None
+        header.append("]")
+        index += 2
+    return table_id, "".join(header)
 
 
 @dataclass(frozen=True)
@@ -1579,15 +1608,15 @@ class MarksheetProjection:
         for name in self.workbook["names"]:
             target = name["target"]
             match = SHEET_TARGET.fullmatch(target)
-            table = TABLE_TARGET.fullmatch(target)
+            table = parse_table_target(target)
             resolved = True
             if match:
                 if match.group(1) not in self._sheet_ids:
                     self.diagnostics.append(Diagnostic("MS2101", "error", *name["span"]))
                     resolved = False
             elif table:
-                current = self._table_ids.get(table.group(1))
-                if current is None or not self._table_has_header(current, table.group(2)):
+                current = self._table_ids.get(table[0])
+                if current is None or not self._table_has_header(current, table[1]):
                     self.diagnostics.append(Diagnostic("MS2101", "error", *name["span"]))
                     resolved = False
             else:
@@ -1619,8 +1648,12 @@ class MarksheetProjection:
     def _target_resolves(self, target: str) -> bool:
         if parse_range(target) is not None:
             return True
-        match = TABLE_TARGET.fullmatch(target)
-        return match is not None and match.group(1) in self._table_ids and self._table_has_header(self._table_ids[match.group(1)], match.group(2))
+        table = parse_table_target(target)
+        return (
+            table is not None
+            and table[0] in self._table_ids
+            and self._table_has_header(self._table_ids[table[0]], table[1])
+        )
 
     def _fill_cells(self, sheet: dict[str, Any], target: str) -> list[dict[str, Any]] | None:
         """Resolve a fill target only when one prior source footprint owns it.
@@ -1630,9 +1663,9 @@ class MarksheetProjection:
         section 14 and keeps this consumer independent from formula evaluation.
         """
 
-        table_target = TABLE_TARGET.fullmatch(target)
+        table_target = parse_table_target(target)
         if table_target:
-            table_id, header = table_target.groups()
+            table_id, header = table_target
             for item in sheet["items"]:
                 if item.get("kind") != "table" or item.get("id") != table_id:
                     continue

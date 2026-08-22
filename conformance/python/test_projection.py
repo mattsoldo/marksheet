@@ -326,6 +326,35 @@ class ByteLevelTests(unittest.TestCase):
         self.assertEqual(sheet_items[1]["formula"], "=\t1")
         self.assertEqual(sheet_items[2]["target"], "costs[Unit\tCost]")
 
+    def test_escaped_closing_bracket_targets_match_core_resolution(self) -> None:
+        data = (
+            b"#!marksheet 0.1\n@style bold bold=true\n"
+            b"@name selected = costs[A]]B]\n"
+            b'@sheet s "S"\n@table costs A1 csv\nA]B\n\n@end\n'
+            b"@fill costs[A]]B] =1\n@apply costs[A]]B] bold\n"
+        )
+        projection = project_bytes(data)
+
+        self.assertEqual(projection["diagnostics"], [], dump_projection(projection))
+        self.assertEqual(projection["workbook"]["names"][0]["target"], "costs[A]]B]")
+        items = projection["workbook"]["sheets"][0]["items"]
+        self.assertEqual(items[1]["target"], "costs[A]]B]")
+        self.assertEqual(items[2]["target"], "costs[A]]B]")
+
+    def test_unescaped_closing_brackets_remain_invalid_targets(self) -> None:
+        cases = {
+            b"@name selected = costs[A]B]\n": "MS2101",
+            b"@fill costs[A]B] =1\n": "MS2102",
+        }
+        for directive, code in cases.items():
+            with self.subTest(directive=directive):
+                if directive.startswith(b"@name"):
+                    data = directive + b'@sheet s "S"\n@table costs A1 csv\nA]B\n\n@end\n'
+                else:
+                    data = b'@sheet s "S"\n@table costs A1 csv\nA]B\n\n@end\n' + directive
+                projection = project_bytes(b"#!marksheet 0.1\n" + data)
+                self.assertEqual(codes(projection), [code], dump_projection(projection))
+
     def test_name_target_trailing_tab_is_structural(self) -> None:
         projection = project_bytes(
             b'#!marksheet 0.1\n@name selected = s!A1\t\n@sheet s "S"\n'
