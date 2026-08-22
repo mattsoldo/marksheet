@@ -305,12 +305,14 @@ class AlignedGridTests(unittest.TestCase):
         ])
 
     def test_unqualified_bar_is_data_and_json_bar_is_not_a_delimiter(self) -> None:
-        unqualified = project_bytes("a│b\n".encode())
-        self.assertEqual(unqualified["diagnostics"], [])
-        self.assertEqual(
-            unqualified["workbook"]["sheets"][0]["items"][0]["rows"][0][0]["value"],
-            {"kind": "text", "value": "a│b"},
-        )
+        for value in ("a│b", "a│ b", "a │b"):
+            with self.subTest(value=value):
+                unqualified = project_bytes(f"{value}\n".encode())
+                self.assertEqual(unqualified["diagnostics"], [])
+                self.assertEqual(
+                    unqualified["workbook"]["sheets"][0]["items"][0]["rows"][0][0]["value"],
+                    {"kind": "text", "value": value},
+                )
 
         quoted_data = '"a │ b"\n'.encode()
         quoted = project_bytes(quoted_data)

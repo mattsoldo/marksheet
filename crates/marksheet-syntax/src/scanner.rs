@@ -116,7 +116,18 @@ fn is_aligned_grid_document(source: &[u8]) -> bool {
         return false;
     }
     let line = physical_line(source, start);
-    !aligned_delimiters(source, line.content).is_empty()
+    has_aligned_delimiter(source, line.content)
+}
+
+/// Tests only the first structural boundary without retaining every boundary
+/// in a potentially huge first row. Full parsing collects delimiters only
+/// after configured input and line limits have admitted the document.
+fn has_aligned_delimiter(source: &[u8], content: Span) -> bool {
+    match valid_aligned_json_cell(source, content.start, content.end) {
+        Some(AlignedJsonCellEnd::RowEdge) => false,
+        Some(AlignedJsonCellEnd::Delimiter(_)) => true,
+        None => first_qualified_aligned_delimiter(source, content.start, content).is_some(),
+    }
 }
 
 fn empty_scan(source: &[u8], source_form: SourceForm) -> ScanResult {

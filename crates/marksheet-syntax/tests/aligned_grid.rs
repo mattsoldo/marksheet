@@ -22,8 +22,10 @@ fn detection_respects_precedence_qualification_and_valid_json_shielding() {
     assert!(aligned.is_aligned_grid());
     assert!(!aligned.has_errors(), "{:?}", aligned.diagnostics);
 
-    let unqualified = parse("a│b\n".as_bytes());
-    assert_eq!(unqualified.source_form(), SourceForm::BareCsv);
+    for source in ["a│b\n", "a│ b\n", "a │b\n"] {
+        let unqualified = parse(source.as_bytes());
+        assert_eq!(unqualified.source_form(), SourceForm::BareCsv, "{source:?}");
+    }
 
     let quoted_bar = parse(" \"a │ b\" │ c\n".as_bytes());
     assert_eq!(quoted_bar.source_form(), SourceForm::AlignedGrid);

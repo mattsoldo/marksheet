@@ -573,7 +573,7 @@ class MarksheetProjection:
                 # on the decoded character's immediate ASCII neighbors.
                 before = index > 0 and raw[index - 1] in (0x20, 0x09)
                 after = index + 3 == len(raw) or raw[index + 3] in (0x20, 0x09)
-                if before or after or index == 0 or index + 3 == len(raw):
+                if (before or index == 0) and (after or index + 3 == len(raw)):
                     if quote_start is not None and not closed_quote:
                         deferred.append(index)
                         continue
