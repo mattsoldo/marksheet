@@ -16,8 +16,8 @@ use std::{
 use marksheet_calc::eval::CalcValue;
 use marksheet_calc::prepare::PreparedSheet;
 use marksheet_calc::{
-    CalcEngine, CalcLimits, CalculationRequest, PrepareError, PreparedCalculation,
-    PreparedWorkbook, ReferenceCalcEngine,
+    CALC_RESOURCE_LIMIT_DIAGNOSTIC, CalcEngine, CalcLimits, CalculationRequest, PrepareError,
+    PreparedCalculation, PreparedWorkbook, ReferenceCalcEngine,
 };
 use marksheet_model::{
     ApplyTarget, ByteSpan, Coordinate, Diagnostic, Origin, Range, Sheet, SheetId, SheetItem,
@@ -109,8 +109,8 @@ pub struct WorkbookSummary {
 /// an invalid document.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ViewCompleteness {
-    /// `false` means calculated values were not prepared and must not be
-    /// inferred from the projection.
+    /// `false` means calculated values were unavailable or incomplete and
+    /// must not be inferred from the projection.
     pub calculation_complete: bool,
     /// `false` means the renderer only received a recoverable core projection.
     pub rendering_complete: bool,
@@ -148,7 +148,8 @@ pub struct SheetSummary {
 pub struct VisibleRegion {
     pub sheet: SheetSummary,
     pub range: Range,
-    /// Completeness of this projection's source document.
+    /// Completeness of this projection. Calculation may be incomplete for an
+    /// individual request when evaluation reaches a resource limit.
     pub completeness: ViewCompleteness,
     /// Sparse cells sorted by coordinate.
     pub cells: Vec<PresentedCell>,
@@ -751,7 +752,7 @@ impl WorkbookView {
         source_map: Option<SourceMap>,
         diagnostics: Vec<Diagnostic>,
         mut limits: ViewLimits,
-        completeness: ViewCompleteness,
+        mut completeness: ViewCompleteness,
         prepare_calculation: bool,
     ) -> Result<Self, ViewError> {
         // A viewport calculation must not quietly bypass this crate's bounds.
@@ -789,12 +790,19 @@ impl WorkbookView {
         let mut all_diagnostics = diagnostics;
         let calculation = if prepare_calculation {
             let engine = ReferenceCalcEngine;
-            let calculation_report = engine.prepare(&workbook, limits.calculation.clone());
+            let mut calculation_report = engine.prepare(&workbook, limits.calculation.clone());
+            let lowered_formula_spans = lowered_formula_error_spans(&all_diagnostics);
+            calculation_report.diagnostics.retain(|diagnostic| {
+                !is_duplicate_lowered_formula_diagnostic(&lowered_formula_spans, diagnostic)
+            });
             all_diagnostics.extend(calculation_report.diagnostics);
             calculation_report.calculation
         } else {
             None
         };
+        if prepare_calculation && calculation.is_none() {
+            completeness.calculation_complete = false;
+        }
         Ok(Self {
             workbook,
             source_map,
@@ -811,9 +819,11 @@ impl WorkbookView {
 
     /// Creates a view from a parsed document, preserving parser diagnostics and source spans.
     ///
-    /// Error-bearing documents remain available as sparse recoverable views,
-    /// but calculation is not prepared and their completeness flags are both
-    /// `false`. Warnings do not make an otherwise valid document incomplete.
+    /// Error-bearing documents remain available as sparse recoverable views.
+    /// Formula-only errors still permit sparse index preparation and secondary
+    /// formula diagnostics, but all error-bearing source remains explicitly
+    /// incomplete. Warnings do not make an otherwise valid document
+    /// incomplete.
     ///
     /// # Errors
     ///
@@ -824,18 +834,19 @@ impl WorkbookView {
             .workbook
             .clone()
             .ok_or(ViewError::InvalidDocument)?;
-        let has_errors = document.has_errors();
+        let has_structural_errors = document.has_non_formula_errors();
+        let has_formula_errors = document.has_formula_errors();
         Self::build(
             workbook,
             Some(document.source_map.clone()),
             document.diagnostics.clone(),
             limits,
-            if has_errors {
+            if has_structural_errors || has_formula_errors {
                 ViewCompleteness::RECOVERED_INCOMPLETE
             } else {
                 ViewCompleteness::COMPLETE
             },
-            !has_errors,
+            !has_structural_errors,
         )
     }
 
@@ -897,10 +908,10 @@ impl WorkbookView {
         let mut region_diagnostics = self.diagnostics.clone();
         // Calculation is deliberately after the sparse output limit check so
         // an oversized projection does not trigger avoidable evaluation work.
-        let calculated = if request.calculate {
+        let (calculated, calculation_complete) = if request.calculate {
             self.calculate_region(request, &mut region_diagnostics)
         } else {
-            BTreeMap::new()
+            (BTreeMap::new(), true)
         };
         let sheet = self
             .workbook
@@ -941,7 +952,11 @@ impl WorkbookView {
         Ok(VisibleRegion {
             sheet: sheet_summary(sheet, prepared_sheet),
             range: request.range,
-            completeness: self.completeness,
+            completeness: ViewCompleteness {
+                calculation_complete: self.completeness.calculation_complete
+                    && calculation_complete,
+                rendering_complete: self.completeness.rendering_complete,
+            },
             cells: presented_cells,
             style_regions,
             columns,
@@ -1008,21 +1023,28 @@ impl WorkbookView {
         &mut self,
         request: &VisibleRegionRequest,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> BTreeMap<Coordinate, CalcValue> {
+    ) -> (BTreeMap<Coordinate, CalcValue>, bool) {
         let Some(calculation) = self.calculation.as_mut() else {
-            return BTreeMap::new();
+            return (BTreeMap::new(), false);
         };
         let engine = ReferenceCalcEngine;
         let result = engine.calculate(
             calculation,
             &CalculationRequest::new(request.sheet.clone(), request.range),
         );
+        let calculation_complete = !result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code.as_str() == CALC_RESOURCE_LIMIT_DIAGNOSTIC);
         extend_unique_diagnostics(diagnostics, result.diagnostics);
-        result
-            .cells
-            .into_iter()
-            .map(|cell| (cell.cell.coordinate, cell.value))
-            .collect()
+        (
+            result
+                .cells
+                .into_iter()
+                .map(|cell| (cell.cell.coordinate, cell.value))
+                .collect(),
+            calculation_complete,
+        )
     }
 
     fn cell_span(
@@ -1085,6 +1107,40 @@ fn extend_unique_diagnostics(destination: &mut Vec<Diagnostic>, additions: Vec<D
             destination.push(diagnostic);
         }
     }
+}
+
+fn lowered_formula_error_spans(diagnostics: &[Diagnostic]) -> Vec<ByteSpan> {
+    let mut spans = diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.severity == marksheet_model::Severity::Error
+                && diagnostic.code.as_str() == marksheet_calc::formula::FORMULA_SYNTAX_DIAGNOSTIC
+        })
+        .map(|diagnostic| diagnostic.primary.span)
+        .collect::<Vec<_>>();
+    spans.sort_unstable();
+    spans
+}
+
+fn is_duplicate_lowered_formula_diagnostic(
+    lowered_formula_spans: &[ByteSpan],
+    diagnostic: &Diagnostic,
+) -> bool {
+    diagnostic.code.as_str() == marksheet_calc::formula::FORMULA_SYNTAX_DIAGNOSTIC
+        && source_span_index_overlaps(lowered_formula_spans, diagnostic.primary.span)
+}
+
+fn source_span_index_overlaps(index: &[ByteSpan], candidate: ByteSpan) -> bool {
+    if candidate.start >= candidate.end {
+        return false;
+    }
+    // Lowering contributes at most one diagnostic per disjoint authored
+    // formula token, so the predecessor is the only possible overlap.
+    let position = index.partition_point(|span| span.start < candidate.end);
+    position
+        .checked_sub(1)
+        .and_then(|position| index.get(position))
+        .is_some_and(|span| span.end > candidate.start)
 }
 
 fn range_cells(range: Range) -> Result<u64, ViewError> {
@@ -1422,6 +1478,43 @@ mod tests {
     }
 
     #[test]
+    fn evaluation_limit_keeps_visible_region_explicitly_incomplete() {
+        let source =
+            b"#!marksheet 0.1\n@sheet s \"Limited\"\n@block A1 csv\n1\n=A1+1\n=A2+1\n@end\n";
+        let document = parse(source);
+        let mut limits = ViewLimits {
+            max_viewport_cells: 1,
+            ..ViewLimits::default()
+        };
+        limits.calculation.work.max_evaluated_cells = 1;
+        let mut view = WorkbookView::from_document(&document, limits).unwrap();
+
+        assert_eq!(view.summary().completeness, ViewCompleteness::COMPLETE);
+        let region = view
+            .visible_region(&VisibleRegionRequest::new(
+                "s".parse().unwrap(),
+                Range::parse("A3").unwrap(),
+            ))
+            .unwrap();
+
+        assert!(!region.completeness.calculation_complete);
+        assert!(region.completeness.rendering_complete);
+        assert!(matches!(
+            region.cells.first(),
+            Some(PresentedCell {
+                calculated: None,
+                ..
+            })
+        ));
+        assert!(
+            region
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_str() == CALC_RESOURCE_LIMIT_DIAGNOSTIC)
+        );
+    }
+
+    #[test]
     fn required_unavailable_extension_is_viewable_but_incomplete_and_uncalculated() {
         let source = b"#!marksheet 0.1\n@require actuarial_functions@1\n@sheet s \"Recovered\"\n@block A1 csv\nValue,Double\n5,=A2*2\n@end\n";
         let document = parse(source);
@@ -1455,6 +1548,39 @@ mod tests {
             region.cells.iter().all(|cell| cell.calculated.is_none()),
             "an invalid parsed document must not expose calculated values"
         );
+    }
+
+    #[test]
+    fn malformed_formula_retains_renderable_authored_structure_without_calculation() {
+        let source =
+            b"#!marksheet 0.1\n@sheet s \"Recovered\"\n@block A1 csv\nValue,Formula\n5,=SUM(\n@end\n";
+        let document = parse(source);
+        assert!(document.has_formula_errors());
+        assert!(!document.has_non_formula_errors());
+
+        let mut view = WorkbookView::from_document(&document, ViewLimits::default()).unwrap();
+        assert_eq!(
+            view.summary().completeness,
+            ViewCompleteness::RECOVERED_INCOMPLETE
+        );
+        assert_eq!(
+            view.summary()
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code.as_str() == "MS2202")
+                .count(),
+            1
+        );
+        let region = view
+            .visible_region(&VisibleRegionRequest::new(
+                "s".parse().unwrap(),
+                Range::parse("A1:B2").unwrap(),
+            ))
+            .unwrap();
+
+        assert_eq!(region.completeness, ViewCompleteness::RECOVERED_INCOMPLETE);
+        assert_eq!(region.cells.len(), 4);
+        assert!(region.cells.iter().all(|cell| cell.calculated.is_none()));
     }
 
     #[test]

@@ -31,10 +31,15 @@ pub(crate) fn inspect(path: &Path) -> Result<ExitCode, commands::CliError> {
     let mut diagnostics = document.diagnostics.clone();
     let mut prepared = None;
 
-    if !document.parsed.has_errors() && document.capabilities_complete {
+    if !document.parsed.has_non_formula_errors() && document.capabilities_complete {
         if let Some(workbook) = document.parsed.workbook.as_ref() {
             let report = ReferenceCalcEngine::new().prepare(workbook, CalcLimits::default());
-            diagnostics.extend(report.diagnostics);
+            let mut formula_diagnostics = report.diagnostics;
+            commands::filter_duplicate_formula_diagnostics(
+                &document.parsed,
+                &mut formula_diagnostics,
+            );
+            diagnostics.extend(formula_diagnostics);
             prepared = PreparedWorkbook::build(workbook, PrepareLimits::default()).ok();
             commands::sort_and_deduplicate_diagnostics(&mut diagnostics);
         }
@@ -69,7 +74,7 @@ pub(crate) fn get(
     };
     let document = commands::parse_with_extensions(&source);
     let mut diagnostics = document.diagnostics.clone();
-    if document.parsed.has_errors() || !document.capabilities_complete {
+    if document.parsed.has_non_formula_errors() || !document.capabilities_complete {
         return print_get_failure(
             &source,
             target,
@@ -99,7 +104,9 @@ pub(crate) fn get(
     };
     let engine = ReferenceCalcEngine::new();
     let report = engine.prepare(workbook, CalcLimits::default());
-    diagnostics.extend(report.diagnostics);
+    let mut formula_diagnostics = report.diagnostics;
+    commands::filter_duplicate_formula_diagnostics(&document.parsed, &mut formula_diagnostics);
+    diagnostics.extend(formula_diagnostics);
     commands::sort_and_deduplicate_diagnostics(&mut diagnostics);
     let Some(mut calculation) = report.calculation else {
         return print_get_failure(
@@ -175,7 +182,7 @@ pub(crate) fn format(path: &Path, check: bool) -> Result<ExitCode, commands::Cli
     };
     let document = commands::parse_with_extensions(&source);
     let mut diagnostics = document.diagnostics.clone();
-    if document.parsed.has_errors() || !document.capabilities_complete {
+    if document.parsed.has_non_formula_errors() || !document.capabilities_complete {
         return print_format_failure(
             &source,
             check,
@@ -185,10 +192,11 @@ pub(crate) fn format(path: &Path, check: bool) -> Result<ExitCode, commands::Cli
         );
     }
     if let Some(workbook) = document.parsed.workbook.as_ref() {
-        let formula_diagnostics = commands::validate_formulas(workbook);
-        let formula_errors = formula_diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.severity == Severity::Error);
+        let formula_diagnostics = commands::validate_parsed_formulas(&document.parsed, workbook);
+        let formula_errors = document.parsed.has_formula_errors()
+            || formula_diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.severity == Severity::Error);
         diagnostics.extend(formula_diagnostics);
         commands::sort_and_deduplicate_diagnostics(&mut diagnostics);
         if formula_errors {
@@ -363,17 +371,17 @@ struct Revalidated {
 fn revalidate(source: &[u8]) -> Revalidated {
     let document = commands::parse_with_extensions(source);
     let mut diagnostics = document.diagnostics.clone();
-    let mut formula_errors = false;
+    let mut formula_errors = document.parsed.has_formula_errors();
     if let Some(workbook) = document.parsed.workbook.as_ref() {
-        let formula_diagnostics = commands::validate_formulas(workbook);
-        formula_errors = formula_diagnostics
+        let formula_diagnostics = commands::validate_parsed_formulas(&document.parsed, workbook);
+        formula_errors |= formula_diagnostics
             .iter()
             .any(|diagnostic| diagnostic.severity == Severity::Error);
         diagnostics.extend(formula_diagnostics);
     }
     commands::sort_and_deduplicate_diagnostics(&mut diagnostics);
     Revalidated {
-        admissible: !document.parsed.has_errors()
+        admissible: !document.parsed.has_non_formula_errors()
             && document.capabilities_complete
             && !formula_errors,
         diagnostics,
@@ -481,7 +489,7 @@ pub(crate) fn set(
         return print_edit_resource_failure(path, "set_cell", target);
     };
     let document = commands::parse_with_extensions(&source);
-    if document.parsed.has_errors() || !document.capabilities_complete {
+    if document.parsed.has_non_formula_errors() || !document.capabilities_complete {
         return print_edit_failure(
             &source,
             "set_cell",
@@ -570,7 +578,7 @@ pub(crate) fn append_table_row(
         return print_edit_resource_failure(path, "append_table_row", table);
     };
     let document = commands::parse_with_extensions(&source);
-    if document.parsed.has_errors() || !document.capabilities_complete {
+    if document.parsed.has_non_formula_errors() || !document.capabilities_complete {
         return print_edit_failure(
             &source,
             "append_table_row",

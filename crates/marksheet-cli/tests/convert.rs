@@ -239,6 +239,33 @@ fn conversion_errors_do_not_replace_an_existing_destination() {
     );
 }
 
+#[test]
+fn malformed_marksheet_formula_preserves_conversion_detail_and_destination() {
+    let temporary = TempDirectory::new("formula-invalid-no-write");
+    let invalid = temporary.path().join("invalid-formula.ms");
+    fs::write(
+        &invalid,
+        b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\n=SUM(\n@end\n",
+    )
+    .expect("write invalid source");
+    let output = temporary.path().join("protected.xlsx");
+    fs::write(&output, b"existing destination").expect("write sentinel");
+
+    let result = convert(
+        &invalid,
+        "xlsx",
+        &["--output", output.to_str().expect("UTF-8 path")],
+    );
+
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(fs::read(output).unwrap(), b"existing destination");
+    let report = report(&result);
+    assert_eq!(report["fidelity"], "unsupported");
+    let message = report["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(message.contains("formula validation failed"), "{message}");
+    assert!(message.contains("MS2202"), "{message}");
+}
+
 #[cfg(unix)]
 #[test]
 fn conversion_refuses_a_symbolic_link_destination() {

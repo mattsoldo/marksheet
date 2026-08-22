@@ -100,6 +100,32 @@ fn check_rejects_malformed_formulas_after_source_validation() {
 }
 
 #[test]
+fn check_keeps_secondary_resolution_errors_beside_lowered_formula_syntax() {
+    let temporary = TempFile::write(
+        "malformed-and-unresolved.ms",
+        b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\n=SUM(\n=missing_name\n@end\n",
+    );
+
+    let output = marksheet()
+        .args(["check", "--format", "json"])
+        .arg(temporary.path())
+        .output()
+        .expect("CLI executes");
+
+    assert_eq!(output.status.code(), Some(1));
+    let output: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("JSON diagnostics are valid");
+    let codes = output["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| diagnostic["code"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(codes.iter().filter(|code| **code == "MS2202").count(), 1);
+    assert!(codes.contains(&"MS2103"));
+}
+
+#[test]
 fn check_rejects_noncanonical_extension_major_versions() {
     let temporary = TempFile::write(
         "noncanonical-extension-major.ms",

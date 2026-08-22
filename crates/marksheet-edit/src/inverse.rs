@@ -170,13 +170,13 @@ fn validate_result(
     options: &ParseOptions,
 ) -> Result<(Workbook, Vec<Diagnostic>), InverseEditError> {
     let document = parse_with_options(source, options);
-    if document.has_errors() {
+    if document.has_non_formula_errors() {
         return Err(InverseEditError::invalid_result(
             "inverse transaction result is not a valid Marksheet document",
             document.diagnostics,
         ));
     }
-    let workbook = document.workbook.ok_or_else(|| {
+    let workbook = document.workbook.clone().ok_or_else(|| {
         InverseEditError::invalid_result(
             "inverse transaction result did not produce a complete workbook",
             document.diagnostics.clone(),
@@ -193,14 +193,21 @@ fn validate_result(
         compile_formulas(&workbook, &prepared, &CompileLimits::default()).map_err(|error| {
             InverseEditError::invalid_result(error.to_string(), document.diagnostics.clone())
         })?;
-    if !program.issues.is_empty() {
+    let mut formula_diagnostics = program
+        .issues
+        .iter()
+        .filter_map(|issue| issue.to_diagnostic().ok())
+        .collect::<Vec<_>>();
+    let lowered_formula_spans = crate::transaction::lowered_formula_error_spans(&document);
+    formula_diagnostics.retain(|diagnostic| {
+        !crate::transaction::is_duplicate_lowered_formula_diagnostic(
+            &lowered_formula_spans,
+            diagnostic,
+        )
+    });
+    if document.has_formula_errors() || !formula_diagnostics.is_empty() {
         let mut diagnostics = document.diagnostics.clone();
-        diagnostics.extend(
-            program
-                .issues
-                .iter()
-                .filter_map(|issue| issue.to_diagnostic().ok()),
-        );
+        diagnostics.extend(formula_diagnostics);
         return Err(InverseEditError::invalid_result(
             "inverse transaction result contains invalid or unresolved formulas",
             diagnostics,
@@ -255,5 +262,40 @@ mod tests {
             .execute(b"#!marksheet 0.1\n@sheet s \"X\"\n")
             .unwrap_err();
         assert_eq!(error.kind, InverseEditErrorKind::PatchPrecondition);
+    }
+
+    #[test]
+    fn malformed_formula_result_is_rejected_without_exposing_partial_source() {
+        let source = b"#!marksheet 0.1\n@sheet s \"S\"\n@block A1 csv\n1\n@end\n";
+        let value_offset = source
+            .windows(3)
+            .position(|window| window == b"\n1\n")
+            .map(|offset| offset + 1)
+            .unwrap();
+        let patch = PatchSet::for_source(
+            source,
+            vec![SourcePatch::new(
+                ByteSpan {
+                    start: u64::try_from(value_offset).unwrap(),
+                    end: u64::try_from(value_offset + 1).unwrap(),
+                },
+                b"=SUM(",
+            )],
+        )
+        .unwrap();
+
+        let error = InverseTransaction::from_patch_set(patch)
+            .execute(source)
+            .unwrap_err();
+
+        assert_eq!(error.kind, InverseEditErrorKind::InvalidResult);
+        assert_eq!(
+            error
+                .diagnostics()
+                .iter()
+                .filter(|diagnostic| diagnostic.code.as_str() == "MS2202")
+                .count(),
+            1
+        );
     }
 }

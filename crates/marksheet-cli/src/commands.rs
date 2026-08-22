@@ -4,6 +4,7 @@
 //! deliberately parse-first so malformed input is never overwritten.
 
 use std::{
+    collections::BTreeSet,
     fmt, fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -240,7 +241,7 @@ fn validated_workbook(
     strict: bool,
 ) -> Result<marksheet_model::Workbook, marksheet_convert::ConvertError> {
     let mut document = parse_with_extensions(source);
-    if document.parsed.has_errors() || !document.capabilities_complete {
+    if document.parsed.has_non_formula_errors() || !document.capabilities_complete {
         let codes = document
             .diagnostics
             .iter()
@@ -260,7 +261,17 @@ fn validated_workbook(
             "Marksheet input did not produce a semantic workbook",
         )
     })?;
-    let formula_diagnostics = validate_formulas(&workbook);
+    let mut formula_diagnostics = document
+        .parsed
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.severity == Severity::Error
+                && diagnostic.code.as_str() == marksheet_calc::formula::FORMULA_SYNTAX_DIAGNOSTIC
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    formula_diagnostics.extend(validate_parsed_formulas(&document.parsed, &workbook));
     if let Some(diagnostic) = formula_diagnostics
         .iter()
         .filter(|diagnostic| diagnostic.severity == Severity::Error)
@@ -478,9 +489,9 @@ pub(crate) fn check(path: &Path, format: OutputFormat) -> Result<ExitCode, CliEr
     let source = read_source(path)?;
     let document = parse_with_extensions(&source);
     let mut diagnostics = document.diagnostics.clone();
-    if !document.parsed.has_errors() && document.capabilities_complete {
+    if !document.parsed.has_non_formula_errors() && document.capabilities_complete {
         if let Some(workbook) = document.parsed.workbook.as_ref() {
-            diagnostics.extend(validate_formulas(workbook));
+            diagnostics.extend(validate_parsed_formulas(&document.parsed, workbook));
             sort_and_deduplicate_diagnostics(&mut diagnostics);
         }
     }
@@ -491,16 +502,68 @@ pub(crate) fn check(path: &Path, format: OutputFormat) -> Result<ExitCode, CliEr
     Ok(exit_for_diagnostics(&diagnostics))
 }
 
-/// Validates the calculation-specific portion of an otherwise valid workbook.
-/// The source parser intentionally retains formulas as opaque fields, so this
-/// second pass is what makes `marksheet check` reject invalid formula syntax
-/// and unresolved formula references without calculating a selected range.
+/// Validates the calculation-specific portion of an otherwise structurally
+/// valid workbook. Syntax lowering already source-locates malformed portable
+/// formulas; this whole-workbook pass adds resolution, dependency, and cycle
+/// diagnostics without calculating a selected range.
 pub(crate) fn validate_formulas(workbook: &marksheet_model::Workbook) -> Vec<Diagnostic> {
     use marksheet_calc::CalcEngine;
 
     marksheet_calc::ReferenceCalcEngine::new()
         .prepare(workbook, marksheet_calc::CalcLimits::default())
         .diagnostics
+}
+
+/// Runs whole-workbook formula compilation after syntax lowering and removes
+/// only calculator diagnostics already represented by a source-exact lowering
+/// `MS2202`. Other compile diagnostics, including resource failures sharing
+/// that code, remain visible.
+pub(crate) fn validate_parsed_formulas(
+    document: &marksheet_syntax::ParsedDocument,
+    workbook: &marksheet_model::Workbook,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = validate_formulas(workbook);
+    filter_duplicate_formula_diagnostics(document, &mut diagnostics);
+    diagnostics
+}
+
+pub(crate) fn filter_duplicate_formula_diagnostics(
+    document: &marksheet_syntax::ParsedDocument,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let lowered = document
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.severity == Severity::Error
+                && diagnostic.code.as_str() == marksheet_calc::formula::FORMULA_SYNTAX_DIAGNOSTIC
+        })
+        .map(|diagnostic| diagnostic.primary.span)
+        .collect::<BTreeSet<_>>();
+    if lowered.is_empty() {
+        return;
+    }
+    diagnostics.retain(|diagnostic| {
+        diagnostic.code.as_str() != marksheet_calc::formula::FORMULA_SYNTAX_DIAGNOSTIC
+            || !source_span_index_overlaps(&lowered, diagnostic.primary.span)
+    });
+}
+
+fn source_span_index_overlaps(index: &BTreeSet<ByteSpan>, candidate: ByteSpan) -> bool {
+    if candidate.start >= candidate.end {
+        return false;
+    }
+    // Lowering contributes at most one diagnostic per disjoint authored
+    // formula token, so the predecessor is the only possible overlap.
+    index
+        .range(
+            ..ByteSpan {
+                start: candidate.end,
+                end: 0,
+            },
+        )
+        .next_back()
+        .is_some_and(|span| span.end > candidate.start)
 }
 
 /// Parses with the exact capabilities installed in this executable, then lets
@@ -601,7 +664,7 @@ pub(crate) fn calculate(
 
     let source = read_source(path)?;
     let document = parse_with_extensions(&source);
-    if document.parsed.has_errors() || !document.capabilities_complete {
+    if document.parsed.has_non_formula_errors() || !document.capabilities_complete {
         crate::render::render_human(path, document.parsed.source_bytes(), &document.diagnostics)
             .map_err(CliError::Render)?;
         return Ok(ExitCode::from(1));
@@ -616,7 +679,9 @@ pub(crate) fn calculate(
     let report = engine.prepare(workbook, marksheet_calc::engine::CalcLimits::default());
     let Some(mut calculation) = report.calculation else {
         let mut diagnostics = document.diagnostics;
-        diagnostics.extend(report.diagnostics);
+        let mut formula_diagnostics = report.diagnostics;
+        filter_duplicate_formula_diagnostics(&document.parsed, &mut formula_diagnostics);
+        diagnostics.extend(formula_diagnostics);
         sort_and_deduplicate_diagnostics(&mut diagnostics);
         crate::render::render_human(path, document.parsed.source_bytes(), &diagnostics)
             .map_err(CliError::Render)?;
@@ -721,7 +786,7 @@ fn collect_document_diagnostics<'a>(
     document: &'a CliParsedDocument,
     output: &mut Vec<crate::render::DiffDiagnostic<'a>>,
 ) {
-    let incomplete = document.parsed.has_errors() || !document.capabilities_complete;
+    let incomplete = document.parsed.has_non_formula_errors() || !document.capabilities_complete;
     if incomplete {
         output.extend(
             document
@@ -736,9 +801,24 @@ fn collect_document_diagnostics<'a>(
         );
     }
     if !incomplete {
+        output.extend(
+            document
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| {
+                    diagnostic.severity == Severity::Error
+                        && diagnostic.code.as_str()
+                            == marksheet_calc::formula::FORMULA_SYNTAX_DIAGNOSTIC
+                })
+                .map(|diagnostic| crate::render::DiffDiagnostic {
+                    path,
+                    source: document.parsed.source_bytes(),
+                    diagnostic: diagnostic.clone(),
+                }),
+        );
         if let Some(workbook) = document.parsed.workbook.as_ref() {
             output.extend(
-                validate_formulas(workbook)
+                validate_parsed_formulas(&document.parsed, workbook)
                     .into_iter()
                     .filter(|diagnostic| diagnostic.severity == Severity::Error)
                     .map(|diagnostic| crate::render::DiffDiagnostic {
@@ -809,13 +889,24 @@ pub(crate) fn format(path: &Path, check: bool) -> Result<ExitCode, CliError> {
     reject_symlink(path)?;
     let source = read_source(path)?;
     let document = parse_with_extensions(&source);
-    if document.parsed.has_errors() || !document.capabilities_complete {
+    if document.parsed.has_non_formula_errors() || !document.capabilities_complete {
         crate::render::render_human(path, document.parsed.source_bytes(), &document.diagnostics)
             .map_err(CliError::Render)?;
         return Ok(ExitCode::from(1));
     }
     if let Some(workbook) = document.parsed.workbook.as_ref() {
-        let formula_diagnostics = validate_formulas(workbook);
+        let mut formula_diagnostics = document
+            .parsed
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.severity == Severity::Error
+                    && diagnostic.code.as_str()
+                        == marksheet_calc::formula::FORMULA_SYNTAX_DIAGNOSTIC
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        formula_diagnostics.extend(validate_parsed_formulas(&document.parsed, workbook));
         if formula_diagnostics
             .iter()
             .any(|diagnostic| diagnostic.severity == Severity::Error)
@@ -1179,6 +1270,24 @@ impl std::error::Error for CliError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formula_span_index_matches_exact_and_enclosing_origins() {
+        let index = BTreeSet::from([ByteSpan { start: 10, end: 15 }]);
+
+        assert!(source_span_index_overlaps(
+            &index,
+            ByteSpan { start: 10, end: 15 }
+        ));
+        assert!(source_span_index_overlaps(
+            &index,
+            ByteSpan { start: 5, end: 20 }
+        ));
+        assert!(!source_span_index_overlaps(
+            &index,
+            ByteSpan { start: 15, end: 20 }
+        ));
+    }
 
     #[test]
     fn expected_source_guard_refuses_stale_atomic_replacement() {

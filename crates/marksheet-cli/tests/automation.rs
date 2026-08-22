@@ -298,6 +298,64 @@ fn json_format_reports_its_own_exact_guarded_patch() {
 }
 
 #[test]
+fn malformed_formula_inspection_recovers_structure_and_format_classifies_formula_error() {
+    let source = b"#!marksheet 0.1\n@name input = s!A2\n@sheet s \"Sheet\"\n@block A1 csv\nValue,Formula\n5,\n@end\n@fill B2 =SUM(\n";
+    let workbook = TempFile::write("automation-malformed-formula.ms", source);
+
+    let inspect = marksheet()
+        .arg("inspect")
+        .arg(workbook.path())
+        .output()
+        .expect("CLI executes");
+    assert_eq!(inspect.status.code(), Some(1));
+    let inspect: serde_json::Value =
+        serde_json::from_slice(&inspect.stdout).expect("valid inspect JSON");
+    assert_eq!(inspect["status"], "invalid");
+    assert_eq!(inspect["workbook"]["sheets"][0]["id"], "s");
+    assert_eq!(inspect["workbook"]["sheets"][0]["authored_cell_count"], 4);
+    assert_eq!(inspect["workbook"]["sheets"][0]["virtual_cell_count"], 1);
+    assert_eq!(inspect["workbook"]["sheets"][0]["fill_count"], 1);
+    assert_eq!(inspect["workbook"]["names"][0]["id"], "input");
+    assert_eq!(inspect["workbook"]["names"][0]["resolved"]["range"], "A2");
+    assert_eq!(
+        inspect["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|diagnostic| diagnostic["code"] == "MS2202")
+            .count(),
+        1
+    );
+
+    let format = marksheet()
+        .args(["fmt", "--format", "json"])
+        .arg(workbook.path())
+        .output()
+        .expect("CLI executes");
+    assert_eq!(format.status.code(), Some(1));
+    let format: serde_json::Value =
+        serde_json::from_slice(&format.stdout).expect("valid format JSON");
+    assert_eq!(format["status"], "invalid");
+    assert_eq!(format["error"]["kind"], "invalid_formula");
+    assert_eq!(format["changed"], false);
+    assert_eq!(fs::read(workbook.path()).unwrap(), source);
+
+    let edit = marksheet()
+        .arg("set")
+        .arg(workbook.path())
+        .args(["s!A2", "6"])
+        .output()
+        .expect("CLI executes");
+    assert_eq!(edit.status.code(), Some(1));
+    let edit: serde_json::Value = serde_json::from_slice(&edit.stdout).expect("valid edit JSON");
+    assert_eq!(edit["status"], "invalid");
+    assert_eq!(edit["error"]["kind"], "invalid_base");
+    assert_eq!(edit["changed"], false);
+    assert!(edit["patches"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read(workbook.path()).unwrap(), source);
+}
+
+#[test]
 fn json_format_leaves_a1_shaped_identifiers_valid() {
     let source = b"#!marksheet 0.1\n@style h2 bold=true\n@sheet q1 \"Q1\"\n@table data1 A1 csv\nItem,Total\nRent,5\n@end\n@apply data1[Total] h2\n";
     let workbook = TempFile::write("automation-format-identifiers.ms", source);

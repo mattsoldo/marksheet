@@ -573,7 +573,7 @@ fn parse_document(
     options: &ParseOptions,
 ) -> Result<(ParsedDocument, Workbook), HistoryError> {
     let document = parse_with_options(source, options);
-    if document.has_errors() {
+    if document.has_non_formula_errors() {
         return Err(HistoryError {
             kind: HistoryErrorKind::InvalidSource,
             message: "history source is not a valid Marksheet document".to_owned(),
@@ -896,6 +896,34 @@ mod tests {
         assert_eq!(session.redo().unwrap(), result.source);
         assert_eq!(session.undo_len(), 1);
         assert_eq!(session.redo_len(), 0);
+    }
+
+    #[test]
+    fn malformed_formula_base_rejects_without_mutating_history_or_source() {
+        let source =
+            b"#!marksheet 0.1\n@sheet data \"Data\"\n@block A1 csv\nValue,Formula\n1,=SUM(\n@end\n";
+        let mut session = EditSession::new(source.to_vec());
+        let before = session.fingerprint();
+
+        let error = session.execute(set_a2(2.0)).unwrap_err();
+
+        assert_eq!(error.kind, HistoryErrorKind::Edit);
+        assert_eq!(
+            error.edit().map(|error| error.kind),
+            Some(crate::transaction::EditErrorKind::InvalidBase)
+        );
+        assert_eq!(session.fingerprint(), before);
+        assert_eq!(session.source(), source);
+        assert_eq!(session.undo_len(), 0);
+        assert_eq!(session.redo_len(), 0);
+        assert_eq!(
+            error
+                .diagnostics()
+                .iter()
+                .filter(|diagnostic| diagnostic.code.as_str() == "MS2202")
+                .count(),
+            1
+        );
     }
 
     #[test]

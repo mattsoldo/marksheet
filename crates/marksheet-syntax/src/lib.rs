@@ -51,6 +51,29 @@ impl ParsedDocument {
             .iter()
             .any(|diagnostic| diagnostic.severity == Severity::Error)
     }
+
+    /// Reports malformed `portable-a1@1` formulas found during semantic
+    /// lowering. These errors retain a recovered workbook so downstream
+    /// consumers can preserve structure while refusing calculation or edits.
+    #[must_use]
+    pub fn has_formula_errors(&self) -> bool {
+        self.diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == Severity::Error
+                && diagnostic.code.as_str() == marksheet_calc::formula::FORMULA_SYNTAX_DIAGNOSTIC
+        })
+    }
+
+    /// Reports errors other than malformed `portable-a1@1` formulas.
+    ///
+    /// This is the structural admission boundary for consumers that can keep
+    /// using a recovered workbook while formula validation completes.
+    #[must_use]
+    pub fn has_non_formula_errors(&self) -> bool {
+        self.diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == Severity::Error
+                && diagnostic.code.as_str() != marksheet_calc::formula::FORMULA_SYNTAX_DIAGNOSTIC
+        })
+    }
 }
 
 /// Scans source losslessly. Semantic lowering is added after the syntax tree is
@@ -330,15 +353,14 @@ mod tests {
         let source =
             b"#!marksheet 0.1\n\n@sheet s \"S\"\n\n@block A1 csv\n,\n@end\n\n@fill B1 =\"unterminated\n";
         let document = parse(source);
+        assert_eq!(document.diagnostics.len(), 1, "{:?}", document.diagnostics);
+        assert_eq!(document.diagnostics[0].code.as_str(), "MS2202");
+        assert!(document.has_formula_errors());
+        assert!(!document.has_non_formula_errors());
+        assert_eq!(document.source_bytes(), source);
         assert!(
-            document.diagnostics.is_empty(),
-            "malformed formula text must stay opaque to the tokenizer: {:?}",
-            document.diagnostics
-        );
-        assert_eq!(
-            canonicalize(&document).expect("an opaque formula must canonicalize"),
-            source,
-            "an unparsable formula is emitted verbatim"
+            canonicalize(&document).is_err(),
+            "an unparsable formula must never be rewritten"
         );
     }
 

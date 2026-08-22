@@ -539,20 +539,24 @@ impl ValidDocument {
                     document.diagnostics.clone(),
                 )
             })?;
-        if !program.issues.is_empty() {
+        let mut formula_diagnostics = program
+            .issues
+            .iter()
+            .map(marksheet_calc::prepare::CompileIssue::to_diagnostic)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                EditError::invalid_document(
+                    error_kind,
+                    format!("could not construct a formula diagnostic: {error}"),
+                    document.diagnostics.clone(),
+                )
+            })?;
+        let lowered_formula_spans = lowered_formula_error_spans(&document);
+        formula_diagnostics.retain(|diagnostic| {
+            !is_duplicate_lowered_formula_diagnostic(&lowered_formula_spans, diagnostic)
+        });
+        if document.has_formula_errors() || !formula_diagnostics.is_empty() {
             let mut diagnostics = document.diagnostics.clone();
-            let formula_diagnostics = program
-                .issues
-                .iter()
-                .map(marksheet_calc::prepare::CompileIssue::to_diagnostic)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| {
-                    EditError::invalid_document(
-                        error_kind,
-                        format!("could not construct a formula diagnostic: {error}"),
-                        diagnostics.clone(),
-                    )
-                })?;
             diagnostics.extend(formula_diagnostics);
             return Err(EditError::invalid_document(
                 error_kind,
@@ -576,7 +580,7 @@ fn base_workbook(
     document: &ParsedDocument,
     error_kind: EditErrorKind,
 ) -> Result<Workbook, EditError> {
-    if document.has_errors() {
+    if document.has_non_formula_errors() {
         return Err(EditError::invalid_document(
             error_kind,
             "transaction source is not a valid Marksheet document",
@@ -590,6 +594,41 @@ fn base_workbook(
             document.diagnostics.clone(),
         )
     })
+}
+
+pub(crate) fn lowered_formula_error_spans(document: &ParsedDocument) -> Vec<ByteSpan> {
+    let mut spans = document
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.severity == marksheet_model::Severity::Error
+                && diagnostic.code.as_str() == marksheet_calc::formula::FORMULA_SYNTAX_DIAGNOSTIC
+        })
+        .map(|diagnostic| diagnostic.primary.span)
+        .collect::<Vec<_>>();
+    spans.sort_unstable();
+    spans
+}
+
+pub(crate) fn is_duplicate_lowered_formula_diagnostic(
+    lowered_formula_spans: &[ByteSpan],
+    diagnostic: &Diagnostic,
+) -> bool {
+    diagnostic.code.as_str() == marksheet_calc::formula::FORMULA_SYNTAX_DIAGNOSTIC
+        && source_span_index_overlaps(lowered_formula_spans, diagnostic.primary.span)
+}
+
+fn source_span_index_overlaps(index: &[ByteSpan], candidate: ByteSpan) -> bool {
+    if candidate.start >= candidate.end {
+        return false;
+    }
+    // Lowering contributes at most one diagnostic per disjoint authored
+    // formula token, so the predecessor is the only possible overlap.
+    let position = index.partition_point(|span| span.start < candidate.end);
+    position
+        .checked_sub(1)
+        .and_then(|position| index.get(position))
+        .is_some_and(|span| span.end > candidate.start)
 }
 
 fn plan_operation(
@@ -4372,5 +4411,50 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind, EditErrorKind::InvalidResult);
         assert!(!error.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn lowered_formula_error_retains_the_existing_invalid_base_boundary() {
+        let source =
+            b"#!marksheet 0.1\n@sheet data \"Data\"\n@block A1 csv\nValue,Formula\n1,=SUM(\n@end\n";
+        let error = EditTransaction::single(EditOperation::SetCell {
+            sheet: sheet("data"),
+            coordinate: coordinate("A2"),
+            value: Value::Number(2.0),
+        })
+        .execute(source)
+        .unwrap_err();
+
+        assert_eq!(error.kind, EditErrorKind::InvalidBase);
+        assert_eq!(
+            error
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code.as_str() == "MS2202")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn malformed_formula_result_is_rejected_atomically_as_invalid_result() {
+        let source = b"#!marksheet 0.1\n@sheet data \"Data\"\n@block A1 csv\nValue\n1\n@end\n";
+        let error = EditTransaction::single(EditOperation::SetCell {
+            sheet: sheet("data"),
+            coordinate: coordinate("A2"),
+            value: Value::Formula(FormulaSource::new("=SUM(").unwrap()),
+        })
+        .execute(source)
+        .unwrap_err();
+
+        assert_eq!(error.kind, EditErrorKind::InvalidResult);
+        assert_eq!(
+            error
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code.as_str() == "MS2202")
+                .count(),
+            1
+        );
     }
 }

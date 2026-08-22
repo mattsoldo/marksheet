@@ -377,7 +377,7 @@ mod tests {
     #[test]
     fn formula_canonicalization_is_idempotent() {
         let source =
-            b"#!marksheet 0.1\n@sheet main \"Main\"\n@block A1 csv\n= sum ( a1 , 1 )\n@end\n";
+            b"#!marksheet 0.1\n@sheet main \"Main\"\n@block A1 csv\n\"= sum ( a1 , 1 )\"\n@end\n";
 
         let once = canonical(source);
         let twice = canonical(&once);
@@ -390,12 +390,7 @@ mod tests {
         let source = b"#!marksheet 0.1\n@sheet main \"Main\"\n@block A1 csv\n=SUM(\n@end\n";
         let document = parse(source);
 
-        match canonicalize(&document) {
-            Ok(formatted) => assert!(
-                String::from_utf8_lossy(&formatted).contains("=SUM(\n"),
-                "{formatted:?}"
-            ),
-            Err(_) => assert_eq!(document.source_bytes(), source),
-        }
+        assert!(canonicalize(&document).is_err());
+        assert_eq!(document.source_bytes(), source);
     }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use marksheet_calc::{formula::ParseLimits, prepare::PORTABLE_A1_V1};
 use marksheet_model::{
     Apply, ApplyTarget, Block, Cell, Color, ColumnGeometry, ColumnRange, Coordinate, Extension,
     ExtensionDeclaration, ExtensionId, Fill, FillTarget, FormulaSource, HorizontalAlignment, Name,
@@ -11,7 +12,7 @@ use marksheet_model::{
 };
 
 use crate::cst::{CsvBlock, CsvKind, Directive, ExtensionBlock, Node, Span};
-use crate::diagnostic::{Diagnostic, error, warning};
+use crate::diagnostic::{Diagnostic, error, formula_error, warning};
 use crate::tokens::{split_target_and_rest, split_tokens};
 
 #[derive(Clone, Debug, Default)]
@@ -216,6 +217,7 @@ impl Lowerer<'_> {
     fn lower_csv_block(&mut self, csv: &CsvBlock) {
         let expected = if csv.kind == CsvKind::Block { 2 } else { 3 };
         let Some(tokens) = self.exact_tokens(csv.directive.arguments, expected) else {
+            self.validate_csv_formulas(csv, None);
             return;
         };
         // The grammar spells the encoding as a bare `csv` literal, so a JSON
@@ -224,6 +226,7 @@ impl Lowerer<'_> {
         if encoding.quoted {
             let span = encoding.span;
             self.invalid(span, "block encoding must not be a JSON string");
+            self.validate_csv_formulas(csv, None);
             return;
         }
         if encoding.text != "csv" {
@@ -231,6 +234,7 @@ impl Lowerer<'_> {
                 csv.directive.arguments,
                 "only the csv block encoding is supported",
             );
+            self.validate_csv_formulas(csv, None);
             return;
         }
         let anchor_index = usize::from(csv.kind == CsvKind::Table);
@@ -240,6 +244,7 @@ impl Lowerer<'_> {
                 "block anchor must not be a JSON string",
                 tokens[anchor_index].span,
             ));
+            self.validate_csv_formulas(csv, None);
             return;
         }
         let Ok(anchor) = Coordinate::parse(&tokens[anchor_index].text) else {
@@ -248,8 +253,10 @@ impl Lowerer<'_> {
                 "invalid block anchor",
                 tokens[anchor_index].span,
             ));
+            self.validate_csv_formulas(csv, None);
             return;
         };
+        self.validate_csv_formulas(csv, Some(anchor));
         if csv.records.is_empty() {
             self.invalid(csv.body, "CSV block requires at least one record");
             return;
@@ -361,6 +368,41 @@ impl Lowerer<'_> {
             self.push_sheet_item(SheetItem::Table(table), csv.directive.line.content);
         } else {
             self.push_sheet_item(SheetItem::Block(block), csv.directive.line.content);
+        }
+    }
+
+    fn validate_csv_formulas(&mut self, csv: &CsvBlock, anchor: Option<Coordinate>) {
+        if self.workbook.settings.formula_profile != PORTABLE_A1_V1 {
+            return;
+        }
+        let sheet = self.current_sheet.as_ref().map(|sheet| sheet.id.clone());
+        for (row_index, record) in csv.records.iter().enumerate() {
+            for (column_index, field) in record.fields.iter().enumerate() {
+                let Ok(formula) = FormulaSource::new(&field.decoded) else {
+                    continue;
+                };
+                let Err(parse_error) =
+                    marksheet_calc::formula::parse(formula.as_str(), &ParseLimits::default())
+                else {
+                    continue;
+                };
+                let cell = sheet.as_ref().and_then(|_| {
+                    anchor.and_then(|anchor| {
+                        anchor
+                            .offset(
+                                u64::try_from(column_index).unwrap_or(u64::MAX),
+                                u64::try_from(row_index).unwrap_or(u64::MAX),
+                            )
+                            .ok()
+                    })
+                });
+                self.diagnostics.push(formula_error(
+                    &parse_error,
+                    field.span,
+                    sheet.as_ref(),
+                    cell,
+                ));
+            }
         }
     }
 
@@ -706,7 +748,27 @@ impl Lowerer<'_> {
             self.invalid(directive.arguments, "fill formula must begin with =");
             return;
         };
-        let Some(target) = parse_fill_target(target_raw) else {
+        let target = parse_fill_target(target_raw);
+        if self.workbook.settings.formula_profile == PORTABLE_A1_V1 {
+            if let Err(parse_error) =
+                marksheet_calc::formula::parse(formula.as_str(), &ParseLimits::default())
+            {
+                let sheet = self.current_sheet.as_ref().map(|sheet| sheet.id.clone());
+                let cell = sheet.as_ref().and_then(|_| {
+                    target
+                        .as_ref()
+                        .and_then(|target| self.fill_target_anchor(target))
+                });
+                let formula_start = directive.arguments.end - formula_raw.len();
+                self.diagnostics.push(formula_error(
+                    &parse_error,
+                    Span::new(formula_start, directive.arguments.end),
+                    sheet.as_ref(),
+                    cell,
+                ));
+            }
+        }
+        let Some(target) = target else {
             self.diagnostics.push(error(
                 "MS2102",
                 "invalid or unresolved fill target",
@@ -734,6 +796,33 @@ impl Lowerer<'_> {
             }),
             directive.line.content,
         );
+    }
+
+    fn fill_target_anchor(&self, target: &FillTarget) -> Option<Coordinate> {
+        if !self.fill_target_resolves(target) {
+            return None;
+        }
+        match target {
+            FillTarget::Range(range) => Some(range.start),
+            FillTarget::TableColumn { table, header } => {
+                let sheet = self.current_sheet.as_ref()?;
+                let table = sheet.items.iter().find_map(|item| match item {
+                    SheetItem::Table(candidate) if &candidate.id == table => Some(candidate),
+                    _ => None,
+                })?;
+                if table.block.cells.len() <= 1 {
+                    return None;
+                }
+                let column = table.block.cells.first()?.iter().position(
+                    |cell| matches!(&cell.value, Value::Text(candidate) if candidate == header),
+                )?;
+                table
+                    .block
+                    .anchor
+                    .offset(u64::try_from(column).ok()?, 1)
+                    .ok()
+            }
+        }
     }
 
     fn fill_target_is_blank(&self, target: &FillTarget) -> bool {

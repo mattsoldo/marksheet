@@ -1176,7 +1176,11 @@ fn extension_limits(session: &SessionLimits) -> ExtensionLimits {
 fn has_unrecoverable_parse_errors(document: &ParsedDocument) -> bool {
     document.diagnostics.iter().any(|diagnostic| {
         diagnostic.severity == Severity::Error
-            && diagnostic.code.as_str() != AVAILABILITY_REQUIRED_DIAGNOSTIC
+            && !matches!(
+                diagnostic.code.as_str(),
+                AVAILABILITY_REQUIRED_DIAGNOSTIC
+                    | marksheet_calc::formula::FORMULA_SYNTAX_DIAGNOSTIC
+            )
     })
 }
 
@@ -2033,6 +2037,91 @@ mod tests {
         let error = WorkbenchSession::open(source, SessionLimits::default()).unwrap_err();
         assert_eq!(error.code, WorkerErrorCode::Limit);
         assert!(error.message.contains("records"));
+    }
+
+    #[test]
+    fn malformed_formula_opens_as_recovered_noneditable_structure() {
+        let source =
+            b"#!marksheet 0.1\n@sheet budget \"Budget\"\n@block A1 csv\nValue,Formula\n5,=SUM(\n@end\n";
+        let mut session = WorkbenchSession::open(source.to_vec(), SessionLimits::default())
+            .expect("formula-only source remains recoverable");
+        let snapshot = session.snapshot();
+
+        assert!(!snapshot.editable);
+        assert!(!snapshot.extension_support.calculation_complete);
+        assert!(!snapshot.extension_support.rendering_complete);
+        assert_eq!(snapshot.sheets.len(), 1);
+        assert_eq!(snapshot.sheets[0].authored_cell_count, 4);
+        assert_eq!(
+            snapshot
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code.as_str() == "MS2202")
+                .count(),
+            1
+        );
+
+        let region = session
+            .visible_region("budget", Range::parse("A1:B2").unwrap())
+            .unwrap();
+        assert!(!region.completeness.rendering_complete);
+        assert!(!region.completeness.calculation_complete);
+        assert_eq!(region.cells.len(), 4);
+        assert!(region.cells.iter().all(|cell| cell.calculated.is_none()));
+
+        let calculation = session
+            .calculate("budget", Range::parse("B2").unwrap())
+            .unwrap_err();
+        assert_eq!(calculation.code, WorkerErrorCode::Calculation);
+        let edit = session
+            .edit(&EditTransaction::single(EditOperation::SetCell {
+                sheet: SheetId::parse("budget").unwrap(),
+                coordinate: Coordinate::parse("A2").unwrap(),
+                value: Value::Number(6.0),
+            }))
+            .unwrap_err();
+        assert_eq!(edit.code, WorkerErrorCode::Edit);
+        assert_eq!(session.revision(), 1);
+        assert_eq!(session.source_bytes(), source);
+    }
+
+    #[test]
+    fn malformed_formula_does_not_make_a_structural_error_recoverable() {
+        let source = b"not-a-header\n@sheet budget \"Budget\"\n@block A1 csv\n=SUM(\n@end\n";
+        let error = WorkbenchSession::open(source.to_vec(), SessionLimits::default()).unwrap_err();
+
+        assert_eq!(error.code, WorkerErrorCode::InvalidSource);
+        assert!(
+            error
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_str() == "MS1001")
+        );
+        assert!(
+            error
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_str() == "MS2202")
+        );
+    }
+
+    #[test]
+    fn malformed_formula_and_required_unavailable_extension_remain_recoverable_together() {
+        let source = b"#!marksheet 0.1\n@require unavailable@1\n@sheet budget \"Budget\"\n@block A1 csv\n=SUM(\n@end\n";
+        let session = WorkbenchSession::open(source.to_vec(), SessionLimits::default())
+            .expect("the two explicitly recoverable diagnostics may coexist");
+        let snapshot = session.snapshot();
+        let codes = snapshot
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code.as_str())
+            .collect::<Vec<_>>();
+
+        assert!(codes.contains(&"MS2202"));
+        assert!(codes.contains(&AVAILABILITY_REQUIRED_DIAGNOSTIC));
+        assert!(!snapshot.editable);
+        assert!(!snapshot.extension_support.calculation_complete);
+        assert!(!snapshot.extension_support.rendering_complete);
     }
 
     #[test]

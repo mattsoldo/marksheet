@@ -331,7 +331,32 @@ fn compile_sheet(
     limits: &CompileLimits,
     program: &mut FormulaProgram,
 ) {
-    let mut inputs = formula_inputs(sheet);
+    // A fill template is authored once even when it owns many virtual cells.
+    // Parse each template once up front so a malformed fill cannot amplify
+    // into one syntax issue and one parse attempt per destination.
+    let mut fill_parse_cache: BTreeMap<u64, Result<Formula, FormulaError>> = sheet
+        .fills
+        .iter()
+        .map(|fill| {
+            (
+                fill.source_order,
+                parse(fill.formula.as_str(), &limits.parse),
+            )
+        })
+        .collect();
+    let invalid_fill_orders = fill_parse_cache
+        .iter()
+        .filter_map(|(&source_order, parsed)| parsed.is_err().then_some(source_order))
+        .collect::<BTreeSet<_>>();
+    for (&coordinate, virtual_cell) in &sheet.virtual_cells {
+        if invalid_fill_orders.contains(&virtual_cell.source_order) {
+            program
+                .uncompiled_cells
+                .insert(CellKey::new(sheet.id.clone(), coordinate));
+        }
+    }
+
+    let mut inputs = formula_inputs(sheet, &invalid_fill_orders);
     inputs.sort_by_key(|input| {
         let coordinate = input.coordinate();
         (
@@ -342,9 +367,6 @@ fn compile_sheet(
         )
     });
 
-    // One fill may create many destinations. Parse its authored template once,
-    // then bind the typed tree at each destination.
-    let mut fill_parse_cache: BTreeMap<u64, Result<Formula, FormulaError>> = BTreeMap::new();
     for input in inputs {
         let key = CellKey::new(sheet.id.clone(), input.coordinate());
         let source = input.source().clone();
@@ -551,7 +573,10 @@ impl<'a> FormulaInput<'a> {
     }
 }
 
-fn formula_inputs(sheet: &PreparedSheet) -> Vec<FormulaInput<'_>> {
+fn formula_inputs<'a>(
+    sheet: &'a PreparedSheet,
+    invalid_fill_orders: &BTreeSet<u64>,
+) -> Vec<FormulaInput<'a>> {
     let mut inputs = Vec::new();
     for (&coordinate, authored) in &sheet.authored_cells {
         if let Value::Formula(source) = &authored.cell.value {
@@ -564,6 +589,11 @@ fn formula_inputs(sheet: &PreparedSheet) -> Vec<FormulaInput<'_>> {
         }
     }
     for (&coordinate, virtual_cell) in &sheet.virtual_cells {
+        if invalid_fill_orders.contains(&virtual_cell.source_order)
+            && coordinate != virtual_cell.fill_anchor
+        {
+            continue;
+        }
         inputs.push(FormulaInput::Virtual {
             coordinate,
             source_order: virtual_cell.source_order,
@@ -1277,6 +1307,48 @@ mod tests {
             bound.dependencies,
             BTreeSet::from([key("main", "B1"), key("main", "B2")])
         );
+    }
+
+    #[test]
+    fn malformed_fill_is_parsed_once_without_hiding_later_resolution_issues() {
+        let blank_rows = (0..1_000).map(|_| vec![Value::Blank]).collect();
+        let workbook = Workbook {
+            sheets: vec![sheet(
+                "main",
+                vec![
+                    SheetItem::Block(block("A1", blank_rows)),
+                    SheetItem::Fill(Fill {
+                        target: FillTarget::Range(Range::parse("A1:A1000").unwrap()),
+                        formula: formula("=SUM("),
+                        origin: None,
+                    }),
+                    SheetItem::Block(block(
+                        "B1",
+                        vec![vec![Value::Formula(formula("=missing_name"))]],
+                    )),
+                ],
+            )],
+            ..Workbook::default()
+        };
+
+        let program = compile(&workbook);
+
+        assert_eq!(program.issues.len(), 2);
+        assert!(matches!(
+            program.issues[0].kind,
+            CompileIssueKind::Syntax(_)
+        ));
+        assert_eq!(program.issues[0].cell, key("main", "A1"));
+        assert!(matches!(
+            program.issues[1].kind,
+            CompileIssueKind::Unresolved(UnresolvedReferenceKind::Name(_))
+        ));
+        assert_eq!(program.issues[1].cell, key("main", "B1"));
+        assert!(program.formula(&key("main", "B1")).is_some());
+        assert_eq!(program.uncompiled_cells.len(), 1_000);
+        for row in 1..=1_000 {
+            assert!(program.is_uncompiled(&key("main", &format!("A{row}"))));
+        }
     }
 
     #[test]
