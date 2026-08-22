@@ -108,14 +108,35 @@ const STRICT_OFFICE_RELATIONSHIPS_NS: &[u8] =
 const MARKUP_COMPATIBILITY_NS: &[u8] =
     b"http://schemas.openxmlformats.org/markup-compatibility/2006";
 const XML_NS: &[u8] = b"http://www.w3.org/XML/1998/namespace";
-/// ISO 4217 codes accepted from a literal `[$XXX]` currency section. Kept to
-/// the codes a spreadsheet is realistically formatted in rather than the full
-/// register, because an unrecognised run falls back to a plain decimal.
+/// ISO 4217 alpha-3 assignments accepted from a literal `[$XXX]` currency
+/// section. This is a static union of SIX List One and List Three, published
+/// 2026-01-01, including current and historical assignments, so conversion
+/// remains hermetic and does not guess from a symbol or locale.
 const ISO_4217_CODES: &[&str] = &[
-    "AED", "ARS", "AUD", "BGN", "BRL", "CAD", "CHF", "CLP", "CNY", "COP", "CZK", "DKK", "EGP",
-    "EUR", "GBP", "HKD", "HRK", "HUF", "IDR", "ILS", "INR", "ISK", "JPY", "KRW", "MAD", "MXN",
-    "MYR", "NGN", "NOK", "NZD", "PEN", "PHP", "PKR", "PLN", "RON", "RSD", "RUB", "SAR", "SEK",
-    "SGD", "THB", "TRY", "TWD", "UAH", "USD", "VND", "ZAR",
+    "ADP", "AED", "AFA", "AFN", "ALK", "ALL", "AMD", "ANG", "AOA", "AOK", "AON", "AOR", "ARA",
+    "ARP", "ARS", "ARY", "ATS", "AUD", "AWG", "AYM", "AZM", "AZN", "BAD", "BAM", "BBD", "BDT",
+    "BEC", "BEF", "BEL", "BGJ", "BGK", "BGL", "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BOP",
+    "BOV", "BRB", "BRC", "BRE", "BRL", "BRN", "BRR", "BSD", "BTN", "BUK", "BWP", "BYB", "BYN",
+    "BYR", "BZD", "CAD", "CDF", "CHC", "CHE", "CHF", "CHW", "CLF", "CLP", "CNY", "COP", "COU",
+    "CRC", "CSD", "CSJ", "CSK", "CUC", "CUP", "CVE", "CYP", "CZK", "DDM", "DEM", "DJF", "DKK",
+    "DOP", "DZD", "ECS", "ECV", "EEK", "EGP", "ERN", "ESA", "ESB", "ESP", "ETB", "EUR", "FIM",
+    "FJD", "FKP", "FRF", "GBP", "GEK", "GEL", "GHC", "GHP", "GHS", "GIP", "GMD", "GNE", "GNF",
+    "GNS", "GQE", "GRD", "GTQ", "GWE", "GWP", "GYD", "HKD", "HNL", "HRD", "HRK", "HTG", "HUF",
+    "IDR", "IEP", "ILP", "ILR", "ILS", "INR", "IQD", "IRR", "ISJ", "ISK", "ITL", "JMD", "JOD",
+    "JPY", "KES", "KGS", "KHR", "KMF", "KPW", "KRW", "KWD", "KYD", "KZT", "LAJ", "LAK", "LBP",
+    "LKR", "LRD", "LSL", "LSM", "LTL", "LTT", "LUC", "LUF", "LUL", "LVL", "LVR", "LYD", "MAD",
+    "MDL", "MGA", "MGF", "MKD", "MLF", "MMK", "MNT", "MOP", "MRO", "MRU", "MTL", "MTP", "MUR",
+    "MVQ", "MVR", "MWK", "MXN", "MXP", "MXV", "MYR", "MZE", "MZM", "MZN", "NAD", "NGN", "NIC",
+    "NIO", "NLG", "NOK", "NPR", "NZD", "OMR", "PAB", "PEH", "PEI", "PEN", "PES", "PGK", "PHP",
+    "PKR", "PLN", "PLZ", "PTE", "PYG", "QAR", "RHD", "ROK", "ROL", "RON", "RSD", "RUB", "RUR",
+    "RWF", "SAR", "SBD", "SCR", "SDD", "SDG", "SDP", "SEK", "SGD", "SHP", "SIT", "SKK", "SLE",
+    "SLL", "SOS", "SRD", "SRG", "SSP", "STD", "STN", "SUR", "SVC", "SYP", "SZL", "THB", "TJR",
+    "TJS", "TMM", "TMT", "TND", "TOP", "TPE", "TRL", "TRY", "TTD", "TWD", "TZS", "UAH", "UAK",
+    "UGS", "UGW", "UGX", "USD", "USN", "USS", "UYI", "UYN", "UYP", "UYU", "UYW", "UZS", "VEB",
+    "VED", "VEF", "VES", "VNC", "VND", "VUV", "WST", "XAD", "XAF", "XAG", "XAU", "XBA", "XBB",
+    "XBC", "XBD", "XCD", "XCG", "XDR", "XEU", "XFO", "XFU", "XOF", "XPD", "XPF", "XPT", "XRE",
+    "XSU", "XTS", "XUA", "XXX", "YDD", "YER", "YUD", "YUM", "YUN", "ZAL", "ZAR", "ZMK", "ZMW",
+    "ZRN", "ZRZ", "ZWC", "ZWD", "ZWG", "ZWL", "ZWN", "ZWR",
 ];
 
 /// The largest `decimals` a Draft 0.1 `@style` accepts.
@@ -1980,6 +2001,13 @@ fn currency_code(format: &str) -> Option<String> {
         .rsplit_once('-')
         .map_or((section, ""), |(symbol, locale)| (symbol, locale));
 
+    // The exporter uses the OOXML form `[$-GBP]`, where the post-hyphen
+    // token is an ISO code rather than a hexadecimal locale identifier.
+    let locale = locale.trim();
+    if let Some(code) = iso_4217_code(locale) {
+        return Some(code);
+    }
+
     let language =
         u32::from_str_radix(locale.trim_start_matches("0x"), 16).map_or(0, |value| value & 0xFFFF);
     if let Some(code) = match language {
@@ -2012,11 +2040,8 @@ fn currency_code(format: &str) -> Option<String> {
     // A three-letter run is only a currency code if it is actually one; the
     // section can hold arbitrary literal text, so `[$ZZZ]` must not become
     // `currency="ZZZ"`. SPEC section 15 requires an ISO 4217 code.
-    if symbol.len() == 3 && symbol.bytes().all(|byte| byte.is_ascii_alphabetic()) {
-        let upper = symbol.to_ascii_uppercase();
-        if ISO_4217_CODES.contains(&upper.as_str()) {
-            return Some(upper);
-        }
+    if let Some(code) = iso_4217_code(symbol) {
+        return Some(code);
     }
     match symbol {
         "£" => Some("GBP".to_owned()),
@@ -2027,6 +2052,14 @@ fn currency_code(format: &str) -> Option<String> {
         "₪" => Some("ILS".to_owned()),
         _ => None,
     }
+}
+
+fn iso_4217_code(token: &str) -> Option<String> {
+    if token.len() != 3 || !token.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return None;
+    }
+    let upper = token.to_ascii_uppercase();
+    ISO_4217_CODES.contains(&upper.as_str()).then_some(upper)
 }
 
 fn apply_number_format(
@@ -5066,7 +5099,15 @@ mod tests {
     #[test]
     fn a_non_iso_three_letter_currency_section_is_not_a_currency() {
         assert_eq!(currency_code("[$ZZZ]0.00"), None);
+        assert_eq!(currency_code("[$CNH]0.00"), None);
+        assert_eq!(currency_code("[$-CNH]0.00"), None);
         assert_eq!(currency_code("[$USD]0.00").as_deref(), Some("USD"));
+        assert_eq!(currency_code("[$KWD]0.00").as_deref(), Some("KWD"));
+        assert_eq!(currency_code("[$-KWD]0.00").as_deref(), Some("KWD"));
+        assert_eq!(currency_code("[$XCG]0.00").as_deref(), Some("XCG"));
+        assert_eq!(currency_code("[$-XCG]0.00").as_deref(), Some("XCG"));
+        assert_eq!(currency_code("[$ZWG]0.00").as_deref(), Some("ZWG"));
+        assert_eq!(currency_code("[$-ZWG]0.00").as_deref(), Some("ZWG"));
 
         let mut style = StyleProperties::default();
         apply_number_format(&mut style, 210, Some(&"[$ZZZ]0.00".to_owned()), &mut false);
@@ -5119,6 +5160,12 @@ mod tests {
             ("[$£-809]#,##0", Some("GBP")),
             ("[$$-409]#,##0.00", Some("USD")),
             ("[$-409]#,##0.00", Some("USD")),
+            ("[$-GBP]#,##0.00", Some("GBP")),
+            ("[$-usd]#,##0.00", Some("USD")),
+            ("[$-KWD]#,##0.00", Some("KWD")),
+            ("[$-XCG]#,##0.00", Some("XCG")),
+            ("[$-ZWG]#,##0.00", Some("ZWG")),
+            ("[$£-GBP]#,##0.00", Some("GBP")),
             ("[$¥-411]#,##0", Some("JPY")),
             ("[$€-40C]#,##0.00", Some("EUR")),
             ("[$USD]#,##0.00", Some("USD")),
@@ -5126,6 +5173,7 @@ mod tests {
             ("[$$-1409]#,##0.00", Some("NZD")),
             ("[$€-1809]#,##0.00", Some("EUR")),
             ("[$$-1004]#,##0.00", Some("SGD")),
+            ("[$-ZZZ]#,##0.00", None),
             // A bare "$" is used by a dozen currencies and carries no locale
             // here, so no code can be claimed.
             ("[$$]#,##0.00", None),
@@ -5171,6 +5219,93 @@ mod tests {
         );
         assert_eq!(style.number, Some(NumberFormat::Date));
         assert_eq!(style.currency, None);
+    }
+
+    #[test]
+    fn exporter_iso_currency_codes_survive_xlsx_round_trip() {
+        let currency_properties = [
+            ("kuwaiti_dinar", "KWD"),
+            ("caribbean_dollar", "XCG"),
+            ("zimbabwe_gold", "ZWG"),
+        ]
+        .into_iter()
+        .map(|(id, currency)| {
+            (
+                StyleId::parse(id).unwrap(),
+                StyleProperties {
+                    number: Some(NumberFormat::Currency),
+                    decimals: Some(2),
+                    currency: Some(currency.to_owned()),
+                    ..StyleProperties::default()
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+        let source = Workbook {
+            styles: currency_properties
+                .iter()
+                .map(|(id, properties)| Style {
+                    id: id.clone(),
+                    properties: properties.clone(),
+                    origin: None,
+                })
+                .collect(),
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![vec![
+                                Cell::new(Value::Number(12.34)),
+                                Cell::new(Value::Number(56.78)),
+                                Cell::new(Value::Number(90.12)),
+                            ]],
+                        )
+                        .unwrap(),
+                    ),
+                    SheetItem::Apply(Apply {
+                        target: ApplyTarget::Range(Range::parse("A1").unwrap()),
+                        styles: vec![currency_properties[0].0.clone()],
+                        origin: None,
+                    }),
+                    SheetItem::Apply(Apply {
+                        target: ApplyTarget::Range(Range::parse("B1").unwrap()),
+                        styles: vec![currency_properties[1].0.clone()],
+                        origin: None,
+                    }),
+                    SheetItem::Apply(Apply {
+                        target: ApplyTarget::Range(Range::parse("C1").unwrap()),
+                        styles: vec![currency_properties[2].0.clone()],
+                        origin: None,
+                    }),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let styles_xml = package_text(&exported.value, "xl/styles.xml");
+        for currency in ["KWD", "XCG", "ZWG"] {
+            assert!(
+                styles_xml.contains(&format!("formatCode=\"[$-{currency}]#,##0.00\"")),
+                "missing {currency} format in {styles_xml}"
+            );
+        }
+        let imported = import_xlsx(&exported.value, ConversionLimits::default()).unwrap();
+
+        for (_, properties) in currency_properties {
+            assert!(
+                imported
+                    .value
+                    .styles
+                    .iter()
+                    .any(|style| style.properties == properties),
+                "missing imported {properties:?}"
+            );
+        }
     }
 
     /// Marksheet decodes a CRLF inside a quoted field to one LF, so a CR that

@@ -217,8 +217,8 @@ than failed, since several are deliberately defective.
 The authoritative per-file records live in `../expectations.json`, and
 `../gate.py` holds every file to them in CI -- strictly in both directions, so
 a regression fails and a silent improvement fails too, with a message saying
-which record to promote. Current records over all 137 real-world files: **107
-byte-stable, 24 converge after one extra pass, 0 diverge, 6 correctly
+which record to promote. Current records over all 137 real-world files: **112
+byte-stable, 19 converge after one extra pass, 0 diverge, 6 correctly
 refused, 0 known-gap refusals** -- with no export or re-import failures at all.
 
 **Style identifiers are canonical on import and export.** Equal supported
@@ -226,6 +226,8 @@ refused, 0 known-gap refusals** -- with no export or re-import failures at all.
 records are discarded, and both directions sort the resulting properties by
 the same canonical key. On `gsheets/gantt_chart.xlsx` this makes the first
 import use 60 styles rather than emitting the former 105-record intermediate,
-so it is byte-stable immediately. The former divergent Google Sheets dashboard
-now converges after one pass; its remaining difference is a separate lossy
-currency-number-format projection, not an oscillation in style identifiers.
+so it is byte-stable immediately. Preserving ISO currency codes in the
+exporter's `[$-<ISO>]` format also moves five Google Sheets dashboard and
+inventory workbooks from one-pass convergence to immediate byte stability. The
+remaining 19 convergent records reflect other intentional lossy XLSX
+projections, not oscillation in style identifiers.
