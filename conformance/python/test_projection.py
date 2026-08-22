@@ -197,6 +197,70 @@ class ByteLevelTests(unittest.TestCase):
         self.assertNotIn("MS3101", codes(supported))
         self.assertNotIn("MS3102", codes(supported))
 
+    def test_duplicate_extension_is_rejected_without_duplicate_unknown_warning(self) -> None:
+        data = (
+            b'#!marksheet 0.1\n@sheet s "S"\n'
+            b'@extension demo@1 "instance"\nfirst\n@end\n'
+            b'@extension demo@1 "instance"\nsecond\n@end\n'
+        )
+        projection = project_bytes(data)
+
+        self.assertEqual(codes(projection), ["MS3103", "MS1301"])
+        self.assertEqual(len(projection["workbook"]["extensions"]), 1)
+        self.assertEqual(projection["workbook"]["extensions"][0]["name"], "instance")
+
+    def test_same_extension_instance_is_valid_on_different_sheets(self) -> None:
+        data = (
+            b'#!marksheet 0.1\n@sheet first "First"\n'
+            b'@extension demo@1 "instance"\none\n@end\n'
+            b'@sheet second "Second"\n'
+            b'@extension demo@1 "instance"\ntwo\n@end\n'
+        )
+        projection = project_bytes(data)
+
+        self.assertNotIn("MS1301", codes(projection))
+        self.assertEqual(codes(projection).count("MS3103"), 2)
+        self.assertEqual(len(projection["workbook"]["extensions"]), 2)
+
+    def test_workbook_extension_does_not_collide_with_sheet_named_workbook(self) -> None:
+        data = (
+            b'#!marksheet 0.1\n@extension demo@1 "instance"\nbook\n@end\n'
+            b'@sheet workbook "Workbook"\n'
+            b'@extension demo@1 "instance"\nsheet\n@end\n'
+        )
+        projection = project_bytes(data)
+
+        self.assertNotIn("MS1301", codes(projection))
+        self.assertEqual(codes(projection).count("MS3103"), 2)
+        self.assertEqual(
+            [extension["scope"] for extension in projection["workbook"]["extensions"]],
+            ["workbook", "workbook"],
+        )
+
+    def test_name_identifiers_reject_a1_and_r1c1_shapes_but_keep_a01(self) -> None:
+        data = (
+            b'#!marksheet 0.1\n'
+            b'@name a1 = s!A1\n'
+            b'@name r1c1 = s!A1\n'
+            b'@name a01 = s!A1\n'
+            b'@sheet s "S"\n@block A1 csv\nvalue\n@end\n'
+        )
+        projection = project_bytes(data)
+
+        self.assertEqual(codes(projection), ["MS1201", "MS1201"])
+        self.assertEqual([name["id"] for name in projection["workbook"]["names"]], ["a01"])
+
+    def test_oversized_r1c1_name_is_still_an_address_shape(self) -> None:
+        digits = b"9" * 5000
+        data = (
+            b'#!marksheet 0.1\n@name r'
+            + digits
+            + b'c1 = s!A1\n@sheet s "S"\n@block A1 csv\nvalue\n@end\n'
+        )
+        projection = project_bytes(data)
+
+        self.assertEqual(codes(projection), ["MS1201"])
+
     def test_coordinate_bounds_and_authored_blank_are_distinct(self) -> None:
         data = b'#!marksheet 0.1\n@sheet s "S"\n@block ZZZZ1000000 csv\n,\n@end\n'
         projection = project_bytes(data)

@@ -215,6 +215,21 @@ def parse_cell(value: str) -> dict[str, Any] | None:
     return {"column": column, "row": row}
 
 
+def resembles_cell_address(value: str) -> bool:
+    """Return whether a name would be read as an A1 or R1C1 reference.
+
+    This intentionally follows the reference model rather than a GUI's
+    smaller display grid. A leading-zero A1 row (for example ``a01``) is not a
+    coordinate and remains a valid identifier; R1C1 shapes are recognized for
+    any nonempty ASCII digit sequences, matching the model's lexical rule.
+    """
+
+    if parse_cell(value) is not None:
+        return True
+    match = re.fullmatch(r"R([0-9]+)C([0-9]+)", value.upper())
+    return match is not None
+
+
 def valid_extension_id(value: str) -> bool:
     match = EXTENSION_ID.fullmatch(value)
     if match is None or len(match.group(2)) > 20:
@@ -270,6 +285,7 @@ class MarksheetProjection:
         self._name_ids: dict[str, dict[str, Any]] = {}
         self._capabilities: dict[str, dict[str, Any]] = {}
         self._extensions: list[dict[str, Any]] = []
+        self._extension_scope_keys: list[tuple[str, ...]] = []
         self._seen_book = False
         self._current_sheet: dict[str, Any] | None = None
         # A recognized `@sheet` is a section boundary even when its arguments
@@ -595,7 +611,7 @@ class MarksheetProjection:
                 self.diagnostic("MS1101", line)
                 return
             identifier, target = match.groups()
-            if identifier in {"true", "false"}:
+            if resembles_cell_address(identifier) or identifier in {"true", "false"}:
                 self.diagnostic("MS1201", line)
                 return
             if identifier in self._name_ids or identifier in self._table_ids:
@@ -1141,9 +1157,17 @@ class MarksheetProjection:
             "span": span_of_line(line),
             "payload": {"span": [payload_start, payload_end], "byte_length": len(payload), "sha256": hashlib.sha256(payload).hexdigest()},
         }
-        if any(extension["scope"] == scope and extension["id"] == item["id"] and extension["name"] == item["name"] for extension in self._extensions):
+        scope_key = ("sheet", scope) if self._current_sheet is not None else ("workbook",)
+        if any(
+            existing_scope_key == scope_key
+            and extension["id"] == item["id"]
+            and extension["name"] == item["name"]
+            for extension, existing_scope_key in zip(self._extensions, self._extension_scope_keys)
+        ):
             self.duplicate_declaration(line)
+            return recovery_end
         self._extensions.append(item)
+        self._extension_scope_keys.append(scope_key)
         self.workbook["extensions"].append(item)
         return end_index + 1
 
