@@ -326,14 +326,12 @@ typed_identifier!(StyleId, "A workbook-scoped style identifier.");
 /// Reports whether an identifier would read as an A1 or R1C1 cell address
 /// rather than a name, compared case-insensitively, per SPEC section 4.1.
 ///
-/// This deliberately matches [`Coordinate::parse`], which is unbounded, rather
-/// than the smaller grid a spreadsheet GUI can address. The formula layer
-/// resolves any A1-shaped word to a reference using that same unbounded parse,
-/// so a name allowed outside the GUI's grid would be shadowed by a reference in
-/// every formula that used it: `@name xfe1` would parse, and `=xfe1` would then
-/// read cell `XFE1` instead of the name and silently evaluate to Blank. The
-/// rule must therefore stay a superset of whatever the formula layer can read
-/// as an address.
+/// This deliberately matches the unbounded A1 grammar rather than only the
+/// subset whose axes fit in [`Coordinate`], or the still smaller grid a
+/// spreadsheet GUI can address. The formula layer rejects syntactically A1
+/// words whose axes overflow, so allowing the same spelling as a name would
+/// make declaration and use disagree. The rule must therefore stay a superset
+/// of whatever the formula layer recognizes as an attempted address.
 ///
 /// Every producer and consumer of identifiers shares this one definition. An
 /// importer that minted a name the serializer rejects leaves a workbook that
@@ -341,7 +339,19 @@ typed_identifier!(StyleId, "A workbook-scoped style identifier.");
 /// renamed on import instead, with the approximation reported.
 #[must_use]
 pub fn resembles_cell_address(value: &str) -> bool {
-    Coordinate::parse(value).is_ok() || resembles_r1c1_address(value)
+    resembles_a1_address(value) || resembles_r1c1_address(value)
+}
+
+fn resembles_a1_address(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let Some(split) = bytes.iter().position(u8::is_ascii_digit) else {
+        return false;
+    };
+    let (column, row) = bytes.split_at(split);
+    !column.is_empty()
+        && column.iter().all(u8::is_ascii_alphabetic)
+        && row.first().is_some_and(|byte| matches!(byte, b'1'..=b'9'))
+        && row[1..].iter().all(u8::is_ascii_digit)
 }
 
 fn resembles_r1c1_address(value: &str) -> bool {
@@ -1648,12 +1658,14 @@ mod tests {
             "sales2024",
             "chartrange2",
             "a1048577",
+            "a18446744073709551616",
+            "zzzzzzzzzzzzzz1",
             "r0c0",
         ] {
             assert!(resembles_cell_address(address), "{address}");
         }
         // Not addresses in any shape.
-        for name in ["total", "q", "_hidden", "a", "r1c", "a0", "x_1"] {
+        for name in ["total", "q", "_hidden", "a", "r1c", "a0", "a01", "x_1"] {
             assert!(!resembles_cell_address(name), "{name}");
         }
     }

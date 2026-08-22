@@ -263,13 +263,14 @@ def parse_cell(value: str) -> dict[str, Any] | None:
 def resembles_cell_address(value: str) -> bool:
     """Return whether a name would be read as an A1 or R1C1 reference.
 
-    This intentionally follows the reference model rather than a GUI's
-    smaller display grid. A leading-zero A1 row (for example ``a01``) is not a
-    coordinate and remains a valid identifier; R1C1 shapes are recognized for
-    any nonempty ASCII digit sequences, matching the model's lexical rule.
+    This intentionally follows the unbounded lexical grammar rather than the
+    subset whose axes fit in u64, or a GUI's smaller display grid. A
+    leading-zero A1 row (for example ``a01``) is not an address and remains a
+    valid identifier; R1C1 shapes likewise recognize any nonempty ASCII digit
+    sequences.
     """
 
-    if parse_cell(value) is not None:
+    if CELL.fullmatch(value) is not None:
         return True
     match = re.fullmatch(r"R([0-9]+)C([0-9]+)", value.upper())
     return match is not None

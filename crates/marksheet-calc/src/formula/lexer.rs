@@ -1,6 +1,6 @@
 use std::fmt;
 
-use marksheet_model::{ByteSpan, CellError, Coordinate};
+use marksheet_model::{ByteSpan, CellError, Coordinate, CoordinateError};
 use serde::{Deserialize, Serialize};
 
 use super::FORMULA_SYNTAX_DIAGNOSTIC;
@@ -465,6 +465,18 @@ fn scan_word_or_cell(source: &str, cursor: &mut usize) -> Result<TokenKind, Form
         *cursor += 1;
     }
     let word = &source[start..*cursor];
+    // A following `(` makes this spelling a function identifier even when it
+    // would otherwise be a valid or overflowing A1 address. Formula
+    // whitespace is permitted between tokens, so inspect the next non-space
+    // byte rather than requiring adjacency.
+    if bytes[*cursor..]
+        .iter()
+        .copied()
+        .find(|byte| !is_formula_space(*byte))
+        == Some(b'(')
+    {
+        return Ok(TokenKind::Word(word.to_owned()));
+    }
     // Sheet and table identifiers may resemble A1 coordinates. Qualifiers are
     // adjacency-sensitive, so resolve that ambiguity here while the original
     // casing remains available: lowercase `a1!`/`a1[` starts an identifier,
@@ -481,8 +493,13 @@ fn scan_word_or_cell(source: &str, cursor: &mut usize) -> Result<TokenKind, Form
         return Ok(TokenKind::Word(word.to_owned()));
     }
     if looks_like_a1(word) {
-        return match parse_a1(word) {
-            Ok(reference) => Ok(TokenKind::Cell(reference)),
+        return match Coordinate::parse(word) {
+            Ok(coordinate) => Ok(TokenKind::Cell(A1Reference {
+                coordinate,
+                column_absolute: false,
+                row_absolute: false,
+            })),
+            Err(CoordinateError::Overflow) => Err(invalid_reference(start, *cursor)),
             // A1-shaped words are still valid names when their spelling is
             // not a valid coordinate, such as `a01`. Keep the invalid `$`
             // forms above strict: those are unambiguously authored refs.
@@ -585,6 +602,19 @@ mod tests {
             TokenKind::Cell(reference)
                 if reference.coordinate == Coordinate::parse("A1").unwrap()
         ));
+    }
+
+    #[test]
+    fn lexer_distinguishes_overflowing_references_from_function_identifiers() {
+        for source in ["=a18446744073709551616", "=zzzzzzzzzzzzzz1"] {
+            let error = lex(source).expect_err("overflowing A1 references stay invalid");
+            assert_eq!(error.kind, FormulaErrorKind::InvalidReference, "{source}");
+        }
+
+        for source in ["=a18446744073709551616()", "=zzzzzzzzzzzzzz1 \t()"] {
+            let tokens = lex(source).expect("function identifiers may resemble overflowing A1s");
+            assert!(matches!(&tokens[0].kind, TokenKind::Word(_)), "{source}");
+        }
     }
 
     #[test]

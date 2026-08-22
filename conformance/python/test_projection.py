@@ -633,18 +633,21 @@ class ByteLevelTests(unittest.TestCase):
             ["workbook", "workbook"],
         )
 
-    def test_name_identifiers_reject_a1_and_r1c1_shapes_but_keep_a01(self) -> None:
+    def test_name_identifiers_reject_unbounded_address_shapes_but_keep_invalid_a1_rows(self) -> None:
         data = (
             b'#!marksheet 0.1\n'
             b'@name a1 = s!A1\n'
             b'@name r1c1 = s!A1\n'
+            b'@name a18446744073709551616 = s!A1\n'
+            b'@name zzzzzzzzzzzzzz1 = s!A1\n'
+            b'@name a0 = s!A1\n'
             b'@name a01 = s!A1\n'
             b'@sheet s "S"\n@block A1 csv\nvalue\n@end\n'
         )
         projection = project_bytes(data)
 
-        self.assertEqual(codes(projection), ["MS1201", "MS1201"])
-        self.assertEqual([name["id"] for name in projection["workbook"]["names"]], ["a01"])
+        self.assertEqual(codes(projection), ["MS1201"] * 4)
+        self.assertEqual([name["id"] for name in projection["workbook"]["names"]], ["a0", "a01"])
 
     def test_oversized_r1c1_name_is_still_an_address_shape(self) -> None:
         digits = b"9" * 5000

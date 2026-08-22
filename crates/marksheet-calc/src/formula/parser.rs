@@ -826,6 +826,44 @@ mod tests {
     }
 
     #[test]
+    fn a1_shaped_words_are_contextual_function_identifiers() {
+        for (source, expected_name) in [
+            ("=A01()", "A01"),
+            ("=A0()", "A0"),
+            ("=a18446744073709551616()", "A18446744073709551616"),
+        ] {
+            assert!(matches!(
+                parsed(source).expression.kind,
+                ExprKind::Call { ref call }
+                    if call.name == expected_name && call.arguments.is_empty()
+            ));
+        }
+
+        assert!(matches!(
+            parsed("=A1").expression.kind,
+            ExprKind::Reference {
+                reference: Reference::Cell { .. }
+            }
+        ));
+        assert!(matches!(
+            parsed("=A1:B2").expression.kind,
+            ExprKind::Reference {
+                reference: Reference::Range { .. }
+            }
+        ));
+        assert!(matches!(
+            parsed("=a01").expression.kind,
+            ExprKind::Reference {
+                reference: Reference::Name { ref name }
+            } if name.as_str() == "a01"
+        ));
+
+        let error = parse("=a18446744073709551616", &ParseLimits::default())
+            .expect_err("an overflowing A1 spelling must not become a workbook name");
+        assert_eq!(error.kind, FormulaErrorKind::InvalidReference);
+    }
+
+    #[test]
     fn rejects_chained_comparison() {
         let error = parse("=1<2<3", &ParseLimits::default()).expect_err("invalid chain");
         assert_eq!(error.kind, FormulaErrorKind::ChainedComparison);

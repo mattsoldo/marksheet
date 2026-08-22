@@ -15,7 +15,7 @@ use marksheet_model::{
     ApplyTarget, Block, ByteSpan, Color, ColumnRange, Coordinate, Diagnostic, Fill, FillTarget,
     HorizontalAlignment, NameId, NameTarget, NumberFormat, Range, RowRange, SheetId, SheetItem,
     Style, StyleId, StyleProperties, Table, TableId, TableRegion, Value, VerticalAlignment,
-    Workbook, is_iso_4217_currency_code,
+    Workbook, is_iso_4217_currency_code, resembles_cell_address,
 };
 use marksheet_syntax::{
     ParseOptions, ParsedDocument, SourceMap, SyntaxLimits, parse_with_options_and_limits,
@@ -2687,7 +2687,7 @@ fn validate_name_identifier(new: &NameId, index: usize) -> Result<(), EditError>
             "boolean literals are reserved and cannot be workbook names",
         ));
     }
-    if Coordinate::parse(value).is_ok() || looks_like_r1c1(value) {
+    if resembles_cell_address(value) {
         return Err(operation_error(
             index,
             EditErrorKind::InvalidIdentifier,
@@ -2695,22 +2695,6 @@ fn validate_name_identifier(new: &NameId, index: usize) -> Result<(), EditError>
         ));
     }
     Ok(())
-}
-
-/// Whether `value` has the `R<digits>C<digits>` shape of an R1C1 cell
-/// address, compared case-insensitively as SPEC.md section 4.1 requires.
-fn looks_like_r1c1(value: &str) -> bool {
-    let upper = value.to_ascii_uppercase();
-    let Some(rest) = upper.strip_prefix('R') else {
-        return false;
-    };
-    let Some((row, column)) = rest.split_once('C') else {
-        return false;
-    };
-    !row.is_empty()
-        && !column.is_empty()
-        && row.bytes().all(|byte| byte.is_ascii_digit())
-        && column.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn plan_reference_rewrites(
@@ -4205,7 +4189,7 @@ mod tests {
     #[test]
     fn name_rename_rejects_identifiers_that_resemble_a_cell_address() {
         let before = include_bytes!("../../../tests/edit/rename_name_id.before.ms");
-        for invalid in ["r2", "r1c1"] {
+        for invalid in ["r2", "r1c1", "a18446744073709551616", "zzzzzzzzzzzzzz1"] {
             let error = EditTransaction::single(EditOperation::RenameNameId {
                 old: name("rate"),
                 new: NameId::parse(invalid).unwrap(),
@@ -4218,6 +4202,17 @@ mod tests {
                 "{invalid} should be rejected"
             );
             assert_eq!(error.operation_index, Some(0));
+        }
+
+        for valid in ["a0", "a01"] {
+            let result = execute_one(
+                before,
+                EditOperation::RenameNameId {
+                    old: name("rate"),
+                    new: NameId::parse(valid).unwrap(),
+                },
+            );
+            assert!(result.changed(), "{valid} should be accepted");
         }
     }
 
