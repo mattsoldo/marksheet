@@ -71,6 +71,14 @@ workbook can therefore be rejected with a `limit` error. This deliberate false
 positive prevents malformed quoting or comments from bypassing the bounds
 before parser diagnostics and CSV lowering could allocate unbounded work.
 
+The admitted source is then parsed with a second, syntax-aware limit policy.
+The maximum input and raw CSV-field sizes follow the session's source-byte
+limit; the parser also accepts at most 4,096 physical lines, 8,192 decoded CSV
+cells, 4,096 retained syntax diagnostics, and 4,096 block/table footprint
+reservations per sheet. A structured parser-limit outcome is returned as a
+worker `limit` error. Ordinary malformed-source diagnostics that happen to use
+the same `MS1101` or `MS1102` codes remain `invalid_source` errors.
+
 Before `serde_json` deserializes a raw Wasm request, the binding caps its UTF-8
 JSON at **32 MiB**. The browser client and worker apply the same structural and
 exact-message checks before posting to Wasm, returning a correlated `limit`

@@ -30,7 +30,7 @@ use marksheet_model::{
     ApplyTarget, ByteSpan, Coordinate, Diagnostic, ExtensionId, FillTarget, NameTarget, Range,
     Severity, Sheet, SheetId, SheetItem, Value, Workbook,
 };
-use marksheet_syntax::{ParseOptions, ParsedDocument, parse_with_options};
+use marksheet_syntax::{ParseOptions, ParsedDocument, SyntaxLimits, parse_with_options_and_limits};
 use marksheet_view::{
     ViewLimits, VisibleRegion as ViewVisibleRegion, VisibleRegionRequest, WorkbookView,
 };
@@ -1102,7 +1102,17 @@ struct PreparedSource {
 fn prepare_source(source: &[u8], limits: &SessionLimits) -> Result<PreparedSource, WorkerError> {
     validate_diagnostic_budget(source, limits)?;
     let options = extension_parse_options();
-    let document = parse_with_options(source, &options);
+    let document = parse_with_options_and_limits(source, &options, &syntax_limits(limits));
+    if document.resource_limit_exceeded() {
+        let (diagnostics, diagnostics_omitted) =
+            bounded_diagnostics(document.diagnostics, limits.max_diagnostics);
+        return Err(WorkerError::with_diagnostics(
+            WorkerErrorCode::Limit,
+            "source exceeds the worker syntax resource limits",
+            diagnostics,
+            diagnostics_omitted,
+        ));
+    }
     if has_unrecoverable_parse_errors(&document) {
         let (diagnostics, diagnostics_omitted) =
             bounded_diagnostics(document.diagnostics, limits.max_diagnostics);
@@ -1156,6 +1166,17 @@ fn prepare_source(source: &[u8], limits: &SessionLimits) -> Result<PreparedSourc
         extension_report,
         persistent_diagnostics,
     })
+}
+
+fn syntax_limits(session: &SessionLimits) -> SyntaxLimits {
+    SyntaxLimits {
+        max_input_bytes: Some(session.max_source_bytes),
+        max_physical_lines: Some(4_096),
+        max_csv_field_bytes: Some(session.max_source_bytes),
+        max_csv_cells: Some(8_192),
+        max_diagnostics: Some(4_096),
+        max_reservations_per_sheet: Some(4_096),
+    }
 }
 
 fn extension_registry() -> ExtensionRegistry<'static> {
@@ -2237,6 +2258,85 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn syntax_limit_policy_is_derived_without_expanding_the_public_session_contract() {
+        let session = SessionLimits {
+            max_source_bytes: 123_456,
+            ..SessionLimits::default()
+        };
+
+        assert_eq!(
+            syntax_limits(&session),
+            SyntaxLimits {
+                max_input_bytes: Some(123_456),
+                max_physical_lines: Some(4_096),
+                max_csv_field_bytes: Some(123_456),
+                max_csv_cells: Some(8_192),
+                max_diagnostics: Some(4_096),
+                max_reservations_per_sheet: Some(4_096),
+            }
+        );
+    }
+
+    #[test]
+    fn parser_physical_line_limit_is_atomic_during_source_replacement() {
+        // The raw admission scan deliberately counts LF-delimited records.
+        // Lone CR is nevertheless a physical-line boundary in Marksheet, so
+        // this exercises the syntax parser's structured resource outcome.
+        let mut limited = b"#!marksheet 0.1\r@sheet replacement \"Replacement\"\r".to_vec();
+        for _ in 0..4_095 {
+            limited.extend_from_slice(b"#\r");
+        }
+
+        let mut session =
+            WorkbenchSession::open(SOURCE.to_vec(), SessionLimits::default()).unwrap();
+        let error = session.replace_source(limited).unwrap_err();
+
+        assert_eq!(error.code, WorkerErrorCode::Limit);
+        assert!(error.message.contains("syntax resource limits"));
+        assert_eq!(error.diagnostics.len(), 1);
+        assert_eq!(error.diagnostics[0].code.as_str(), "MS1101");
+        assert_eq!(session.revision(), 1);
+        assert_eq!(session.source_bytes(), SOURCE);
+    }
+
+    #[test]
+    fn ordinary_ms1101_and_ms1102_remain_invalid_source_errors() {
+        for (source, expected_code) in [
+            (
+                b"#!marksheet 0.1\nunexpected\n@sheet s \"Sheet\"\n".as_slice(),
+                "MS1101",
+            ),
+            (
+                b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\nvalue\n".as_slice(),
+                "MS1102",
+            ),
+        ] {
+            let error =
+                WorkbenchSession::open(source.to_vec(), SessionLimits::default()).unwrap_err();
+
+            assert_eq!(error.code, WorkerErrorCode::InvalidSource);
+            assert!(
+                error
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code.as_str() == expected_code)
+            );
+        }
+    }
+
+    #[test]
+    fn valid_csv_field_larger_than_one_mib_uses_the_session_source_limit() {
+        let mut source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\n".to_vec();
+        source.extend(std::iter::repeat_n(b'x', 1024 * 1024 + 1));
+        source.extend_from_slice(b"\n@end\n");
+
+        let session = WorkbenchSession::open(source, SessionLimits::default())
+            .expect("the Wasm parser policy follows the larger session source budget");
+
+        assert_eq!(session.snapshot().sheets[0].authored_cell_count, 1);
     }
 
     #[test]
