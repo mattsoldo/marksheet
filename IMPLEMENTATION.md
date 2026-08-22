@@ -187,8 +187,27 @@ unbounded for API compatibility. Hosts opening untrusted input should call
 source and bounded CST/source-map container spans but never exposes a semantic
 workbook. CSV limit recovery still locates the outer `@end` before declining to
 allocate decoded fields. A finite diagnostic cap reserves its final retained
-slot for an explicit resource-limit marker, and the footprint-reservation cap
-bounds the current pairwise overlap check.
+slot for an explicit resource-limit marker. Footprint overlap validation uses
+row and column interval indexes rather than pairwise scans; the 100,000
+reservations-per-sheet default bounds retained index state, while the aggregate
+2,000,000-cell default also bounds the total accepted footprint area. The
+reservation ceiling includes headroom above the largest checked-in XLSX corpus
+import without restoring unbounded overlap work.
+
+`ParsedDocument` also carries a structured `resource_limit_exceeded` outcome.
+Hosts must use that outcome instead of inferring a limit failure from `MS1101`
+or `MS1102`, because ordinary malformed source uses those codes too. The
+reference CLI's central Marksheet parse gateway applies `SyntaxLimits::default`
+to validation, calculation, formatting, semantic diff, conversion, and every
+automation/tool-server route. Parser-limited automation results use
+`error.kind:"resource_limit"` without a partial workbook or write, and a
+parser-limited conversion is `MS4101` rather than the generic `MS4105` source
+rejection.
+
+These CLI limits are fixed defaults in Draft 0.1; there is no bypass or tuning
+flag. Bounded reads for every non-automation CLI path, finite-limit adoption by
+the Wasm surface, and reusable edit-transaction parse limits remain follow-on
+work. The legacy syntax-library wrappers remain unbounded as documented above.
 
 ## 6. Workbook intermediate representation
 

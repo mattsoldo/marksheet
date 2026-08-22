@@ -76,7 +76,7 @@ impl Default for SyntaxLimits {
             max_csv_field_bytes: Some(1024 * 1024),
             max_csv_cells: Some(2_000_000),
             max_diagnostics: Some(1_000),
-            max_reservations_per_sheet: Some(4_096),
+            max_reservations_per_sheet: Some(100_000),
         }
     }
 }
@@ -166,6 +166,7 @@ impl DiagnosticCollector {
 #[derive(Clone, Debug)]
 pub struct ParsedDocument {
     source: Vec<u8>,
+    resource_limit_exceeded: bool,
     pub cst: Cst,
     /// Syntax-owned locations usable even when semantic lowering recovered.
     pub source_map: SourceMap,
@@ -179,6 +180,17 @@ impl ParsedDocument {
     #[must_use]
     pub fn source_bytes(&self) -> &[u8] {
         &self.source
+    }
+
+    /// Reports whether this parse exceeded one of the explicitly configured
+    /// [`SyntaxLimits`].
+    ///
+    /// This is intentionally independent from diagnostic codes: malformed
+    /// source can also produce `MS1101` or `MS1102` without reaching a host
+    /// resource limit.
+    #[must_use]
+    pub const fn resource_limit_exceeded(&self) -> bool {
+        self.resource_limit_exceeded
     }
 
     #[must_use]
@@ -256,8 +268,10 @@ pub fn parse_with_options_and_limits(
     } else {
         workbook
     };
+    let resource_limit_exceeded = diagnostics.resource_limit_exceeded();
     ParsedDocument {
         source: source.to_vec(),
+        resource_limit_exceeded,
         cst: scanned.cst,
         source_map,
         workbook,
@@ -889,7 +903,7 @@ mod tests {
         assert!(defaults.max_csv_field_bytes.is_some());
         assert!(defaults.max_csv_cells.is_some());
         assert!(defaults.max_diagnostics.is_some());
-        assert!(defaults.max_reservations_per_sheet.is_some());
+        assert_eq!(defaults.max_reservations_per_sheet, Some(100_000));
 
         let source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\n1,2\n@end\n";
         let options = ParseOptions::default();
@@ -900,6 +914,54 @@ mod tests {
         assert_eq!(legacy.workbook, explicit.workbook);
         assert_eq!(legacy.diagnostics, explicit.diagnostics);
         assert_eq!(parse(source).workbook, legacy.workbook);
+    }
+
+    #[test]
+    fn default_reservation_limit_accepts_more_than_the_previous_linear_bound() {
+        use std::fmt::Write as _;
+
+        let mut source = String::from("#!marksheet 0.1\n@sheet s \"Sheet\"\n");
+        for row in 1..=4_097 {
+            writeln!(source, "@block A{row} csv\n{row}\n@end").unwrap();
+        }
+
+        let document = parse_with_options_and_limits(
+            source.as_bytes(),
+            &ParseOptions::default(),
+            &SyntaxLimits::default(),
+        );
+
+        assert!(!document.resource_limit_exceeded());
+        assert!(document.workbook.is_some());
+        assert!(!document.has_errors(), "{:?}", document.diagnostics);
+    }
+
+    #[test]
+    fn ordinary_ms1101_and_ms1102_diagnostics_are_not_resource_outcomes() {
+        for (source, expected_code) in [
+            (
+                b"#!marksheet 0.1\nunexpected\n@sheet s \"Sheet\"\n".as_slice(),
+                "MS1101",
+            ),
+            (
+                b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\nvalue\n".as_slice(),
+                "MS1102",
+            ),
+        ] {
+            let document = parse_with_options_and_limits(
+                source,
+                &ParseOptions::default(),
+                &SyntaxLimits::default(),
+            );
+
+            assert!(
+                document
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code.as_str() == expected_code)
+            );
+            assert!(!document.resource_limit_exceeded());
+        }
     }
 
     #[test]
@@ -923,6 +985,7 @@ mod tests {
             assert!(document.workbook.is_none());
             assert_eq!(document.diagnostics.len(), 1);
             assert_eq!(document.diagnostics[0].code.as_str(), "MS1101");
+            assert!(document.resource_limit_exceeded());
         }
     }
 

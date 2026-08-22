@@ -249,6 +249,219 @@ fn automation_refuses_oversized_source_before_parsing() {
 }
 
 #[test]
+fn parser_resource_limits_are_structured_refusals_for_every_automation_route() {
+    let source = parser_limited_marksheet();
+    assert!(source.len() < 32 * 1024 * 1024);
+    let workbook = TempFile::write("automation-parser-limited.ms", &source);
+
+    let inspect = marksheet()
+        .arg("inspect")
+        .arg(workbook.path())
+        .output()
+        .expect("CLI executes");
+    assert_parser_resource_failure(&inspect, "marksheet-inspect@1");
+    let inspect: serde_json::Value =
+        serde_json::from_slice(&inspect.stdout).expect("valid inspect refusal JSON");
+    assert_eq!(inspect["workbook"], serde_json::Value::Null);
+
+    let get = marksheet()
+        .arg("get")
+        .arg(workbook.path())
+        .arg("s!A1")
+        .output()
+        .expect("CLI executes");
+    assert_parser_resource_failure(&get, "marksheet-get@1");
+
+    let format = marksheet()
+        .args(["fmt", "--format", "json"])
+        .arg(workbook.path())
+        .output()
+        .expect("CLI executes");
+    assert_parser_resource_failure(&format, "marksheet-format@1");
+    let format: serde_json::Value =
+        serde_json::from_slice(&format.stdout).expect("valid format refusal JSON");
+    assert_eq!(format["changed"], false);
+
+    for mut command in [
+        {
+            let mut command = marksheet();
+            command
+                .arg("set")
+                .arg(workbook.path())
+                .args(["s!A1", "replacement"]);
+            command
+        },
+        {
+            let mut command = marksheet();
+            command
+                .arg("append-table-row")
+                .arg(workbook.path())
+                .arg("data")
+                .args(["--value", "replacement"]);
+            command
+        },
+    ] {
+        let output = command.output().expect("CLI executes");
+        assert_parser_resource_failure(&output, "marksheet-edit@1");
+        let output: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("valid edit refusal JSON");
+        assert_eq!(output["changed"], false);
+        assert_eq!(output["valid"], false);
+        assert!(output["patches"].as_array().unwrap().is_empty());
+    }
+
+    let check = marksheet()
+        .args(["check", "--format", "json"])
+        .arg(workbook.path())
+        .output()
+        .expect("CLI executes");
+    assert_eq!(check.status.code(), Some(1));
+    let check: serde_json::Value = serde_json::from_slice(&check.stdout).expect("valid check JSON");
+    assert_eq!(check["diagnostics"][0]["code"], "MS1102");
+    assert!(
+        check["diagnostics"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("raw bytes"))
+    );
+
+    assert_eq!(fs::read(workbook.path()).expect("read source"), source);
+}
+
+#[test]
+fn malformed_ms1101_and_ms1102_remain_ordinary_invalid_base_failures() {
+    for (name, source, code) in [
+        (
+            "ordinary-ms1101.ms",
+            b"#!marksheet 0.1\nunexpected\n@sheet s \"Sheet\"\n".as_slice(),
+            "MS1101",
+        ),
+        (
+            "ordinary-ms1102.ms",
+            b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\nvalue\n".as_slice(),
+            "MS1102",
+        ),
+    ] {
+        let workbook = TempFile::write(name, source);
+        let output = marksheet()
+            .arg("get")
+            .arg(workbook.path())
+            .arg("s!A1")
+            .output()
+            .expect("CLI executes");
+
+        assert_eq!(output.status.code(), Some(1));
+        let output: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("valid get refusal JSON");
+        assert_eq!(output["error"]["kind"], "invalid_base");
+        assert!(
+            output["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == code)
+        );
+    }
+}
+
+#[test]
+fn append_refuses_a_candidate_crossing_a_parser_limit_without_candidate_spans() {
+    let source = append_candidate_at_physical_line_limit();
+    assert_eq!(
+        source
+            .iter()
+            .fold(0usize, |lines, byte| lines + usize::from(*byte == b'\n')),
+        1_000_000
+    );
+    let workbook = TempFile::write("automation-append-parser-limit.ms", &source);
+
+    let output = marksheet()
+        .arg("append-table-row")
+        .arg(workbook.path())
+        .arg("data")
+        .args(["--value", "new"])
+        .output()
+        .expect("CLI executes");
+
+    assert_eq!(output.status.code(), Some(1));
+    let output: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid edit refusal JSON");
+    assert_eq!(output["error"]["kind"], "resource_limit");
+    assert_eq!(output["changed"], false);
+    assert!(output["patches"].as_array().unwrap().is_empty());
+    let diagnostics = output["diagnostics"].as_array().unwrap();
+    assert!(!diagnostics.is_empty());
+    for diagnostic in diagnostics {
+        assert!(diagnostic["primary"]["end"].as_u64().unwrap() <= source.len() as u64);
+        for related in diagnostic["related"].as_array().unwrap() {
+            assert!(related["span"]["end"].as_u64().unwrap() <= source.len() as u64);
+        }
+    }
+    assert_eq!(fs::read(workbook.path()).expect("read source"), source);
+}
+
+#[test]
+fn format_classifies_a_candidate_crossing_a_parser_limit_without_writing() {
+    let source = append_candidate_at_physical_line_limit();
+    let workbook = TempFile::write("automation-format-parser-limit.ms", &source);
+
+    let output = marksheet()
+        .args(["fmt", "--format", "json"])
+        .arg(workbook.path())
+        .output()
+        .expect("CLI executes");
+
+    assert_eq!(output.status.code(), Some(1));
+    let output: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid format refusal JSON");
+    assert_eq!(output["error"]["kind"], "resource_limit");
+    assert_eq!(output["changed"], false);
+    assert_eq!(output["would_change"], false);
+    assert!(output["patches"].as_array().unwrap().is_empty());
+    let diagnostics = output["diagnostics"].as_array().unwrap();
+    assert!(!diagnostics.is_empty());
+    assert!(diagnostics.iter().all(|diagnostic| {
+        diagnostic["primary"]["end"]
+            .as_u64()
+            .is_some_and(|end| end <= source.len() as u64)
+    }));
+    assert_eq!(fs::read(workbook.path()).expect("read source"), source);
+}
+
+#[test]
+fn human_format_refuses_a_candidate_crossing_a_parser_limit_without_writing() {
+    let source = append_candidate_at_physical_line_limit();
+    let workbook = TempFile::write("human-format-parser-limit.ms", &source);
+
+    let check = marksheet()
+        .args(["fmt", "--check"])
+        .arg(workbook.path())
+        .output()
+        .expect("CLI executes");
+
+    assert_eq!(check.status.code(), Some(1));
+    assert!(
+        text(&check.stderr).contains("MS1101"),
+        "stderr: {}",
+        text(&check.stderr)
+    );
+    assert_eq!(fs::read(workbook.path()).expect("read source"), source);
+
+    let format = marksheet()
+        .arg("fmt")
+        .arg(workbook.path())
+        .output()
+        .expect("CLI executes");
+
+    assert_eq!(format.status.code(), Some(1));
+    assert!(
+        text(&format.stderr).contains("MS1101"),
+        "stderr: {}",
+        text(&format.stderr)
+    );
+    assert_eq!(fs::read(workbook.path()).expect("read source"), source);
+}
+
+#[test]
 fn json_format_reports_its_own_exact_guarded_patch() {
     let source = fs::read(workspace_file("tests/roundtrip/canonical_mixed_input.ms"))
         .expect("read noncanonical fixture");
@@ -496,6 +709,31 @@ fn json_format_locates_diagnostics_in_the_source_it_reports() {
 
 fn marksheet() -> Command {
     Command::new(env!("CARGO_BIN_EXE_marksheet"))
+}
+
+fn parser_limited_marksheet() -> Vec<u8> {
+    let mut source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@table data A1 csv\n\"".to_vec();
+    source.extend(std::iter::repeat_n(b'x', 1024 * 1024 + 1));
+    source.extend_from_slice(b"\"\n@end\n");
+    source
+}
+
+fn append_candidate_at_physical_line_limit() -> Vec<u8> {
+    let mut source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@table data A1 csv\nH\n@end\n@extension opaque@1 \"padding\"\n".to_vec();
+    source.extend(std::iter::repeat_n(b'\n', 999_993));
+    source.extend_from_slice(b"@end\n");
+    source
+}
+
+fn assert_parser_resource_failure(output: &std::process::Output, version: &str) {
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty(), "stderr: {}", text(&output.stderr));
+    let output: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid automation refusal JSON");
+    assert_eq!(output["version"], version);
+    assert_eq!(output["status"], "invalid");
+    assert_eq!(output["error"]["kind"], "resource_limit");
+    assert_eq!(output["diagnostics"][0]["code"], "MS1102");
 }
 
 fn text(bytes: &[u8]) -> String {

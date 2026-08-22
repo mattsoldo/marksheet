@@ -28,6 +28,9 @@ pub(crate) fn inspect(path: &Path) -> Result<ExitCode, commands::CliError> {
         return print_inspect_resource_failure(path);
     };
     let document = commands::parse_with_extensions(&source);
+    if document.parsed.resource_limit_exceeded() {
+        return print_inspect_parse_resource_failure(&source, &document.diagnostics);
+    }
     let mut diagnostics = document.diagnostics.clone();
     let mut prepared = None;
 
@@ -74,15 +77,8 @@ pub(crate) fn get(
     };
     let document = commands::parse_with_extensions(&source);
     let mut diagnostics = document.diagnostics.clone();
-    if document.parsed.has_non_formula_errors() || !document.capabilities_complete {
-        return print_get_failure(
-            &source,
-            target,
-            calculated,
-            &diagnostics,
-            "invalid_base",
-            "workbook is incomplete",
-        );
+    if let Some(exit) = reject_get_base(&source, target, calculated, &document)? {
+        return Ok(exit);
     }
     let workbook = document
         .parsed
@@ -182,6 +178,15 @@ pub(crate) fn format(path: &Path, check: bool) -> Result<ExitCode, commands::Cli
     };
     let document = commands::parse_with_extensions(&source);
     let mut diagnostics = document.diagnostics.clone();
+    if document.parsed.resource_limit_exceeded() {
+        return print_format_failure(
+            &source,
+            check,
+            &diagnostics,
+            "resource_limit",
+            "source exceeds a configured parser limit",
+        );
+    }
     if document.parsed.has_non_formula_errors() || !document.capabilities_complete {
         return print_format_failure(
             &source,
@@ -233,9 +238,20 @@ pub(crate) fn format(path: &Path, check: bool) -> Result<ExitCode, commands::Cli
             "formatted source cannot fit in the bounded exact-patch response",
         );
     }
-    let Ok(formatted_diagnostics) = validate_format_candidate(&source, &formatted, &diagnostics)
-    else {
-        return print_format_regression(&source, &formatted, check, &diagnostics);
+    let formatted_diagnostics = match validate_format_candidate(&source, &formatted, &diagnostics) {
+        Ok(diagnostics) => diagnostics,
+        Err(FormatCandidateError::ResourceLimit) => {
+            return print_format_failure(
+                &source,
+                check,
+                &diagnostics,
+                "resource_limit",
+                "formatted source would exceed a configured parser limit",
+            );
+        }
+        Err(FormatCandidateError::Invalid) => {
+            return print_format_regression(&source, &formatted, check, &diagnostics);
+        }
     };
     if check {
         let proposed_valid = !formatted_diagnostics
@@ -358,7 +374,13 @@ struct Revalidated {
     /// Whether the source would pass the same admission gate the base source
     /// passed: parseable, capability-complete, and free of formula errors.
     admissible: bool,
+    resource_limit_exceeded: bool,
     diagnostics: Vec<Diagnostic>,
+}
+
+enum FormatCandidateError {
+    Invalid,
+    ResourceLimit,
 }
 
 /// Rechecks candidate source against the admission gate exactly.
@@ -384,6 +406,7 @@ fn revalidate(source: &[u8]) -> Revalidated {
         admissible: !document.parsed.has_non_formula_errors()
             && document.capabilities_complete
             && !formula_errors,
+        resource_limit_exceeded: document.parsed.resource_limit_exceeded(),
         diagnostics,
     }
 }
@@ -394,15 +417,17 @@ fn validate_format_candidate(
     source: &[u8],
     formatted: &[u8],
     diagnostics: &[Diagnostic],
-) -> Result<Vec<Diagnostic>, Vec<Diagnostic>> {
+) -> Result<Vec<Diagnostic>, FormatCandidateError> {
     if source == formatted {
         return Ok(diagnostics.to_vec());
     }
     let revalidated = revalidate(formatted);
-    if revalidated.admissible {
+    if revalidated.resource_limit_exceeded {
+        Err(FormatCandidateError::ResourceLimit)
+    } else if revalidated.admissible {
         Ok(revalidated.diagnostics)
     } else {
-        Err(revalidated.diagnostics)
+        Err(FormatCandidateError::Invalid)
     }
 }
 
@@ -489,6 +514,16 @@ pub(crate) fn set(
         return print_edit_resource_failure(path, "set_cell", target);
     };
     let document = commands::parse_with_extensions(&source);
+    if document.parsed.resource_limit_exceeded() {
+        return print_edit_failure(
+            &source,
+            "set_cell",
+            target,
+            &document.diagnostics,
+            "resource_limit",
+            "source exceeds a configured parser limit",
+        );
+    }
     if document.parsed.has_non_formula_errors() || !document.capabilities_complete {
         return print_edit_failure(
             &source,
@@ -578,6 +613,16 @@ pub(crate) fn append_table_row(
         return print_edit_resource_failure(path, "append_table_row", table);
     };
     let document = commands::parse_with_extensions(&source);
+    if document.parsed.resource_limit_exceeded() {
+        return print_edit_failure(
+            &source,
+            "append_table_row",
+            table,
+            &document.diagnostics,
+            "resource_limit",
+            "source exceeds a configured parser limit",
+        );
+    }
     if document.parsed.has_non_formula_errors() || !document.capabilities_complete {
         return print_edit_failure(
             &source,
@@ -653,6 +698,9 @@ fn execute_edit(
                 );
             }
             let final_document = commands::parse_with_extensions(&result.source);
+            if final_document.parsed.resource_limit_exceeded() {
+                return refuse_limited_edit(source, operation, target, &diagnostics);
+            }
             let mut final_diagnostics = result.diagnostics.clone();
             final_diagnostics.extend(final_document.diagnostics);
             commands::sort_and_deduplicate_diagnostics(&mut final_diagnostics);
@@ -872,6 +920,30 @@ fn print_get_failure(
     Ok(ExitCode::from(1))
 }
 
+fn reject_get_base(
+    source: &[u8],
+    target: &str,
+    calculated: bool,
+    document: &commands::CliParsedDocument,
+) -> Result<Option<ExitCode>, commands::CliError> {
+    let (kind, message) = if document.parsed.resource_limit_exceeded() {
+        ("resource_limit", "source exceeds a configured parser limit")
+    } else if document.parsed.has_non_formula_errors() || !document.capabilities_complete {
+        ("invalid_base", "workbook is incomplete")
+    } else {
+        return Ok(None);
+    };
+    print_get_failure(
+        source,
+        target,
+        calculated,
+        &document.diagnostics,
+        kind,
+        message,
+    )
+    .map(Some)
+}
+
 fn print_inspect_resource_failure(path: &Path) -> Result<ExitCode, commands::CliError> {
     let output = InspectOutput {
         version: "marksheet-inspect@1",
@@ -883,6 +955,26 @@ fn print_inspect_resource_failure(path: &Path) -> Result<ExitCode, commands::Cli
         error: Some(AutomationError {
             kind: "resource_limit",
             message: "source exceeds the 32 MiB automation limit",
+        }),
+    };
+    print_json(&output)?;
+    Ok(ExitCode::from(1))
+}
+
+fn print_inspect_parse_resource_failure(
+    source: &[u8],
+    diagnostics: &[Diagnostic],
+) -> Result<ExitCode, commands::CliError> {
+    let output = InspectOutput {
+        version: "marksheet-inspect@1",
+        profile: "portable-a1@1",
+        status: "invalid",
+        source: SourceVersion::new(source),
+        workbook: None,
+        diagnostics: json_diagnostics(source, diagnostics),
+        error: Some(AutomationError {
+            kind: "resource_limit",
+            message: "source exceeds a configured parser limit",
         }),
     };
     print_json(&output)?;
@@ -1026,6 +1118,22 @@ fn print_edit_failure(
     };
     print_json(&output)?;
     Ok(ExitCode::from(1))
+}
+
+fn refuse_limited_edit(
+    source: &[u8],
+    operation: &'static str,
+    target: &str,
+    diagnostics: &[Diagnostic],
+) -> Result<ExitCode, commands::CliError> {
+    print_edit_failure(
+        source,
+        operation,
+        target,
+        diagnostics,
+        "resource_limit",
+        "edited source would exceed a configured parser limit",
+    )
 }
 
 fn edit_error_kind(kind: EditErrorKind) -> &'static str {
@@ -1424,17 +1532,13 @@ mod tests {
 
     #[test]
     fn changed_format_candidate_must_pass_admission() {
-        let diagnostics = validate_format_candidate(
+        let error = validate_format_candidate(
             b"#!marksheet 0.1\n",
             b"#!marksheet 0.1\n@sheet broken\n",
             &[],
         )
         .expect_err("an invalid changed candidate must be refused in every mode");
 
-        assert!(
-            diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.severity == Severity::Error)
-        );
+        assert!(matches!(error, FormatCandidateError::Invalid));
     }
 }

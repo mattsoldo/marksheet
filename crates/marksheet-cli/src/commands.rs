@@ -241,6 +241,22 @@ fn validated_workbook(
     strict: bool,
 ) -> Result<marksheet_model::Workbook, marksheet_convert::ConvertError> {
     let mut document = parse_with_extensions(source);
+    if document.parsed.resource_limit_exceeded() {
+        let detail = document
+            .parsed
+            .diagnostics
+            .iter()
+            .rev()
+            .find(|diagnostic| diagnostic.severity == Severity::Error)
+            .map_or_else(
+                || "configured Marksheet parser limit exceeded".to_owned(),
+                |diagnostic| format!("{}: {}", diagnostic.code, diagnostic.message),
+            );
+        return Err(conversion_error(
+            marksheet_convert::ConvertErrorCode::ResourceLimit,
+            format!("Marksheet input exceeds a configured parser limit ({detail})"),
+        ));
+    }
     if document.parsed.has_non_formula_errors() || !document.capabilities_complete {
         let codes = document
             .diagnostics
@@ -573,7 +589,11 @@ fn source_span_index_overlaps(index: &BTreeSet<ByteSpan>, candidate: ByteSpan) -
 pub(crate) fn parse_with_extensions(source: &[u8]) -> CliParsedDocument {
     let registry = marksheet_extensions::ExtensionRegistry::with_assertions();
     let options = cli_parse_options();
-    let parsed = marksheet_syntax::parse_with_options(source, &options);
+    let parsed = marksheet_syntax::parse_with_options_and_limits(
+        source,
+        &options,
+        &marksheet_syntax::SyntaxLimits::default(),
+    );
     let mut diagnostics = parsed.diagnostics.clone();
     let mut capabilities_complete = true;
     if let Some(workbook) = parsed.workbook.as_ref() {
@@ -929,6 +949,17 @@ pub(crate) fn format(path: &Path, check: bool) -> Result<ExitCode, CliError> {
         }
     };
 
+    if source != formatted {
+        if let Err(diagnostics) = validate_human_format_candidate(&formatted) {
+            // Render against the candidate bytes: these diagnostics were
+            // produced by reparsing the canonical result, which has not been
+            // written and can differ in both spans and line structure.
+            crate::render::render_human(path, &formatted, &diagnostics)
+                .map_err(CliError::Render)?;
+            return Ok(ExitCode::from(1));
+        }
+    }
+
     if check {
         if source == formatted {
             return Ok(ExitCode::SUCCESS);
@@ -947,6 +978,38 @@ pub(crate) fn format(path: &Path, check: bool) -> Result<ExitCode, CliError> {
         return Ok(ExitCode::from(1));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Reapplies the CLI admission gate to a changed canonical candidate before
+/// either reporting it as the expected result or replacing the source file.
+fn validate_human_format_candidate(source: &[u8]) -> Result<(), Vec<Diagnostic>> {
+    let document = parse_with_extensions(source);
+    if document.parsed.has_non_formula_errors() || !document.capabilities_complete {
+        return Err(document.diagnostics);
+    }
+
+    let mut formula_diagnostics = document
+        .parsed
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.severity == Severity::Error
+                && diagnostic.code.as_str() == marksheet_calc::formula::FORMULA_SYNTAX_DIAGNOSTIC
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if let Some(workbook) = document.parsed.workbook.as_ref() {
+        formula_diagnostics.extend(validate_parsed_formulas(&document.parsed, workbook));
+    }
+    sort_and_deduplicate_diagnostics(&mut formula_diagnostics);
+    if formula_diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity == Severity::Error)
+    {
+        Err(formula_diagnostics)
+    } else {
+        Ok(())
+    }
 }
 
 pub(crate) fn read_source(path: &Path) -> Result<Vec<u8>, CliError> {

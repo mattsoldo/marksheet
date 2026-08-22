@@ -240,6 +240,58 @@ fn conversion_errors_do_not_replace_an_existing_destination() {
 }
 
 #[test]
+fn marksheet_parser_limits_report_ms4101_without_replacing_destination() {
+    let temporary = TempDirectory::new("parser-limit-no-write");
+    let source = temporary.path().join("parser-limited.ms");
+    fs::write(&source, parser_limited_marksheet()).expect("write parser-limited source");
+    let output = temporary.path().join("protected.xlsx");
+    fs::write(&output, b"existing destination").expect("write sentinel");
+
+    let result = convert(
+        &source,
+        "xlsx",
+        &["--output", output.to_str().expect("UTF-8 path")],
+    );
+
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(
+        fs::read(output).expect("read sentinel"),
+        b"existing destination"
+    );
+    let conversion_report = report(&result);
+    assert_eq!(conversion_report["fidelity"], "unsupported");
+    assert_eq!(conversion_report["diagnostics"][0]["code"], "MS4101");
+    assert_eq!(
+        conversion_report["outcomes"][0]["feature"],
+        "resource_limit"
+    );
+    assert!(
+        conversion_report["diagnostics"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("MS1102"))
+    );
+
+    let mixed = temporary.path().join("malformed-and-parser-limited.ms");
+    fs::write(&mixed, mixed_parser_limited_marksheet()).expect("write mixed invalid source");
+    let mixed_output = temporary.path().join("mixed-protected.xlsx");
+    fs::write(&mixed_output, b"mixed destination").expect("write mixed sentinel");
+    let mixed_result = convert(
+        &mixed,
+        "xlsx",
+        &["--output", mixed_output.to_str().expect("UTF-8 path")],
+    );
+    assert_eq!(mixed_result.status.code(), Some(1));
+    assert_eq!(fs::read(mixed_output).unwrap(), b"mixed destination");
+    let mixed_report = report(&mixed_result);
+    assert_eq!(mixed_report["diagnostics"][0]["code"], "MS4101");
+    let message = mixed_report["diagnostics"][0]["message"]
+        .as_str()
+        .expect("diagnostic message");
+    assert!(message.contains("MS1102"), "{message}");
+    assert!(!message.contains("MS1101"), "{message}");
+}
+
+#[test]
 fn malformed_marksheet_formula_preserves_conversion_detail_and_destination() {
     let temporary = TempDirectory::new("formula-invalid-no-write");
     let invalid = temporary.path().join("invalid-formula.ms");
@@ -490,6 +542,20 @@ fn fixture(relative: &str) -> PathBuf {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn parser_limited_marksheet() -> Vec<u8> {
+    let mut source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\n\"".to_vec();
+    source.extend(std::iter::repeat_n(b'x', 1024 * 1024 + 1));
+    source.extend_from_slice(b"\"\n@end\n");
+    source
+}
+
+fn mixed_parser_limited_marksheet() -> Vec<u8> {
+    let mut source = b"#!marksheet 0.1\nunexpected\n@sheet s \"Sheet\"\n@block A1 csv\n\"".to_vec();
+    source.extend(std::iter::repeat_n(b'x', 1024 * 1024 + 1));
+    source.extend_from_slice(b"\"\n@end\n");
+    source
 }
 
 struct TempDirectory {
