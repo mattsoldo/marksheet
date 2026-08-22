@@ -11,8 +11,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cargo run --quiet --manifest-path "$binding_dir/Cargo.toml" --bin generate_protocol -- --check
-cargo build --manifest-path "$binding_dir/Cargo.toml" --target wasm32-unknown-unknown
+cargo run --quiet --locked --manifest-path "$binding_dir/Cargo.toml" --bin generate_protocol -- --check
+cargo build --locked --manifest-path "$binding_dir/Cargo.toml" --target wasm32-unknown-unknown
 wasm-bindgen --target web --out-dir "$temp_dir" \
   "$binding_dir/target/wasm32-unknown-unknown/debug/marksheet_wasm.wasm"
 diff -u "$binding_dir/marksheet_wasm.d.ts" "$temp_dir/marksheet_wasm.d.ts"

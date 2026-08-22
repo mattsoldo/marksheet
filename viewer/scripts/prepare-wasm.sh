@@ -13,7 +13,7 @@ if ! command -v wasm-bindgen >/dev/null 2>&1; then
   exit 1
 fi
 
-cargo build --manifest-path "$binding_dir/Cargo.toml" \
+cargo build --locked --manifest-path "$binding_dir/Cargo.toml" \
   --target wasm32-unknown-unknown --release
 
 # This exact directory is ignored and contains generated build inputs only.

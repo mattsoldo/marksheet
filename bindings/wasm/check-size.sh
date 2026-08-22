@@ -5,7 +5,7 @@ binding_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 artifact="$binding_dir/target/wasm32-unknown-unknown/release/marksheet_wasm.wasm"
 limit_bytes=$((2 * 1024 * 1024))
 
-cargo build --manifest-path "$binding_dir/Cargo.toml" \
+cargo build --locked --manifest-path "$binding_dir/Cargo.toml" \
   --target wasm32-unknown-unknown --release
 
 actual_bytes=$(wc -c < "$artifact")

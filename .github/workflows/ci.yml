@@ -16,6 +16,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  msrv:
+    name: Root workspace MSRV (Rust 1.85.0)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.85.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.85.0"
+
+      - name: Check root workspace on MSRV
+        run: cargo check --workspace --all-targets --all-features --locked
+
   core:
     name: Core Rust
     runs-on: ubuntu-latest
@@ -44,14 +59,14 @@ jobs:
         run: cargo fmt --check
 
       - name: Run tests
-        run: cargo test --workspace --all-targets --all-features
+        run: cargo test --workspace --all-targets --all-features --locked
 
       - name: Validate coding-harness integration kit
         run: |
           python3 -m pip install --disable-pip-version-check -r tests/harness/requirements.txt
-          cargo build -p marksheet-cli
+          cargo build -p marksheet-cli --locked
           for example in integrations/skill/examples/*.ms; do
-            cargo run -q -p marksheet-cli -- check "$example"
+            cargo run -q -p marksheet-cli --locked -- check "$example"
           done
           python3 integrations/mcp/test_tool_server.py
           bash tests/harness/validate.sh
@@ -60,19 +75,19 @@ jobs:
         # Release build: the largest corpus workbook (81 sheets) converts in
         # seconds optimized and minutes unoptimized.
         run: |
-          cargo build --release -p marksheet-cli
+          cargo build --release -p marksheet-cli --locked
           python3 test-corpus/gate.py ./target/release/marksheet
 
       - name: Lint
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Check documentation
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --all-features --no-deps
+        run: cargo doc --workspace --all-features --no-deps --locked
 
       - name: Build release artifacts
-        run: cargo build --workspace --release --all-features
+        run: cargo build --workspace --release --all-features --locked
 
   formualizer:
     name: Isolated Formualizer spike
@@ -101,15 +116,15 @@ jobs:
         run: cargo fmt --manifest-path crates/marksheet-calc-formualizer/Cargo.toml --check
 
       - name: Test isolated spike
-        run: cargo test --manifest-path crates/marksheet-calc-formualizer/Cargo.toml --all-targets --features calc-link
+        run: cargo test --manifest-path crates/marksheet-calc-formualizer/Cargo.toml --all-targets --features calc-link --locked
 
       - name: Lint isolated spike
-        run: cargo clippy --manifest-path crates/marksheet-calc-formualizer/Cargo.toml --all-targets --features calc-link -- -D warnings
+        run: cargo clippy --manifest-path crates/marksheet-calc-formualizer/Cargo.toml --all-targets --features calc-link --locked -- -D warnings
 
       - name: Check spike documentation
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --manifest-path crates/marksheet-calc-formualizer/Cargo.toml --features calc-link --no-deps
+        run: cargo doc --manifest-path crates/marksheet-calc-formualizer/Cargo.toml --features calc-link --no-deps --locked
 
   fixtures:
     name: Fixture validation
@@ -187,18 +202,18 @@ jobs:
         run: cargo fmt --manifest-path bindings/wasm/Cargo.toml --all -- --check
 
       - name: Run native binding tests
-        run: cargo test --manifest-path bindings/wasm/Cargo.toml --all-targets --all-features
+        run: cargo test --manifest-path bindings/wasm/Cargo.toml --all-targets --all-features --locked
 
       - name: Lint native bindings
-        run: cargo clippy --manifest-path bindings/wasm/Cargo.toml --all-targets --all-features -- -D warnings
+        run: cargo clippy --manifest-path bindings/wasm/Cargo.toml --all-targets --all-features --locked -- -D warnings
 
       - name: Check binding documentation
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --manifest-path bindings/wasm/Cargo.toml --all-features --no-deps
+        run: cargo doc --manifest-path bindings/wasm/Cargo.toml --all-features --no-deps --locked
 
       - name: Build release Wasm
-        run: cargo build --manifest-path bindings/wasm/Cargo.toml --target wasm32-unknown-unknown --release --all-features
+        run: cargo build --manifest-path bindings/wasm/Cargo.toml --target wasm32-unknown-unknown --release --all-features --locked
 
       - name: Check browser ABI drift
         run: bindings/wasm/check-web-abi.sh
