@@ -121,7 +121,7 @@ corpus.
 
 ## Bugs this corpus found
 
-Sixteen defects so far, every one from a file some real tool actually wrote.
+Seventeen defects so far, every one from a file some real tool actually wrote.
 Regression tests accompany each fix.
 
 ### Found by the first 22 files
@@ -201,6 +201,14 @@ Regression tests accompany each fix.
     discovery, downstream diagnostics, and consumed-relationship reporting
     now follow that graph, so this conforming alternate layout imports and
     reaches a byte-stable Marksheet round trip.
+17. **Legal table names such as `Table1` were rewritten on export.** Marksheet
+    cell coordinates are intentionally unbounded, but Excel's grid ends at
+    `XFD1048576`; names whose apparent column lies beyond `XFD` are valid XLSX
+    table names. Table export now applies the bounded XLSX rule, shares the
+    case-insensitive namespace with mapped defined names, and rewrites
+    structured references through the resulting collision-free name map. This
+    moved seven table-bearing workbooks from one-pass convergence to immediate
+    byte stability.
 
 ## Round-trip stability
 
@@ -217,8 +225,8 @@ than failed, since several are deliberately defective.
 The authoritative per-file records live in `../expectations.json`, and
 `../gate.py` holds every file to them in CI -- strictly in both directions, so
 a regression fails and a silent improvement fails too, with a message saying
-which record to promote. Current records over all 137 real-world files: **112
-byte-stable, 19 converge after one extra pass, 0 diverge, 6 correctly
+which record to promote. Current records over all 137 real-world files: **119
+byte-stable, 12 converge after one extra pass, 0 diverge, 6 correctly
 refused, 0 known-gap refusals** -- with no export or re-import failures at all.
 
 **Style identifiers are canonical on import and export.** Equal supported
@@ -228,6 +236,8 @@ the same canonical key. On `gsheets/gantt_chart.xlsx` this makes the first
 import use 60 styles rather than emitting the former 105-record intermediate,
 so it is byte-stable immediately. Preserving ISO currency codes in the
 exporter's `[$-<ISO>]` format also moves five Google Sheets dashboard and
-inventory workbooks from one-pass convergence to immediate byte stability. The
-remaining 19 convergent records reflect other intentional lossy XLSX
-projections, not oscillation in style identifiers.
+inventory workbooks from one-pass convergence to immediate byte stability.
+Using Excel's bounded grid when validating table names moves another seven
+workbooks to immediate byte stability. The remaining 12 convergent records
+reflect other intentional lossy XLSX projections, not oscillation in style
+identifiers or table names.

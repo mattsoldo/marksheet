@@ -66,8 +66,8 @@ fn export_xlsx_inner(
         ConversionReport::new(FormatDescriptor::marksheet_ir(), FormatDescriptor::xlsx());
     let projected = project(workbook, limits)?;
     let sheet_labels = export_sheet_labels(&projected, &mut report);
-    let table_names = export_table_names(&projected, &mut report);
     let name_names = export_name_names(workbook, &mut report);
+    let table_names = export_table_names(&projected, &name_names, &mut report);
     let symbols = FormulaSymbols {
         sheet_labels: projected
             .sheets
@@ -157,7 +157,7 @@ fn export_xlsx_inner(
         next_table_part += sheet.tables.len();
     }
 
-    record_exact_features(workbook, &projected, &mut report);
+    record_exact_features(workbook, &projected, &table_names, &mut report);
     record_omissions(workbook, &mut report);
     let bytes = write_zip(parts, limits)?;
     Ok(Conversion {
@@ -881,17 +881,24 @@ fn derived_sheet_id(label: &str, used: &mut BTreeSet<String>) -> String {
 
 fn export_table_names(
     workbook: &ProjectedWorkbook,
+    name_names: &BTreeMap<String, String>,
     report: &mut ConversionReport,
 ) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
-    let mut used = BTreeSet::new();
+    // XLSX table display names and workbook defined names share one
+    // case-insensitive namespace. Defined names are assigned first because
+    // table targets in those definitions must refer to the final table map.
+    let mut used: BTreeSet<_> = name_names
+        .values()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
     let mut ordinal = 1;
     for sheet in &workbook.sheets {
         for table in &sheet.tables {
             let source = table.id.to_string();
             let mut candidate = source.clone();
-            if !valid_defined_name(&candidate) || used.contains(&candidate.to_ascii_lowercase()) {
-                candidate = format!("ms_table_{ordinal}");
+            if !valid_table_name(&candidate) || used.contains(&candidate.to_ascii_lowercase()) {
+                candidate = next_table_name(ordinal, &used);
                 report.approximate(
                     ConversionEvent::new(
                         ConversionFeature::Table,
@@ -906,6 +913,16 @@ fn export_table_names(
         }
     }
     result
+}
+
+fn next_table_name(start: usize, used: &BTreeSet<String>) -> String {
+    for suffix in start.. {
+        let candidate = format!("ms_table_{suffix}");
+        if !used.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded table-name suffix space")
 }
 
 fn export_name_names(
@@ -1204,6 +1221,37 @@ fn valid_defined_name(value: &str) -> bool {
         && !matches!(value.to_ascii_lowercase().as_str(), "r" | "c")
 }
 
+fn valid_table_name(value: &str) -> bool {
+    let mut characters = value.chars();
+    matches!(characters.next(), Some(first) if first.is_ascii_alphabetic() || first == '_')
+        && value.chars().count() <= 255
+        && characters
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '.'))
+        && !resembles_xlsx_a1_address(value)
+        && !resembles_r1c1_address(value)
+        && !matches!(value.to_ascii_lowercase().as_str(), "r" | "c")
+}
+
+fn resembles_xlsx_a1_address(value: &str) -> bool {
+    Coordinate::parse(value).is_ok_and(|coordinate| {
+        coordinate.column <= XLSX_MAX_COLUMN && coordinate.row <= XLSX_MAX_ROW
+    })
+}
+
+fn resembles_r1c1_address(value: &str) -> bool {
+    let upper = value.to_ascii_uppercase();
+    let Some(rest) = upper.strip_prefix('R') else {
+        return false;
+    };
+    let Some((row, column)) = rest.split_once('C') else {
+        return false;
+    };
+    !row.is_empty()
+        && !column.is_empty()
+        && row.bytes().all(|byte| byte.is_ascii_digit())
+        && column.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn quote_sheet(label: &str) -> String {
     format!("'{}'", label.replace('\'', "''"))
 }
@@ -1231,6 +1279,7 @@ fn number(value: f64) -> Result<String, ConvertError> {
 fn record_exact_features(
     source: &Workbook,
     projected: &ProjectedWorkbook,
+    table_names: &BTreeMap<String, String>,
     report: &mut ConversionReport,
 ) {
     report.exact_event(ConversionEvent::new(
@@ -1256,13 +1305,18 @@ fn record_exact_features(
         );
     }
     for table in projected.sheets.iter().flat_map(|sheet| &sheet.tables) {
-        report.exact_event(
-            ConversionEvent::new(
-                ConversionFeature::Table,
-                "table rectangle and ordered headers were represented as a native XLSX table",
-            )
-            .at(ConversionLocation::table(table.id.clone())),
-        );
+        if table_names
+            .get(table.id.as_str())
+            .is_some_and(|name| name == table.id.as_str())
+        {
+            report.exact_event(
+                ConversionEvent::new(
+                    ConversionFeature::Table,
+                    "table rectangle and ordered headers were represented as a native XLSX table",
+                )
+                .at(ConversionLocation::table(table.id.clone())),
+            );
+        }
     }
     for name in &source.names {
         if valid_defined_name(name.id.as_str()) {
@@ -1527,6 +1581,8 @@ mod tests {
         Name, NameId, Range, RowGeometry, RowRange, Sheet, SheetCoordinate, SheetId, Style,
         StyleId, Table, TableId,
     };
+    use std::io::{Cursor, Read};
+    use zip::ZipArchive;
 
     fn workbook() -> Workbook {
         Workbook {
@@ -1547,6 +1603,144 @@ mod tests {
             }],
             ..Workbook::default()
         }
+    }
+
+    fn package_text(bytes: &[u8], name: &str) -> String {
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut entry = archive.by_name(name).unwrap();
+        let mut content = String::new();
+        entry.read_to_string(&mut content).unwrap();
+        content
+    }
+
+    fn structured_table_workbook(table_id: &str, name_id: &str) -> Workbook {
+        let table_id = TableId::parse(table_id).unwrap();
+        Workbook {
+            names: vec![Name {
+                id: NameId::parse(name_id).unwrap(),
+                target: NameTarget::TableColumn {
+                    table: table_id.clone(),
+                    header: "Amount".to_owned(),
+                },
+                origin: None,
+            }],
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Table(Table {
+                        id: table_id.clone(),
+                        block: Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![
+                                vec![Cell::new(Value::Text("Amount".to_owned()))],
+                                vec![Cell::new(Value::Number(2.0))],
+                            ],
+                        )
+                        .unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("C1").unwrap(),
+                            vec![vec![Cell::new(Value::Formula(
+                                FormulaSource::new(format!("=SUM({table_id}[Amount])")).unwrap(),
+                            ))]],
+                        )
+                        .unwrap(),
+                    ),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        }
+    }
+
+    #[test]
+    fn table_name_validation_uses_the_bounded_xlsx_grid() {
+        for valid in ["Table1", "Tabelle1", "XFE1", "A1048577"] {
+            assert!(
+                valid_table_name(valid),
+                "{valid} is not an XLSX cell address"
+            );
+        }
+        for invalid in ["XFD1048576", "R1C1", "r", "c"] {
+            assert!(!valid_table_name(invalid), "{invalid} is reserved by XLSX");
+        }
+        assert!(valid_table_name(&"a".repeat(255)));
+        assert!(!valid_table_name(&"a".repeat(256)));
+    }
+
+    #[test]
+    fn table1_and_structured_targets_survive_export_and_reimport() {
+        let source = structured_table_workbook("table1", "amounts");
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+
+        assert!(
+            exported.report.is_lossless(),
+            "{:?}",
+            exported.report.outcomes()
+        );
+        assert!(
+            package_text(&exported.value, "xl/tables/table1.xml")
+                .contains("name=\"table1\" displayName=\"table1\"")
+        );
+        assert!(
+            package_text(&exported.value, "xl/workbook.xml")
+                .contains("<definedName name=\"amounts\">table1[Amount]</definedName>")
+        );
+        assert!(
+            package_text(&exported.value, "xl/worksheets/sheet1.xml")
+                .contains("<f>SUM(table1[Amount])</f>")
+        );
+
+        let imported = crate::import_xlsx(&exported.value, ConversionLimits::default()).unwrap();
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        let reimported =
+            crate::import_xlsx(&reexported.value, ConversionLimits::default()).unwrap();
+        let table_ids = |workbook: &Workbook| {
+            workbook.sheets[0]
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    SheetItem::Table(table) => Some(table.id.to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(table_ids(&imported.value), vec!["table1"]);
+        assert_eq!(table_ids(&reimported.value), vec!["table1"]);
+        assert_eq!(
+            imported.value.names[0].target,
+            reimported.value.names[0].target
+        );
+    }
+
+    #[test]
+    fn table_fallback_avoids_mapped_defined_names_and_updates_structured_targets() {
+        let source = structured_table_workbook("a1", "ms_table_1");
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+
+        assert!(
+            package_text(&exported.value, "xl/tables/table1.xml")
+                .contains("name=\"ms_table_2\" displayName=\"ms_table_2\"")
+        );
+        assert!(
+            package_text(&exported.value, "xl/workbook.xml")
+                .contains("<definedName name=\"ms_table_1\">ms_table_2[Amount]</definedName>")
+        );
+        assert!(
+            package_text(&exported.value, "xl/worksheets/sheet1.xml")
+                .contains("<f>SUM(ms_table_2[Amount])</f>")
+        );
+        let table_outcomes: Vec<_> = exported
+            .report
+            .outcomes()
+            .iter()
+            .filter(|event| event.feature == "tables")
+            .map(|event| event.outcome)
+            .collect();
+        assert_eq!(table_outcomes, vec![crate::FeatureOutcome::Approximated]);
     }
 
     #[test]

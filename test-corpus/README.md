@@ -37,12 +37,11 @@ one defect per two files. Per-file provenance, licenses, and the full list of
 bugs and fixes are in [`real-world/README.md`](real-world/README.md).
 
 **Round-trip:** `roundtrip.sh` checks that `xlsx -> ms -> xlsx -> ms` is a
-fixed point -- **61 stable, 27 unstable, 6 skipped**. Comparing the
-re-exported `.xlsx` byte-for-byte against the original would be the wrong bar,
-since Marksheet is deliberately a subset of XLSX; what must hold is that the
-surviving subset stops changing. All 27 are one benign class: style records are not
-deduplicated on import, so a round trip collapses them (105 -> 60 -> 60 on one
-file) with identical cell values and a fixed point after one pass. It found
+fixed point -- **119 stable, 12 converge after one extra pass, 6 skipped**.
+Comparing the re-exported `.xlsx` byte-for-byte against the original would be
+the wrong bar, since Marksheet is deliberately a subset of XLSX; what must hold
+is that the surviving subset stops changing. The remaining convergent records
+settle at a fixed point after one intentional lossy projection. It found
 further defects along the way, all fixed --
 [details](real-world/README.md#round-trip-stability).
 
