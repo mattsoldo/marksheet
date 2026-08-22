@@ -3,19 +3,51 @@
 use crate::cst::{
     Cst, CsvBlock, CsvField, CsvKind, CsvRecord, Directive, ExtensionBlock, Line, Node, Span,
 };
-use crate::diagnostic::{Diagnostic, error};
+use crate::diagnostic::error;
+use crate::{DiagnosticCollector, SyntaxLimits};
 
 pub(crate) struct ScanResult {
     pub cst: Cst,
-    pub diagnostics: Vec<Diagnostic>,
 }
 
-pub(crate) fn scan(source: &[u8]) -> ScanResult {
+pub(crate) fn scan(
+    source: &[u8],
+    limits: &SyntaxLimits,
+    diagnostics: &mut DiagnosticCollector,
+) -> ScanResult {
+    if limits
+        .max_input_bytes
+        .is_some_and(|maximum| source.len() > maximum)
+    {
+        let maximum = limits.max_input_bytes.expect("checked above");
+        diagnostics.resource_limit(
+            "MS1101",
+            format!(
+                "syntax input is {} bytes; limit is {maximum} bytes",
+                source.len()
+            ),
+            Span::new(maximum.min(source.len()), source.len()),
+        );
+        return empty_scan(source);
+    }
+    if let Some(maximum) = limits.max_physical_lines {
+        if let Some(excess) = first_excess_physical_line(source, maximum) {
+            diagnostics.resource_limit(
+                "MS1101",
+                format!("syntax input exceeds the limit of {maximum} physical lines"),
+                excess,
+            );
+            return empty_scan(source);
+        }
+    }
+
     let mut scanner = Scanner {
         source,
+        limits,
         offset: 0,
         nodes: Vec::new(),
-        diagnostics: Vec::new(),
+        diagnostics,
+        csv_cells: 0,
     };
 
     if source.starts_with(&[0xef, 0xbb, 0xbf]) {
@@ -43,18 +75,42 @@ pub(crate) fn scan(source: &[u8]) -> ScanResult {
             nodes: scanner.nodes,
             span: Span::new(0, source.len()),
         },
-        diagnostics: scanner.diagnostics,
     }
 }
 
-struct Scanner<'a> {
-    source: &'a [u8],
-    offset: usize,
-    nodes: Vec<Node>,
-    diagnostics: Vec<Diagnostic>,
+fn empty_scan(source: &[u8]) -> ScanResult {
+    ScanResult {
+        cst: Cst {
+            nodes: Vec::new(),
+            span: Span::new(0, source.len()),
+        },
+    }
 }
 
-impl Scanner<'_> {
+fn first_excess_physical_line(source: &[u8], maximum: usize) -> Option<Span> {
+    let mut offset = 0;
+    let mut lines = 0;
+    while offset < source.len() {
+        let line = physical_line(source, offset);
+        if lines == maximum {
+            return Some(line.span);
+        }
+        lines = lines.saturating_add(1);
+        offset = line.span.end;
+    }
+    None
+}
+
+struct Scanner<'source, 'diagnostics> {
+    source: &'source [u8],
+    limits: &'source SyntaxLimits,
+    offset: usize,
+    nodes: Vec<Node>,
+    diagnostics: &'diagnostics mut DiagnosticCollector,
+    csv_cells: usize,
+}
+
+impl Scanner<'_, '_> {
     fn run(&mut self) {
         let mut first = true;
         while self.offset < self.source.len() {
@@ -119,10 +175,20 @@ impl Scanner<'_> {
         let block_start = directive.line.span.start;
         let body_start = directive.line.span.end;
         let (body_end, terminator, _ended_in_quotes) = find_csv_terminator(self.source, body_start);
-        let (records, mut csv_diagnostics) =
-            parse_csv(self.source, Span::new(body_start, body_end));
-        let malformed_csv = !csv_diagnostics.is_empty();
-        self.diagnostics.append(&mut csv_diagnostics);
+        let body = Span::new(body_start, body_end);
+        let (records, malformed_csv) = if self.diagnostics.resource_limit_exceeded() {
+            (Vec::new(), false)
+        } else if self.limits.max_csv_field_bytes.is_none() && self.limits.max_csv_cells.is_none() {
+            parse_csv(self.source, body, self.diagnostics)
+        } else if let Err(limit) =
+            check_csv_limits(self.source, body, self.limits, &mut self.csv_cells)
+        {
+            self.diagnostics
+                .resource_limit("MS1102", limit.message, limit.span);
+            (Vec::new(), false)
+        } else {
+            parse_csv(self.source, body, self.diagnostics)
+        };
         if terminator.is_none() && !malformed_csv {
             self.diagnostics.push(error(
                 "MS1102",
@@ -137,7 +203,7 @@ impl Scanner<'_> {
         self.nodes.push(Node::CsvBlock(CsvBlock {
             kind,
             directive,
-            body: Span::new(body_start, body_end),
+            body,
             records,
             terminator,
             span: Span::new(block_start, end),
@@ -285,12 +351,139 @@ fn find_csv_terminator(source: &[u8], start: usize) -> (usize, Option<Line>, boo
 
 // One state machine owns quote transitions and exact spans; splitting it into
 // passes would risk disagreement at malformed recovery boundaries.
+struct CsvLimit {
+    message: String,
+    span: Span,
+}
+
+fn check_csv_limits(
+    source: &[u8],
+    body: Span,
+    limits: &SyntaxLimits,
+    total_cells: &mut usize,
+) -> Result<(), CsvLimit> {
+    if body.is_empty() {
+        return Ok(());
+    }
+
+    let mut cursor = body.start;
+    let mut field_start = cursor;
+    let mut in_quotes = false;
+    let mut at_field_start = true;
+    let mut pending_field = true;
+
+    while cursor < body.end {
+        if in_quotes {
+            if source[cursor] == b'"' && source.get(cursor + 1) == Some(&b'"') {
+                cursor += 2;
+            } else {
+                if source[cursor] == b'"' {
+                    in_quotes = false;
+                }
+                cursor += 1;
+            }
+            check_csv_field_bytes(field_start, cursor, limits.max_csv_field_bytes)?;
+            continue;
+        }
+
+        match source[cursor] {
+            b'"' if at_field_start => {
+                in_quotes = true;
+                at_field_start = false;
+                pending_field = true;
+                cursor += 1;
+                check_csv_field_bytes(field_start, cursor, limits.max_csv_field_bytes)?;
+            }
+            b',' => {
+                accept_csv_cell(
+                    Span::new(field_start, cursor),
+                    total_cells,
+                    limits.max_csv_cells,
+                )?;
+                cursor += 1;
+                field_start = cursor;
+                at_field_start = true;
+                pending_field = true;
+            }
+            b'\r' | b'\n' => {
+                accept_csv_cell(
+                    Span::new(field_start, cursor),
+                    total_cells,
+                    limits.max_csv_cells,
+                )?;
+                if source[cursor] == b'\r' && source.get(cursor + 1) == Some(&b'\n') {
+                    cursor += 2;
+                } else {
+                    cursor += 1;
+                }
+                field_start = cursor;
+                at_field_start = true;
+                pending_field = false;
+            }
+            _ => {
+                at_field_start = false;
+                pending_field = true;
+                cursor += 1;
+                check_csv_field_bytes(field_start, cursor, limits.max_csv_field_bytes)?;
+            }
+        }
+    }
+
+    if pending_field {
+        accept_csv_cell(
+            Span::new(field_start, body.end),
+            total_cells,
+            limits.max_csv_cells,
+        )?;
+    }
+    Ok(())
+}
+
+fn check_csv_field_bytes(
+    field_start: usize,
+    field_end: usize,
+    maximum: Option<usize>,
+) -> Result<(), CsvLimit> {
+    if maximum.is_some_and(|maximum| field_end - field_start > maximum) {
+        let maximum = maximum.expect("checked above");
+        return Err(CsvLimit {
+            message: format!("CSV field exceeds the limit of {maximum} raw bytes"),
+            span: Span::new(field_start, field_end),
+        });
+    }
+    Ok(())
+}
+
+fn accept_csv_cell(
+    span: Span,
+    total_cells: &mut usize,
+    maximum: Option<usize>,
+) -> Result<(), CsvLimit> {
+    let next = total_cells.checked_add(1).ok_or_else(|| CsvLimit {
+        message: "CSV cell count exceeds addressable resource limits".to_owned(),
+        span,
+    })?;
+    if maximum.is_some_and(|maximum| next > maximum) {
+        let maximum = maximum.expect("checked above");
+        return Err(CsvLimit {
+            message: format!("CSV cell count exceeds the limit of {maximum}"),
+            span,
+        });
+    }
+    *total_cells = next;
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
-fn parse_csv(source: &[u8], body: Span) -> (Vec<CsvRecord>, Vec<Diagnostic>) {
-    let mut diagnostics = Vec::new();
+fn parse_csv(
+    source: &[u8],
+    body: Span,
+    diagnostics: &mut DiagnosticCollector,
+) -> (Vec<CsvRecord>, bool) {
+    let mut malformed = false;
     let mut records = Vec::new();
     if body.is_empty() {
-        return (records, diagnostics);
+        return (records, malformed);
     }
 
     let mut cursor = body.start;
@@ -321,11 +514,15 @@ fn parse_csv(source: &[u8], body: Span) -> (Vec<CsvRecord>, Vec<Diagnostic>) {
                     if cursor < body.end && source[cursor] == b'\n' {
                         cursor += 1;
                     } else {
+                        malformed = true;
                         diagnostics.push(error(
                             "MS1102",
                             "bare carriage return is not a valid line ending",
                             Span::new(carriage_return, cursor),
                         ));
+                        if diagnostics.resource_limit_exceeded() {
+                            return (Vec::new(), true);
+                        }
                     }
                     decoded.push(b'\n');
                 } else {
@@ -334,11 +531,15 @@ fn parse_csv(source: &[u8], body: Span) -> (Vec<CsvRecord>, Vec<Diagnostic>) {
                 }
             }
             if !closed_quote {
+                malformed = true;
                 diagnostics.push(error(
                     "MS1102",
                     "CSV body ends inside a quoted field",
                     Span::new(field_start, body.end),
                 ));
+                if diagnostics.resource_limit_exceeded() {
+                    return (Vec::new(), true);
+                }
             }
         } else {
             while cursor < body.end
@@ -347,11 +548,15 @@ fn parse_csv(source: &[u8], body: Span) -> (Vec<CsvRecord>, Vec<Diagnostic>) {
                 && source[cursor] != b'\r'
             {
                 if source[cursor] == b'"' {
+                    malformed = true;
                     diagnostics.push(error(
                         "MS1102",
                         "a quote in an unquoted CSV field is invalid",
                         Span::new(cursor, cursor + 1),
                     ));
+                    if diagnostics.resource_limit_exceeded() {
+                        return (Vec::new(), true);
+                    }
                 }
                 decoded.push(source[cursor]);
                 cursor += 1;
@@ -371,11 +576,15 @@ fn parse_csv(source: &[u8], body: Span) -> (Vec<CsvRecord>, Vec<Diagnostic>) {
             {
                 cursor += 1;
             }
+            malformed = true;
             diagnostics.push(error(
                 "MS1102",
                 "unexpected bytes after the closing CSV quote",
                 Span::new(invalid_start, cursor),
             ));
+            if diagnostics.resource_limit_exceeded() {
+                return (Vec::new(), true);
+            }
         }
 
         let field_end = cursor;
@@ -419,11 +628,15 @@ fn parse_csv(source: &[u8], body: Span) -> (Vec<CsvRecord>, Vec<Diagnostic>) {
             if cursor < body.end && source[cursor] == b'\n' {
                 cursor += 1;
             } else {
+                malformed = true;
                 diagnostics.push(error(
                     "MS1102",
                     "bare carriage return is not a valid line ending",
                     Span::new(newline_start, cursor),
                 ));
+                if diagnostics.resource_limit_exceeded() {
+                    return (Vec::new(), true);
+                }
             }
         } else {
             cursor += 1;
@@ -442,17 +655,23 @@ fn parse_csv(source: &[u8], body: Span) -> (Vec<CsvRecord>, Vec<Diagnostic>) {
         }
     }
 
-    (records, diagnostics)
+    (records, malformed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn scan_unbounded(source: &[u8]) -> (ScanResult, Vec<marksheet_model::Diagnostic>) {
+        let mut diagnostics = DiagnosticCollector::new(None);
+        let result = scan(source, &SyntaxLimits::unbounded(), &mut diagnostics);
+        (result, diagnostics.into_diagnostics())
+    }
+
     #[test]
     fn csv_terminator_inside_multiline_quote_is_data() {
         let source = b"#!marksheet 0.1\n@sheet s \"S\"\n@block A1 csv\n\"a\n@end\nb\",x\n@end\n";
-        let result = scan(source);
+        let (result, _) = scan_unbounded(source);
         let Node::CsvBlock(block) = &result.cst.nodes[2] else {
             panic!("expected CSV block");
         };
@@ -465,7 +684,7 @@ mod tests {
     fn extension_payload_is_completely_opaque() {
         let source =
             b"#!marksheet 0.1\r\n@extension charts@1 \"x\"\r\n  invalid \xff bytes\r\n@end\r\n";
-        let result = scan(source);
+        let (result, diagnostics) = scan_unbounded(source);
         let Node::Extension(extension) = &result.cst.nodes[1] else {
             panic!("expected extension");
         };
@@ -474,8 +693,7 @@ mod tests {
             b"  invalid \xff bytes\r\n"
         );
         assert!(
-            result
-                .diagnostics
+            diagnostics
                 .iter()
                 .any(|diagnostic| diagnostic.code.as_str() == "MS1003")
         );
@@ -484,7 +702,7 @@ mod tests {
     #[test]
     fn bare_carriage_return_before_end_text_does_not_terminate_extension() {
         let source = b"#!marksheet 0.1\n@extension charts@1 \"x\"\nalpha\r@end\n@end\n";
-        let result = scan(source);
+        let (result, diagnostics) = scan_unbounded(source);
         let Node::Extension(extension) = &result.cst.nodes[1] else {
             panic!("expected extension");
         };
@@ -495,13 +713,13 @@ mod tests {
                 .map(|line| &source[line.content.range()]),
             Some(b"@end".as_slice())
         );
-        assert!(result.diagnostics.is_empty());
+        assert!(diagnostics.is_empty());
     }
 
     #[test]
     fn every_byte_belongs_to_exactly_one_top_level_node() {
         let source = b"#!marksheet 0.1\n# hi\n\n@sheet s \"S\"\n@block A1 csv\na,b\n@end\n";
-        let result = scan(source);
+        let (result, _) = scan_unbounded(source);
         let spans: Vec<_> = result.cst.nodes.iter().map(Node::span).collect();
         assert_eq!(spans.first().map(|span| span.start), Some(0));
         assert_eq!(spans.last().map(|span| span.end), Some(source.len()));
@@ -515,7 +733,7 @@ mod tests {
     #[test]
     fn directive_name_requires_a_separator_before_its_arguments() {
         let source = b"#!marksheet 0.1\n@blockA1 csv\nvalue\n@end\n@fillA1 =1\n@applyA1 style\n@columnA width=1\n@row1 height=1\n";
-        let result = scan(source);
+        let (result, _) = scan_unbounded(source);
         let directives = result
             .cst
             .nodes

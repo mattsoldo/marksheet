@@ -26,6 +26,141 @@ pub use source_map::{
     TriviaLocation,
 };
 
+/// Configurable resource limits for the outer syntax parser.
+///
+/// Each `Some` value is an enforced inclusive maximum. `None` disables that
+/// individual limit. The default is suitable for opening untrusted documents;
+/// callers that already enforce equivalent limits may use [`Self::unbounded`].
+/// Formula parsing has separate limits in `marksheet_calc`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SyntaxLimits {
+    /// Maximum source bytes accepted before scanning begins.
+    pub max_input_bytes: Option<usize>,
+    /// Maximum physical lines accepted before syntax classification begins.
+    pub max_physical_lines: Option<usize>,
+    /// Maximum raw bytes in one CSV field, including CSV quotes and embedded
+    /// newlines but excluding its following delimiter or record newline.
+    pub max_csv_field_bytes: Option<usize>,
+    /// Maximum CSV fields decoded across the complete document.
+    pub max_csv_cells: Option<usize>,
+    /// Maximum retained diagnostics. A finite value reserves its final slot
+    /// for a visible resource-limit marker; zero is treated as one so the
+    /// marker cannot itself be hidden.
+    pub max_diagnostics: Option<usize>,
+    /// Maximum non-overlapping block and table footprints accepted on one
+    /// sheet. This bounds the current pairwise overlap validation.
+    pub max_reservations_per_sheet: Option<usize>,
+}
+
+impl SyntaxLimits {
+    /// Disables every outer-parser resource limit.
+    #[must_use]
+    pub const fn unbounded() -> Self {
+        Self {
+            max_input_bytes: None,
+            max_physical_lines: None,
+            max_csv_field_bytes: None,
+            max_csv_cells: None,
+            max_diagnostics: None,
+            max_reservations_per_sheet: None,
+        }
+    }
+}
+
+impl Default for SyntaxLimits {
+    fn default() -> Self {
+        Self {
+            max_input_bytes: Some(64 * 1024 * 1024),
+            max_physical_lines: Some(1_000_000),
+            max_csv_field_bytes: Some(1024 * 1024),
+            max_csv_cells: Some(2_000_000),
+            max_diagnostics: Some(1_000),
+            max_reservations_per_sheet: Some(4_096),
+        }
+    }
+}
+
+struct DiagnosticCollector {
+    diagnostics: Vec<Diagnostic>,
+    max_diagnostics: Option<usize>,
+    resource_limit_exceeded: bool,
+    terminal: bool,
+    #[cfg(test)]
+    attempts_after_terminal: usize,
+}
+
+impl DiagnosticCollector {
+    fn new(max_diagnostics: Option<usize>) -> Self {
+        Self {
+            diagnostics: Vec::new(),
+            max_diagnostics,
+            resource_limit_exceeded: false,
+            terminal: false,
+            #[cfg(test)]
+            attempts_after_terminal: 0,
+        }
+    }
+
+    fn push(&mut self, diagnostic: Diagnostic) {
+        if self.terminal {
+            #[cfg(test)]
+            {
+                self.attempts_after_terminal += 1;
+            }
+            return;
+        }
+        let Some(configured) = self.max_diagnostics else {
+            self.diagnostics.push(diagnostic);
+            return;
+        };
+        let retained = configured.max(1);
+        if self.diagnostics.len() < retained.saturating_sub(1) {
+            self.diagnostics.push(diagnostic);
+            return;
+        }
+        let primary = diagnostic.primary.span;
+        self.resource_limit(
+            "MS1101",
+            "syntax diagnostic limit exceeded",
+            cst::Span::new(
+                usize::try_from(primary.start).unwrap_or(usize::MAX),
+                usize::try_from(primary.end).unwrap_or(usize::MAX),
+            ),
+        );
+    }
+
+    fn resource_limit(&mut self, code: &'static str, message: impl Into<String>, span: cst::Span) {
+        self.resource_limit_exceeded = true;
+        if self.terminal {
+            #[cfg(test)]
+            {
+                self.attempts_after_terminal += 1;
+            }
+            return;
+        }
+        let diagnostic = diagnostic::error(code, message, span);
+        if let Some(configured) = self.max_diagnostics {
+            let retained = configured.max(1);
+            self.diagnostics.truncate(retained.saturating_sub(1));
+        }
+        self.diagnostics.push(diagnostic);
+        self.terminal = true;
+    }
+
+    fn resource_limit_exceeded(&self) -> bool {
+        self.resource_limit_exceeded
+    }
+
+    #[cfg(test)]
+    fn attempts_after_terminal(&self) -> usize {
+        self.attempts_after_terminal
+    }
+
+    fn into_diagnostics(self) -> Vec<Diagnostic> {
+        self.diagnostics
+    }
+}
+
 /// The complete result of one recoverable parse.
 #[derive(Clone, Debug)]
 pub struct ParsedDocument {
@@ -86,17 +221,46 @@ pub fn parse(source: &[u8]) -> ParsedDocument {
 /// Parses with host capability information used for extension diagnostics.
 #[must_use]
 pub fn parse_with_options(source: &[u8], options: &ParseOptions) -> ParsedDocument {
-    let scanned = scanner::scan(source);
+    parse_with_options_and_limits(source, options, &SyntaxLimits::unbounded())
+}
+
+/// Parses with host capability information and explicit outer-syntax resource
+/// limits.
+///
+/// Exceeding any limit emits `MS1101` (outer syntax) or `MS1102` (CSV), keeps
+/// the exact source and bounded CST/source-map containers, and returns no
+/// semantic workbook. No limited parse exposes a silently truncated workbook.
+#[must_use]
+pub fn parse_with_options_and_limits(
+    source: &[u8],
+    options: &ParseOptions,
+    limits: &SyntaxLimits,
+) -> ParsedDocument {
+    let mut diagnostics = DiagnosticCollector::new(limits.max_diagnostics);
+    let scanned = scanner::scan(source, limits, &mut diagnostics);
     let source_map = SourceMap::from_cst(source, &scanned.cst);
-    let (workbook, mut semantic_diagnostics) = lower::lower(source, &scanned.cst.nodes, options);
-    let mut diagnostics = scanned.diagnostics;
-    diagnostics.append(&mut semantic_diagnostics);
+    let workbook = if diagnostics.resource_limit_exceeded() {
+        None
+    } else {
+        lower::lower(
+            source,
+            &scanned.cst.nodes,
+            options,
+            limits,
+            &mut diagnostics,
+        )
+    };
+    let workbook = if diagnostics.resource_limit_exceeded() {
+        None
+    } else {
+        workbook
+    };
     ParsedDocument {
         source: source.to_vec(),
         cst: scanned.cst,
         source_map,
         workbook,
-        diagnostics,
+        diagnostics: diagnostics.into_diagnostics(),
     }
 }
 
@@ -687,6 +851,206 @@ mod tests {
             );
             assert!(document.has_errors());
         }
+    }
+
+    #[test]
+    fn syntax_limit_defaults_are_finite_and_legacy_wrappers_are_unbounded() {
+        let defaults = SyntaxLimits::default();
+        assert!(defaults.max_input_bytes.is_some());
+        assert!(defaults.max_physical_lines.is_some());
+        assert!(defaults.max_csv_field_bytes.is_some());
+        assert!(defaults.max_csv_cells.is_some());
+        assert!(defaults.max_diagnostics.is_some());
+        assert!(defaults.max_reservations_per_sheet.is_some());
+
+        let source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\n1,2\n@end\n";
+        let options = ParseOptions::default();
+        let legacy = parse_with_options(source, &options);
+        let explicit = parse_with_options_and_limits(source, &options, &SyntaxLimits::unbounded());
+        assert_eq!(legacy.source_bytes(), explicit.source_bytes());
+        assert_eq!(legacy.cst, explicit.cst);
+        assert_eq!(legacy.workbook, explicit.workbook);
+        assert_eq!(legacy.diagnostics, explicit.diagnostics);
+        assert_eq!(parse(source).workbook, legacy.workbook);
+    }
+
+    #[test]
+    fn input_and_physical_line_limits_fail_closed_before_scanning() {
+        let source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n";
+        for limits in [
+            SyntaxLimits {
+                max_input_bytes: Some(source.len() - 1),
+                ..SyntaxLimits::unbounded()
+            },
+            SyntaxLimits {
+                max_physical_lines: Some(1),
+                ..SyntaxLimits::unbounded()
+            },
+        ] {
+            let document = parse_with_options_and_limits(source, &ParseOptions::default(), &limits);
+            assert_eq!(document.source_bytes(), source);
+            assert_eq!(document.cst.span, cst::Span::new(0, source.len()));
+            assert!(document.cst.nodes.is_empty());
+            assert!(document.source_map.directives().is_empty());
+            assert!(document.workbook.is_none());
+            assert_eq!(document.diagnostics.len(), 1);
+            assert_eq!(document.diagnostics[0].code.as_str(), "MS1101");
+        }
+    }
+
+    #[test]
+    fn oversized_multiline_csv_field_keeps_the_outer_block_container() {
+        let source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\n\"abc\ndef\",2\n@end\n";
+        let limits = SyntaxLimits {
+            max_csv_field_bytes: Some(6),
+            ..SyntaxLimits::unbounded()
+        };
+        let document = parse_with_options_and_limits(source, &ParseOptions::default(), &limits);
+
+        assert_eq!(document.source_bytes(), source);
+        assert!(document.workbook.is_none());
+        assert_eq!(document.diagnostics.len(), 1);
+        assert_eq!(document.diagnostics[0].code.as_str(), "MS1102");
+        assert!(document.diagnostics[0].message.contains("raw bytes"));
+        let cst::Node::CsvBlock(block) = &document.cst.nodes[2] else {
+            panic!("expected retained CSV container");
+        };
+        assert!(
+            block.records.is_empty(),
+            "limited fields must not be decoded"
+        );
+        assert!(block.terminator.is_some());
+        assert_eq!(&source[block.span.range()], &source[block.span.start..]);
+        let mapped = &document.source_map.csv_blocks()[0];
+        assert!(mapped.terminator.is_some());
+        assert_eq!(span_bytes(source, mapped.span), &source[block.span.start..]);
+    }
+
+    #[test]
+    fn aggregate_csv_cell_limit_keeps_the_terminator_without_partial_records() {
+        let source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\na,b,c\n@end\n";
+        let limits = SyntaxLimits {
+            max_csv_cells: Some(2),
+            ..SyntaxLimits::unbounded()
+        };
+        let document = parse_with_options_and_limits(source, &ParseOptions::default(), &limits);
+
+        assert!(document.workbook.is_none());
+        assert_eq!(document.diagnostics.len(), 1);
+        assert_eq!(document.diagnostics[0].code.as_str(), "MS1102");
+        assert!(document.diagnostics[0].message.contains("cell count"));
+        let cst::Node::CsvBlock(block) = &document.cst.nodes[2] else {
+            panic!("expected retained CSV container");
+        };
+        assert!(block.records.is_empty());
+        assert!(block.terminator.is_some());
+        assert_eq!(document.source_map.csv_blocks().len(), 1);
+    }
+
+    #[test]
+    fn diagnostic_flood_uses_the_reserved_final_slot_for_a_marker() {
+        let source = b"#!marksheet 0.1\nbad one\nbad two\nbad three\nbad four\n";
+        let limits = SyntaxLimits {
+            max_diagnostics: Some(3),
+            ..SyntaxLimits::unbounded()
+        };
+        let document = parse_with_options_and_limits(source, &ParseOptions::default(), &limits);
+
+        assert_eq!(document.source_bytes(), source);
+        assert!(document.workbook.is_none());
+        assert_eq!(document.diagnostics.len(), 3);
+        assert_eq!(
+            document.diagnostics.last().unwrap().message,
+            "syntax diagnostic limit exceeded"
+        );
+        assert_eq!(document.diagnostics.last().unwrap().code.as_str(), "MS1101");
+        assert_eq!(document.cst.span, cst::Span::new(0, source.len()));
+
+        let zero_budget = parse_with_options_and_limits(
+            source,
+            &ParseOptions::default(),
+            &SyntaxLimits {
+                max_diagnostics: Some(0),
+                ..SyntaxLimits::unbounded()
+            },
+        );
+        assert_eq!(zero_budget.diagnostics.len(), 1);
+        assert_eq!(
+            zero_budget.diagnostics[0].message,
+            "syntax diagnostic limit exceeded"
+        );
+        assert!(zero_budget.workbook.is_none());
+    }
+
+    #[test]
+    fn reservation_limit_bounds_overlap_work_and_discards_semantic_output() {
+        let source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\nfirst\n@end\n@block C1 csv\nsecond\n@end\n";
+        let limits = SyntaxLimits {
+            max_reservations_per_sheet: Some(1),
+            ..SyntaxLimits::unbounded()
+        };
+        let document = parse_with_options_and_limits(source, &ParseOptions::default(), &limits);
+
+        assert_eq!(document.source_bytes(), source);
+        assert!(document.workbook.is_none());
+        assert_eq!(document.source_map.csv_blocks().len(), 2);
+        assert_eq!(document.cst.span, cst::Span::new(0, source.len()));
+        assert_eq!(document.diagnostics.len(), 1);
+        assert_eq!(document.diagnostics[0].code.as_str(), "MS1101");
+        assert!(document.diagnostics[0].message.contains("reservations"));
+    }
+
+    #[test]
+    fn rejected_overlap_does_not_consume_an_accepted_reservation_slot() {
+        let source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\nfirst\n@end\n@block A1 csv\noverlap\n@end\n@block C1 csv\nlimited\n@end\n";
+        let document = parse_with_options_and_limits(
+            source,
+            &ParseOptions::default(),
+            &SyntaxLimits {
+                max_reservations_per_sheet: Some(1),
+                ..SyntaxLimits::unbounded()
+            },
+        );
+
+        assert!(document.workbook.is_none());
+        assert_eq!(
+            document
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code.as_str())
+                .collect::<Vec<_>>(),
+            ["MS1302", "MS1101"]
+        );
+        assert!(document.diagnostics[1].message.contains("reservations"));
+    }
+
+    #[test]
+    fn lowering_stops_immediately_after_a_reservation_limit() {
+        let source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\nfirst\n@end\n@block C1 csv\nlimited\n@end\n@block invalid csv\nnot processed\n@end\n";
+        let limits = SyntaxLimits {
+            max_reservations_per_sheet: Some(1),
+            ..SyntaxLimits::unbounded()
+        };
+        let mut diagnostics = DiagnosticCollector::new(limits.max_diagnostics);
+        let scanned = scanner::scan(source, &limits, &mut diagnostics);
+        assert!(!diagnostics.resource_limit_exceeded());
+
+        let workbook = lower::lower(
+            source,
+            &scanned.cst.nodes,
+            &ParseOptions::default(),
+            &limits,
+            &mut diagnostics,
+        );
+        assert!(workbook.is_none());
+        assert!(diagnostics.resource_limit_exceeded());
+        assert_eq!(
+            diagnostics.attempts_after_terminal(),
+            0,
+            "no later node or final semantic pass may run after the terminal marker"
+        );
+        assert_eq!(diagnostics.diagnostics.len(), 1);
+        assert!(diagnostics.diagnostics[0].message.contains("reservations"));
     }
 
     fn span_bytes(source: &[u8], span: ByteSpan) -> &[u8] {

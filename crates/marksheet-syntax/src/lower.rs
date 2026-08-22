@@ -12,8 +12,9 @@ use marksheet_model::{
 };
 
 use crate::cst::{CsvBlock, CsvKind, Directive, ExtensionBlock, Node, Span};
-use crate::diagnostic::{Diagnostic, error, formula_error, warning};
+use crate::diagnostic::{error, formula_error, warning};
 use crate::tokens::{split_target_and_rest, split_tokens};
+use crate::{DiagnosticCollector, SyntaxLimits};
 
 #[derive(Clone, Debug, Default)]
 pub struct ParseOptions {
@@ -25,16 +26,19 @@ pub(crate) fn lower(
     source: &[u8],
     nodes: &[Node],
     options: &ParseOptions,
-) -> (Option<Workbook>, Vec<Diagnostic>) {
+    limits: &SyntaxLimits,
+    diagnostics: &mut DiagnosticCollector,
+) -> Option<Workbook> {
     let Ok(text) = std::str::from_utf8(source) else {
-        return (None, Vec::new());
+        return None;
     };
     let mut lowerer = Lowerer {
         source: text,
         options,
+        limits,
         workbook: Workbook::default(),
         current_sheet: None,
-        diagnostics: Vec::new(),
+        diagnostics,
         book_span: None,
         saw_sheet_boundary: false,
         sheet_ids: HashMap::new(),
@@ -46,12 +50,24 @@ pub(crate) fn lower(
     };
     lowerer.workbook.origin = Some(origin(Span::new(0, source.len())));
     lowerer.validate_header(nodes);
+    if lowerer.diagnostics.resource_limit_exceeded() {
+        return None;
+    }
     for node in nodes {
         lowerer.lower_node(node);
+        if lowerer.diagnostics.resource_limit_exceeded() {
+            return None;
+        }
     }
     lowerer.finish_sheet();
     lowerer.validate_apply_targets();
+    if lowerer.diagnostics.resource_limit_exceeded() {
+        return None;
+    }
     lowerer.resolve_names();
+    if lowerer.diagnostics.resource_limit_exceeded() {
+        return None;
+    }
     let saw_sheet_directive = nodes.iter().any(|node| match node {
         Node::Directive(directive) => lowerer.slice(directive.name) == "sheet",
         _ => false,
@@ -63,15 +79,16 @@ pub(crate) fn lower(
             Span::new(source.len(), source.len()),
         ));
     }
-    (Some(lowerer.workbook), lowerer.diagnostics)
+    Some(lowerer.workbook)
 }
 
-struct Lowerer<'a> {
-    source: &'a str,
-    options: &'a ParseOptions,
+struct Lowerer<'source, 'diagnostics> {
+    source: &'source str,
+    options: &'source ParseOptions,
+    limits: &'source SyntaxLimits,
     workbook: Workbook,
     current_sheet: Option<Sheet>,
-    diagnostics: Vec<Diagnostic>,
+    diagnostics: &'diagnostics mut DiagnosticCollector,
     book_span: Option<Span>,
     /// Tracks the syntactic start of a sheet section independently from
     /// whether that declaration lowered successfully.  A rejected `@sheet`
@@ -87,7 +104,7 @@ struct Lowerer<'a> {
     pending_names: Vec<(NameId, String, Span)>,
 }
 
-impl Lowerer<'_> {
+impl Lowerer<'_, '_> {
     fn validate_header(&mut self, nodes: &[Node]) {
         let headers: Vec<_> = nodes
             .iter()
@@ -449,6 +466,22 @@ impl Lowerer<'_> {
                 self.duplicate_with_code("MS1302", span, first, "block footprints overlap");
                 return false;
             }
+        }
+        if self
+            .limits
+            .max_reservations_per_sheet
+            .is_some_and(|maximum| reservations.len() >= maximum)
+        {
+            let maximum = self
+                .limits
+                .max_reservations_per_sheet
+                .expect("checked above");
+            self.diagnostics.resource_limit(
+                "MS1101",
+                format!("sheet exceeds the limit of {maximum} accepted block/table reservations"),
+                span,
+            );
+            return false;
         }
         reservations.push((footprint, span));
         true

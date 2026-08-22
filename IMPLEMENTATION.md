@@ -173,6 +173,23 @@ Parsing should recover after local errors so an editor can display as much of a
 damaged workbook as possible. A recovered document must not be presented as
 valid.
 
+### 5.4 Outer-parser resource policy
+
+`marksheet-syntax` exposes `SyntaxLimits` independently from formula-parser
+limits. Its finite defaults cap source bytes, physical lines, raw bytes per CSV
+field, aggregate CSV cells, retained diagnostics, and accepted block/table
+footprint reservations per sheet. Each field is optional so a host can disable
+an individual cap; `SyntaxLimits::unbounded()` disables all of them.
+
+The legacy `parse` and `parse_with_options` entry points remain explicitly
+unbounded for API compatibility. Hosts opening untrusted input should call
+`parse_with_options_and_limits`. A resource-limited result retains the exact
+source and bounded CST/source-map container spans but never exposes a semantic
+workbook. CSV limit recovery still locates the outer `@end` before declining to
+allocate decoded fields. A finite diagnostic cap reserves its final retained
+slot for an explicit resource-limit marker, and the footprint-reservation cap
+bounds the current pairwise overlap check.
+
 ## 6. Workbook intermediate representation
 
 The workbook IR should use explicit IDs and sparse storage:
