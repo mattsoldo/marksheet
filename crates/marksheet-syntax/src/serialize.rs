@@ -1,6 +1,9 @@
 //! Canonical source serialization for source-less semantic workbooks.
 
-use marksheet_calc::formula::{ParseLimits, format_formula, parse as parse_formula};
+use marksheet_calc::{
+    formula::{ParseLimits, format_formula, parse as parse_formula},
+    prepare::PORTABLE_A1_V1,
+};
 use marksheet_model::{
     ApplyTarget, Block, ByteSpan, Cell, ColumnGeometry, Coordinate, Diagnostic, Extension,
     ExtensionId, FillTarget, FormulaSource, HorizontalAlignment, LabeledSpan, NameTarget,
@@ -26,7 +29,10 @@ use crate::{ParseOptions, parse_with_options};
 /// payload boundaries, unresolved references, overlapping blocks, or another
 /// semantic state that Draft 0.1 source cannot represent.
 pub fn serialize_workbook(workbook: &Workbook) -> Result<Vec<u8>, Vec<Diagnostic>> {
-    let mut serializer = Serializer::default();
+    let mut serializer = Serializer {
+        canonicalize_formulas: workbook.settings.formula_profile == PORTABLE_A1_V1,
+        ..Serializer::default()
+    };
     serializer.write_workbook(workbook);
     if !serializer.diagnostics.is_empty() {
         return Err(serializer.diagnostics);
@@ -102,6 +108,7 @@ pub fn serialize_workbook(workbook: &Workbook) -> Result<Vec<u8>, Vec<Diagnostic
 struct Serializer {
     output: String,
     diagnostics: Vec<Diagnostic>,
+    canonicalize_formulas: bool,
 }
 
 impl Serializer {
@@ -371,7 +378,7 @@ impl Serializer {
     }
 
     fn formula(&mut self, formula: &FormulaSource, description: &str) -> String {
-        canonical_formula(formula).unwrap_or_else(|message| {
+        canonical_formula(formula, self.canonicalize_formulas).unwrap_or_else(|message| {
             self.diagnostics.push(serialization_error(
                 "MS2202",
                 format!("{description} is invalid: {message}"),
@@ -540,7 +547,14 @@ impl Serializer {
     }
 }
 
-fn canonical_formula(formula: &FormulaSource) -> Result<String, String> {
+fn canonical_formula(
+    formula: &FormulaSource,
+    canonicalize_formulas: bool,
+) -> Result<String, String> {
+    if !canonicalize_formulas {
+        FormulaSource::new(formula.as_str()).map_err(|error| error.to_string())?;
+        return Ok(formula.as_str().to_owned());
+    }
     let parsed = parse_formula(formula.as_str(), &ParseLimits::default())
         .map_err(|error| error.to_string())?;
     format_formula(&parsed).map_err(|error| error.to_string())
@@ -567,6 +581,7 @@ fn canonical_extension_payload(payload: &str) -> Result<String, String> {
 
 fn canonicalize_ir(workbook: &mut Workbook) -> Result<(), Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
+    let canonicalize_formulas = workbook.settings.formula_profile == PORTABLE_A1_V1;
     for extension in &mut workbook.extension_instances {
         match canonical_extension_payload(&extension.payload) {
             Ok(payload) => extension.payload = payload,
@@ -577,18 +592,24 @@ fn canonicalize_ir(workbook: &mut Workbook) -> Result<(), Vec<Diagnostic>> {
         for item in &mut sheet.items {
             match item {
                 SheetItem::Block(block) => {
-                    canonicalize_block_formulas(block, &mut diagnostics);
+                    canonicalize_block_formulas(block, canonicalize_formulas, &mut diagnostics);
                 }
                 SheetItem::Table(table) => {
-                    canonicalize_block_formulas(&mut table.block, &mut diagnostics);
+                    canonicalize_block_formulas(
+                        &mut table.block,
+                        canonicalize_formulas,
+                        &mut diagnostics,
+                    );
                 }
-                SheetItem::Fill(fill) => match canonical_formula(&fill.formula) {
-                    Ok(formula) => {
-                        fill.formula = FormulaSource::new(formula)
-                            .expect("canonical formula retains its leading marker");
+                SheetItem::Fill(fill) => {
+                    match canonical_formula(&fill.formula, canonicalize_formulas) {
+                        Ok(formula) => {
+                            fill.formula = FormulaSource::new(formula)
+                                .expect("canonical formula retains its leading marker");
+                        }
+                        Err(message) => diagnostics.push(serialization_error("MS2202", message)),
                     }
-                    Err(message) => diagnostics.push(serialization_error("MS2202", message)),
-                },
+                }
                 SheetItem::Extension(extension) => {
                     match canonical_extension_payload(&extension.payload) {
                         Ok(payload) => extension.payload = payload,
@@ -606,12 +627,16 @@ fn canonicalize_ir(workbook: &mut Workbook) -> Result<(), Vec<Diagnostic>> {
     }
 }
 
-fn canonicalize_block_formulas(block: &mut Block, diagnostics: &mut Vec<Diagnostic>) {
+fn canonicalize_block_formulas(
+    block: &mut Block,
+    canonicalize_formulas: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     for cell in block.cells.iter_mut().flatten() {
         let Value::Formula(formula) = &cell.value else {
             continue;
         };
-        match canonical_formula(formula) {
+        match canonical_formula(formula, canonicalize_formulas) {
             Ok(source) => {
                 cell.value = Value::Formula(
                     FormulaSource::new(source)
@@ -717,6 +742,7 @@ mod tests {
     use time::{Date, Month, OffsetDateTime};
 
     use super::*;
+    use crate::parse;
 
     fn cell(value: Value) -> Cell {
         Cell::new(value)
@@ -751,6 +777,48 @@ mod tests {
                     )
                     .unwrap(),
                 )],
+                origin: None,
+            }],
+            ..Workbook::default()
+        }
+    }
+
+    fn workbook_with_formula_profile(formula_profile: &str) -> Workbook {
+        Workbook {
+            settings: WorkbookSettings {
+                formula_profile: formula_profile.to_owned(),
+                ..WorkbookSettings::default()
+            },
+            sheets: vec![Sheet {
+                id: SheetId::parse("main").unwrap(),
+                label: "Main".to_owned(),
+                items: vec![
+                    SheetItem::Block(
+                        Block::new(
+                            coordinate(1, 1),
+                            vec![
+                                vec![
+                                    cell(Value::Text("Input".to_owned())),
+                                    cell(Value::Text("Formula".to_owned())),
+                                    cell(Value::Text("Output".to_owned())),
+                                ],
+                                vec![
+                                    cell(Value::Number(1.0)),
+                                    cell(Value::Formula(
+                                        FormulaSource::new("=sum ( a2 )").unwrap(),
+                                    )),
+                                    cell(Value::Blank),
+                                ],
+                            ],
+                        )
+                        .unwrap(),
+                    ),
+                    SheetItem::Fill(Fill {
+                        target: FillTarget::Range(Range::single(coordinate(3, 2))),
+                        formula: FormulaSource::new("=sum ( a2 )").unwrap(),
+                        origin: None,
+                    }),
+                ],
                 origin: None,
             }],
             ..Workbook::default()
@@ -815,6 +883,60 @@ mod tests {
             diagnostics[0].message,
             "non-empty extension payload must end at a physical line boundary"
         );
+    }
+
+    #[test]
+    fn custom_formula_profiles_preserve_cell_and_fill_formula_bodies() {
+        let workbook = workbook_with_formula_profile("vendor@1");
+
+        let once = serialize_workbook(&workbook).expect("custom-profile workbook serializes");
+        let text = String::from_utf8(once.clone()).expect("serialized output is UTF-8");
+
+        assert!(text.contains("1,=sum ( a2 ),\n"), "{text}");
+        assert!(text.contains("@fill C2 =sum ( a2 )\n"), "{text}");
+        assert!(!text.contains("=SUM(A2)"), "{text}");
+
+        let reparsed = parse(&once);
+        assert!(
+            !reparsed.has_errors(),
+            "custom-profile source must reparse: {:?}",
+            reparsed.diagnostics
+        );
+        let twice = serialize_workbook(
+            &reparsed
+                .workbook
+                .expect("custom-profile source has semantic IR"),
+        )
+        .expect("reparsed custom-profile workbook serializes");
+        assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn portable_formula_profiles_still_canonicalize_formula_bodies() {
+        let workbook = workbook_with_formula_profile("portable-a1@1");
+
+        let source = serialize_workbook(&workbook).expect("portable workbook serializes");
+        let text = String::from_utf8(source).expect("serialized output is UTF-8");
+
+        assert!(text.contains("1,=SUM(A2),\n"), "{text}");
+        assert!(text.contains("@fill C2 =SUM(A2)\n"), "{text}");
+    }
+
+    #[test]
+    fn malformed_custom_profile_formula_ir_returns_diagnostics_without_panicking() {
+        let mut workbook = workbook_with_formula_profile("vendor@1");
+        let SheetItem::Block(block) = &mut workbook.sheets[0].items[0] else {
+            panic!("formula-profile helper starts with a block");
+        };
+        let malformed = serde_json::from_str::<FormulaSource>("\"not-a-formula\"")
+            .expect("transparent formula source deserializes");
+        block.cells[1][1].value = Value::Formula(malformed);
+
+        let diagnostics = serialize_workbook(&workbook).unwrap_err();
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code.as_str(), "MS2202");
+        assert!(diagnostics[0].message.contains("must begin with '='"));
     }
 
     #[test]

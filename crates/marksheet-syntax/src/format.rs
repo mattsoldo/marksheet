@@ -1,6 +1,9 @@
 //! Explicit canonical formatting for validated documents.
 
-use marksheet_calc::formula::{ParseLimits, format_formula, parse};
+use marksheet_calc::{
+    formula::{ParseLimits, format_formula, parse},
+    prepare::PORTABLE_A1_V1,
+};
 use marksheet_model::{Coordinate, Range, Value, canonical_number};
 
 use crate::ParsedDocument;
@@ -21,6 +24,10 @@ pub fn canonicalize(document: &ParsedDocument) -> Result<Vec<u8>, Vec<Diagnostic
         return Err(document.diagnostics.clone());
     }
     let source = document.source_bytes();
+    let canonicalize_formulas = document
+        .workbook
+        .as_ref()
+        .is_some_and(|workbook| workbook.settings.formula_profile == PORTABLE_A1_V1);
     let mut output = Vec::with_capacity(source.len());
     for node in &document.cst.nodes {
         match node {
@@ -32,11 +39,23 @@ pub fn canonicalize(document: &ParsedDocument) -> Result<Vec<u8>, Vec<Diagnostic
                 if text(source, directive.name) == "sheet" {
                     ensure_one_blank_line(&mut output);
                 }
-                format_directive(&mut output, source, directive);
+                format_directive(&mut output, source, directive, canonicalize_formulas);
             }
-            Node::CsvBlock(block) => format_csv_block(&mut output, source, block),
-            Node::BareCsv(csv) => format_csv_records(&mut output, &csv.records, false, true),
-            Node::Extension(extension) => format_extension(&mut output, source, extension),
+            Node::CsvBlock(block) => {
+                format_csv_block(&mut output, source, block, canonicalize_formulas);
+            }
+            Node::BareCsv(csv) => {
+                format_csv_records(
+                    &mut output,
+                    &csv.records,
+                    false,
+                    true,
+                    canonicalize_formulas,
+                );
+            }
+            Node::Extension(extension) => {
+                format_extension(&mut output, source, extension, canonicalize_formulas);
+            }
         }
     }
     // A bare CSV record is delimited by its line ending.  Removing every
@@ -68,21 +87,32 @@ fn push_line(output: &mut Vec<u8>, content: &[u8]) {
     output.push(b'\n');
 }
 
-fn format_directive(output: &mut Vec<u8>, source: &[u8], directive: &Directive) {
+fn format_directive(
+    output: &mut Vec<u8>,
+    source: &[u8],
+    directive: &Directive,
+    canonicalize_formulas: bool,
+) {
     let name = text(source, directive.name);
     output.push(b'@');
     output.extend_from_slice(name.as_bytes());
     let arguments = text(source, directive.arguments);
     if !arguments.is_empty() {
         output.push(b' ');
-        output.extend_from_slice(format_arguments(name, arguments).as_bytes());
+        output
+            .extend_from_slice(format_arguments(name, arguments, canonicalize_formulas).as_bytes());
     }
     output.push(b'\n');
 }
 
-fn format_csv_block(output: &mut Vec<u8>, source: &[u8], block: &CsvBlock) {
-    format_directive(output, source, &block.directive);
-    format_csv_records(output, &block.records, true, false);
+fn format_csv_block(
+    output: &mut Vec<u8>,
+    source: &[u8],
+    block: &CsvBlock,
+    canonicalize_formulas: bool,
+) {
+    format_directive(output, source, &block.directive, canonicalize_formulas);
+    format_csv_records(output, &block.records, true, false, canonicalize_formulas);
     output.extend_from_slice(b"@end\n");
 }
 
@@ -91,13 +121,17 @@ fn format_csv_records(
     records: &[CsvRecord],
     protect_end: bool,
     protect_rich_marker: bool,
+    canonicalize_formulas: bool,
 ) {
     for (row_index, record) in records.iter().enumerate() {
         for (index, field) in record.fields.iter().enumerate() {
             if index != 0 {
                 output.push(b',');
             }
-            let scalar = canonical_scalar(&Value::from_csv_field(&field.decoded));
+            let scalar = canonical_scalar(
+                &Value::from_csv_field(&field.decoded),
+                canonicalize_formulas,
+            );
             let must_quote_end = protect_end && record.fields.len() == 1 && scalar == "@end";
             // The grammar is selected from byte zero.  A canonical text scalar
             // can lose its apostrophe escape, so protect a bare document from
@@ -114,8 +148,13 @@ fn format_csv_records(
     }
 }
 
-fn format_extension(output: &mut Vec<u8>, source: &[u8], extension: &ExtensionBlock) {
-    format_directive(output, source, &extension.directive);
+fn format_extension(
+    output: &mut Vec<u8>,
+    source: &[u8],
+    extension: &ExtensionBlock,
+    canonicalize_formulas: bool,
+) {
+    format_directive(output, source, &extension.directive, canonicalize_formulas);
     normalize_line_endings(output, &source[extension.payload.range()]);
     output.extend_from_slice(b"@end\n");
 }
@@ -139,7 +178,7 @@ fn normalize_line_endings(output: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
-fn format_arguments(name: &str, arguments: &str) -> String {
+fn format_arguments(name: &str, arguments: &str, canonicalize_formulas: bool) -> String {
     match name {
         "name" => arguments.split_once(" = ").map_or_else(
             || arguments.to_owned(),
@@ -151,7 +190,7 @@ fn format_arguments(name: &str, arguments: &str) -> String {
                 format!(
                     "{} {}",
                     canonical_target(target),
-                    canonical_formula(formula)
+                    canonical_formula(formula, canonicalize_formulas)
                 )
             },
         ),
@@ -284,7 +323,7 @@ fn canonical_target(target: &str) -> String {
     target.to_owned()
 }
 
-fn canonical_scalar(value: &Value) -> String {
+fn canonical_scalar(value: &Value, canonicalize_formulas: bool) -> String {
     match value {
         Value::Blank => String::new(),
         Value::Text(text) => {
@@ -303,18 +342,21 @@ fn canonical_scalar(value: &Value) -> String {
         Value::DateTime(datetime) => datetime
             .format(&time::format_description::well_known::Rfc3339)
             .expect("semantic datetimes are representable as RFC 3339"),
-        Value::Formula(formula) => canonical_formula(formula.as_str()),
+        Value::Formula(formula) => canonical_formula(formula.as_str(), canonicalize_formulas),
         Value::Error(error) => error.to_string(),
     }
 }
 
-/// Formats a formula only after the Marksheet-owned parser has accepted it.
+/// Formats a formula only for the portable Marksheet-owned profile.
 ///
 /// Canonical formatting must never turn malformed source into a different,
 /// plausible formula. Formula diagnostics normally make the enclosing document
 /// ineligible for formatting, but retaining the original spelling here keeps
 /// this boundary safe if a caller uses a partially validated document.
-fn canonical_formula(source: &str) -> String {
+fn canonical_formula(source: &str, canonicalize_formulas: bool) -> String {
+    if !canonicalize_formulas {
+        return source.to_owned();
+    }
     let Ok(formula) = parse(source, &ParseLimits::default()) else {
         return source.to_owned();
     };
@@ -394,6 +436,39 @@ mod tests {
 
         assert!(
             String::from_utf8_lossy(&formatted).contains("@fill B2 =SUM(A2,1)\n"),
+            "{}",
+            String::from_utf8_lossy(&formatted)
+        );
+    }
+
+    #[test]
+    fn custom_formula_profiles_preserve_csv_and_fill_formula_bodies() {
+        let source = b"#!marksheet 0.1\n@book formula-profile=\"vendor@1\"\n@sheet main \"Main\"\n@block A1 csv\nInput,Formula,Output\n1,=sum ( a2 ),\n@end\n@fill C2 =sum ( a2 )\n";
+
+        let once = canonical(source);
+        let text = String::from_utf8(once.clone()).expect("canonical output is UTF-8");
+
+        assert!(text.contains("1,=sum ( a2 ),\n"), "{text}");
+        assert!(text.contains("@fill C2 =sum ( a2 )\n"), "{text}");
+        assert!(!text.contains("=SUM(A2)"), "{text}");
+
+        let reparsed = parse(&once);
+        assert!(
+            !reparsed.has_errors(),
+            "custom-profile output must remain valid: {:?}",
+            reparsed.diagnostics
+        );
+        assert_eq!(canonicalize(&reparsed).unwrap(), once);
+    }
+
+    #[test]
+    fn portable_formula_profiles_still_canonicalize_formula_bodies() {
+        let source = b"#!marksheet 0.1\n@book formula-profile=\"portable-a1@1\"\n@sheet main \"Main\"\n@block A1 csv\n= sum ( a1 )\n@end\n";
+
+        let formatted = canonical(source);
+
+        assert!(
+            String::from_utf8_lossy(&formatted).contains("=SUM(A1)\n"),
             "{}",
             String::from_utf8_lossy(&formatted)
         );
