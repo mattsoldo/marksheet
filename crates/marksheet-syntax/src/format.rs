@@ -116,7 +116,7 @@ fn format_arguments(name: &str, arguments: &str) -> String {
     match name {
         "name" => arguments.split_once(" = ").map_or_else(
             || arguments.to_owned(),
-            |(id, target)| format!("{id} = {}", canonical_target(target)),
+            |(id, target)| format!("{id} = {}", canonical_target(target.trim())),
         ),
         "fill" => split_target_and_rest(arguments).map_or_else(
             || arguments.to_owned(),
@@ -372,6 +372,31 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&formatted)
         );
+    }
+
+    #[test]
+    fn canonicalizes_name_targets_after_trailing_padding() {
+        let source =
+            b"#!marksheet 0.1\n@name rate = main!a1   \n@sheet main \"Main\"\n@block A1 csv\nValue\n1\n@end\n";
+
+        let formatted = canonical(source);
+        assert!(
+            String::from_utf8_lossy(&formatted).contains("@name rate = main!A1\n"),
+            "{}",
+            String::from_utf8_lossy(&formatted)
+        );
+        assert!(!parse(&formatted).has_errors());
+    }
+
+    #[test]
+    fn name_target_canonicalization_is_idempotent() {
+        let source =
+            b"#!marksheet 0.1\n@name rate = main!a1   \n@sheet main \"Main\"\n@block A1 csv\nValue\n1\n@end\n";
+
+        let once = canonical(source);
+        let twice = canonical(&once);
+
+        assert_eq!(once, twice);
     }
 
     #[test]
