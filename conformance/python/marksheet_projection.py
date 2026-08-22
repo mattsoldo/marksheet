@@ -366,6 +366,10 @@ class MarksheetProjection:
         self.diagnostics = DiagnosticBag()
         self.input_limited = len(data) > MAX_INPUT_BYTES
         self._extended_document = is_extended_document(data)
+        # Aligned-grid selection is deliberately deferred until UTF-8 has
+        # been checked and physical lines are available.  Unlike the
+        # extended marker, it is a first-row content signature.
+        self._aligned_grid_document = False
         if self.input_limited:
             self.lines = [PhysicalLine(0, min(len(data), MAX_INPUT_BYTES), min(len(data), MAX_INPUT_BYTES), "none")]
             self.diagnostics.append(Diagnostic(STRUCTURAL_LIMIT_CODE, "error", 0, min(len(data), MAX_INPUT_BYTES)))
@@ -476,14 +480,18 @@ class MarksheetProjection:
                 self._deduplicate_bare_csv_diagnostics(diagnostics_start)
             return self.projection()
 
-        # Marksheet has two source forms. The reserved marker selects the
-        # extended grammar from the content, never a filename; every other
-        # valid UTF-8 byte sequence is one implicit A1 CSV block. A marker
+        # Marksheet selects the extended grammar first, then probes the first
+        # physical row for the aligned-grid signature. Every other valid UTF-8
+        # byte sequence is one implicit A1 CSV block. A marker
         # after a forbidden BOM still selects extended syntax solely so its
         # malformed header can be recovered and diagnosed rather than silently
         # becoming a CSV field.
         if not self._is_extended_document():
-            self._parse_bare_csv()
+            self._aligned_grid_document = self._has_aligned_grid_signature()
+            if self._aligned_grid_document:
+                self._parse_aligned_grid()
+            else:
+                self._parse_bare_csv()
             return self.projection()
 
         self._parse_extended_document()
@@ -491,6 +499,211 @@ class MarksheetProjection:
 
     def _is_extended_document(self) -> bool:
         return self._extended_document
+
+    def _has_aligned_grid_signature(self) -> bool:
+        """Return whether the first physical row selects aligned-grid.
+
+        The probe intentionally shares the aligned row scanner with parsing:
+        a bar inside a valid whole-cell JSON string is data, while a malformed
+        quoted span cannot hide a qualified bar from source-form detection.
+        """
+
+        if not self.lines:
+            return False
+        first = self.lines[0]
+        raw = self.data[first.start:first.content_end]
+        # A forbidden BOM is still diagnosed, but source-form probing may
+        # recover after it just like the Rust scanner.
+        if first.start == 0 and raw.startswith(b"\xef\xbb\xbf"):
+            raw = raw[3:]
+        delimiters, _ = self._aligned_delimiters(raw)
+        return bool(delimiters)
+
+    @staticmethod
+    def _aligned_delimiters(raw: bytes) -> tuple[list[int], bool]:
+        """Find structural aligned bars and report malformed quote state.
+
+        Offsets are relative to ``raw``.  Candidate bars seen while a quoted
+        cell is open are held until that quote proves to be one valid JSON
+        string; this is what makes malformed quoting visible to detection.
+        """
+
+        delimiters: list[int] = []
+        deferred: list[int] = []
+        quote_start: int | None = None
+        escaped = False
+        closed_quote = False
+        quote_invalid = False
+        after_close = False
+        cell_start = 0
+        malformed = False
+
+        # Keep the small state machine byte-oriented so source offsets remain
+        # byte offsets even for non-ASCII cell contents.
+        for index, byte in enumerate(raw):
+            qualified = byte == 0xE2 and raw[index:index + 3] == b"\xe2\x94\x82"
+            if qualified:
+                # U+2502 is three UTF-8 bytes. Adjacent qualification is based
+                # on the decoded character's immediate ASCII neighbors.
+                before = index > 0 and raw[index - 1] in (0x20, 0x09)
+                after = index + 3 == len(raw) or raw[index + 3] in (0x20, 0x09)
+                if before or after or index == 0 or index + 3 == len(raw):
+                    if quote_start is not None and not closed_quote:
+                        deferred.append(index)
+                        continue
+                    if quote_start is not None and closed_quote and quote_invalid:
+                        delimiters.extend(deferred)
+                        deferred = []
+                    delimiters.append(index)
+                    cell_start = index + 3
+                    quote_start = None
+                    closed_quote = False
+                    quote_invalid = False
+                    after_close = False
+                continue
+
+            if quote_start is not None and not closed_quote:
+                if escaped:
+                    escaped = False
+                elif byte == 0x5C:
+                    escaped = True
+                elif byte == 0x22:
+                    candidate = raw[quote_start:index + 1]
+                    try:
+                        decoded = json.loads(candidate.decode("utf-8"))
+                        valid = isinstance(decoded, str)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        valid = False
+                    if valid:
+                        deferred = []
+                    else:
+                        delimiters.extend(deferred)
+                        deferred = []
+                        quote_invalid = True
+                        malformed = True
+                    closed_quote = True
+                    after_close = True
+                continue
+
+            if after_close:
+                if byte not in (0x20, 0x09):
+                    # A closing quote with trailing non-padding is not a
+                    # whole-cell JSON string. Deferred bars become structural.
+                    if deferred:
+                        delimiters.extend(deferred)
+                        deferred = []
+                    quote_invalid = True
+                    malformed = True
+                    after_close = False
+                continue
+
+            if byte == 0x22:
+                # A JSON quote is recognized only at the trimmed cell start.
+                prefix = raw[cell_start:index]
+                if all(value in (0x20, 0x09) for value in prefix):
+                    quote_start = index
+                    closed_quote = False
+                    quote_invalid = False
+                    escaped = False
+                    continue
+                malformed = True
+
+        if quote_start is not None and not closed_quote:
+            # An unterminated quote does not shield its deferred candidates.
+            delimiters.extend(deferred)
+            malformed = True
+        elif deferred and quote_invalid:
+            delimiters.extend(deferred)
+        return sorted(set(delimiters)), malformed
+
+    def _parse_aligned_grid(self) -> None:
+        """Lower an aligned-grid stream as the implicit unnamed A1 block."""
+
+        source_span = [0, len(self.data)]
+        sheet = {
+            "id": BARE_CSV_SHEET_ID,
+            "label": BARE_CSV_SHEET_LABEL,
+            "span": source_span,
+            "items": [],
+        }
+        self.workbook["sheets"].append(sheet)
+        self._sheet_ids[BARE_CSV_SHEET_ID] = sheet
+        self._current_sheet = sheet
+
+        rows: list[list[dict[str, Any]]] = []
+        malformed = False
+        for line in self.lines:
+            row, row_malformed = self._parse_aligned_row(line)
+            rows.append(row)
+            malformed = malformed or row_malformed
+
+        if not rows:
+            self.diagnostic("MS1101", self.lines[0] if self.lines else PhysicalLine(0, 0, 0, "none"))
+            return
+        width = len(rows[0])
+        if not width or any(len(row) != width for row in rows):
+            self.diagnostics.append(Diagnostic("MS1204", "error", 0, len(self.data)))
+            return
+        sheet["items"].append({
+            "kind": "block",
+            "anchor": BARE_CSV_BLOCK_ANCHOR.copy(),
+            "span": source_span,
+            "body_span": source_span,
+            "rows": rows,
+        })
+
+    def _parse_aligned_row(self, line: PhysicalLine) -> tuple[list[dict[str, Any]], bool]:
+        raw = self.data[line.start:line.content_end]
+        delimiters, malformed = self._aligned_delimiters(raw)
+        segments: list[tuple[int, int]] = []
+        if delimiters:
+            segments.append((0, delimiters[0]))
+            for previous, current in zip(delimiters, delimiters[1:]):
+                segments.append((previous + 3, current))
+            segments.append((delimiters[-1] + 3, len(raw)))
+        else:
+            segments.append((0, len(raw)))
+        row: list[dict[str, Any]] = []
+        for start, end in segments:
+            segment = raw[start:end]
+            trimmed = segment.strip(b" \t")
+            token_start = start + len(segment) - len(segment.lstrip(b" \t"))
+            token_end = end - len(segment) + len(segment.rstrip(b" \t"))
+            valid = True
+            try:
+                text = trimmed.decode("utf-8")
+            except UnicodeDecodeError:
+                text = trimmed.decode("utf-8", "replace")
+                valid = False
+            if trimmed.startswith(b'"'):
+                try:
+                    decoded = json.loads(text)
+                    if not isinstance(decoded, str):
+                        raise ValueError("aligned cell JSON must be a string")
+                    if text != "" and decoded is not None:
+                        text = decoded
+                    else:
+                        valid = False
+                except (json.JSONDecodeError, ValueError):
+                    valid = False
+            if not valid:
+                malformed = True
+                self.diagnostics.append(
+                    Diagnostic(
+                        "MS1103",
+                        "error",
+                        line.start + token_start,
+                        line.start + token_end,
+                    )
+                )
+            row.append({
+                "source": {
+                    "span": [line.start + token_start, line.start + token_end],
+                    "raw": raw[token_start:token_end].decode("utf-8", "replace"),
+                },
+                "value": self._scalar(text, line.start + token_start, line.start + token_end),
+            })
+        return row, malformed
 
     def _parse_bare_csv(self) -> None:
         """Lower a whole source stream as one implicit, unnamed CSV block."""
@@ -1057,6 +1270,12 @@ class MarksheetProjection:
             tokens = self._tokens(styles_raw, line)
             if tokens is None or not tokens:
                 self.diagnostic("MS1101", line)
+                return None
+            # Keep syntactically valid but unresolved table targets for the
+            # later sheet-aware validation pass. Malformed targets, like the
+            # Rust lowerer, are rejected here and do not become items.
+            if parse_range(target) is None and parse_table_target(target) is None:
+                self.diagnostic("MS2102", line)
                 return None
             styles: list[str] = []
             for token in tokens:
@@ -1631,6 +1850,8 @@ class MarksheetProjection:
                 if item["kind"] == "apply":
                     if any(style not in self._style_ids for style in item["styles"]):
                         self.diagnostics.append(Diagnostic("MS2102", "error", *item["span"]))
+                    if not self._apply_target_resolves(sheet, item["target"]):
+                        self.diagnostics.append(Diagnostic("MS2102", "error", *item["span"]))
                 if item["kind"] == "fill":
                     cells = self._fill_cells(sheet, item["target"])
                     if cells is None:
@@ -1653,6 +1874,33 @@ class MarksheetProjection:
             and table[0] in self._table_ids
             and self._table_has_header(self._table_ids[table[0]], table[1])
         )
+
+    def _apply_target_resolves(self, sheet: dict[str, Any], target: str) -> bool:
+        """Match Rust's apply-target validation within the current sheet.
+
+        Range targets are syntactically valid without requiring a source
+        footprint. Structured targets must name a table in this sheet;
+        ``#Headers`` and ``#Data`` resolve from the table itself, while a
+        column target additionally requires an authored header.
+        """
+
+        if parse_range(target) is not None:
+            return True
+        table_target = parse_table_target(target)
+        if table_target is None:
+            return False
+        table_id, region = table_target
+        table = next(
+            (
+                item
+                for item in sheet["items"]
+                if item.get("kind") == "table" and item.get("id") == table_id
+            ),
+            None,
+        )
+        if table is None:
+            return False
+        return region in {"#Headers", "#Data"} or self._table_has_header(table, region)
 
     def _fill_cells(self, sheet: dict[str, Any], target: str) -> list[dict[str, Any]] | None:
         """Resolve a fill target only when one prior source footprint owns it.

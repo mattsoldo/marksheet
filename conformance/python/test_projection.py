@@ -255,6 +255,81 @@ class BareCsvTests(unittest.TestCase):
         self.assertEqual(projection["workbook"]["sheets"], [])
 
 
+class AlignedGridTests(unittest.TestCase):
+    def test_first_row_probe_selects_aligned_grid_and_keeps_implicit_projection(self) -> None:
+        data = "Name │ Count\nTea  │ 2\n".encode()
+        projection = project_bytes(data)
+
+        self.assertEqual(projection["diagnostics"], [], dump_projection(projection))
+        [sheet] = projection["workbook"]["sheets"]
+        [block] = sheet["items"]
+        self.assertEqual(sheet["id"], "sheet1")
+        self.assertEqual(block["anchor"], {"column": 1, "row": 1})
+        self.assertEqual(block["span"], [0, len(data)])
+        self.assertEqual([cell["value"] for cell in block["rows"][1]], [
+            {"kind": "text", "value": "Tea"},
+            {"kind": "number", "value": "2"},
+        ])
+
+    def test_unqualified_bar_is_data_and_json_bar_is_not_a_delimiter(self) -> None:
+        unqualified = project_bytes("a│b\n".encode())
+        self.assertEqual(unqualified["diagnostics"], [])
+        self.assertEqual(
+            unqualified["workbook"]["sheets"][0]["items"][0]["rows"][0][0]["value"],
+            {"kind": "text", "value": "a│b"},
+        )
+
+        quoted_data = '"a │ b"\n'.encode()
+        quoted = project_bytes(quoted_data)
+        self.assertEqual(quoted["diagnostics"], [])
+        self.assertEqual(quoted["workbook"]["sheets"], [
+            {
+                "id": "sheet1",
+                "label": "Sheet 1",
+                "span": [0, len(quoted_data)],
+                "items": [{
+                    "kind": "block",
+                    "anchor": {"column": 1, "row": 1},
+                    "span": [0, len(quoted_data)],
+                    "body_span": [0, len(quoted_data)],
+                    "rows": [[{
+                        "source": {"span": [0, 9], "raw": '"a │ b"'},
+                        "value": {"kind": "text", "value": "a │ b"},
+                    }]],
+                }],
+            }
+        ])
+
+    def test_padding_edge_cells_json_strings_and_scalars(self) -> None:
+        data = '\t│ " 7 " │ true │ 2026-08-22 │ \'=x │ "line\\ntext" │\n'.encode()
+        projection = project_bytes(data)
+        self.assertEqual(projection["diagnostics"], [], dump_projection(projection))
+        row = projection["workbook"]["sheets"][0]["items"][0]["rows"][0]
+        self.assertEqual([cell["value"] for cell in row], [
+            {"kind": "blank"},
+            {"kind": "text", "value": " 7 "},
+            {"kind": "boolean", "value": True},
+            {"kind": "date", "value": "2026-08-22"},
+            {"kind": "text", "value": "=x"},
+            {"kind": "text", "value": "line\ntext"},
+            {"kind": "blank"},
+        ])
+        self.assertEqual(row[1]["source"], {"span": [5, 10], "raw": '" 7 "'})
+
+    def test_ragged_and_malformed_aligned_rows_are_diagnosed(self) -> None:
+        ragged = project_bytes("A │ B\nonly\n".encode())
+        self.assertEqual(codes(ragged), ["MS1204"])
+        malformed = project_bytes('"bad\\q" │ value\n'.encode())
+        self.assertEqual(codes(malformed), ["MS1103"])
+
+    def test_bom_is_diagnosed_but_does_not_hide_aligned_signature(self) -> None:
+        projection = project_bytes("\ufeffA │ B\n".encode())
+        self.assertEqual(codes(projection), ["MS1002"])
+        self.assertEqual(
+            projection["workbook"]["sheets"][0]["items"][0]["rows"][0][0]["value"],
+            {"kind": "text", "value": "\ufeffA"},
+        )
+
 class ByteLevelTests(unittest.TestCase):
     def test_core_directives_require_literal_space_separators(self) -> None:
         cases = {
@@ -354,6 +429,55 @@ class ByteLevelTests(unittest.TestCase):
                     data = b'@sheet s "S"\n@table costs A1 csv\nA]B\n\n@end\n' + directive
                 projection = project_bytes(b"#!marksheet 0.1\n" + data)
                 self.assertEqual(codes(projection), [code], dump_projection(projection))
+
+    def test_apply_table_targets_resolve_only_within_their_sheet(self) -> None:
+        valid = project_bytes(
+            b"#!marksheet 0.1\n@style header bold=true\n"
+            b'@sheet first "First"\n'
+            b"@apply owned[Value] header\n"
+            b"@apply owned[#Headers] header\n"
+            b"@apply owned[#Data] header\n"
+            b"@table owned A1 csv\nValue\nitem\n@end\n"
+        )
+        self.assertEqual(valid["diagnostics"], [], dump_projection(valid))
+
+        cases = {
+            b"@apply absent[Value] header\n": "missing table",
+            b"@apply owned[Missing] header\n": "missing header",
+            b'@sheet second "Second"\n@apply owned[Value] header\n': "cross-sheet table",
+        }
+        for suffix, description in cases.items():
+            with self.subTest(description=description):
+                projection = project_bytes(
+                    b"#!marksheet 0.1\n@style header bold=true\n"
+                    b'@sheet first "First"\n@table owned A1 csv\nValue\nitem\n@end\n'
+                    + suffix
+                )
+                self.assertEqual(codes(projection), ["MS2102"], dump_projection(projection))
+                apply_items = [
+                    item
+                    for sheet in projection["workbook"]["sheets"]
+                    for item in sheet["items"]
+                    if item["kind"] == "apply"
+                ]
+                self.assertEqual(len(apply_items), 1, dump_projection(projection))
+
+    def test_malformed_apply_targets_are_rejected_before_item_projection(self) -> None:
+        for target in (b"foo", b"owned[]", b"owned[A]B]"):
+            with self.subTest(target=target):
+                projection = project_bytes(
+                    b"#!marksheet 0.1\n@style header bold=true\n"
+                    b'@sheet s "S"\n@apply ' + target + b" header\n"
+                )
+                self.assertEqual(codes(projection), ["MS2102"], dump_projection(projection))
+                self.assertEqual(projection["workbook"]["sheets"][0]["items"], [])
+
+    def test_apply_target_diagnostic_does_not_hide_style_diagnostic(self) -> None:
+        projection = project_bytes(
+            b"#!marksheet 0.1\n@sheet s "
+            b'"S"\n@apply absent[Missing] unknown\n'
+        )
+        self.assertEqual(codes(projection), ["MS2102", "MS2102"], dump_projection(projection))
 
     def test_name_target_trailing_tab_is_structural(self) -> None:
         projection = project_bytes(
