@@ -2089,7 +2089,14 @@ fn apply_number_format(
             // it: the ONS inflation tables carry a 21-decimal format. A code
             // with no fraction part keeps the digit count derived above, so an
             // explicit zero-decimal format still re-imports exactly.
-            if let Some((_, fraction)) = significant.split_once('.') {
+            // Decimal precision belongs only to numeric styles. A date/time
+            // format may use a fractional-second token such as `.000`, but
+            // that is not the Marksheet `decimals` property (SPEC §15).
+            if matches!(
+                style.number,
+                Some(NumberFormat::Decimal | NumberFormat::Percent | NumberFormat::Currency)
+            ) && let Some((_, fraction)) = significant.split_once('.')
+            {
                 let declared = fraction
                     .chars()
                     .take_while(|character| *character == '0')
@@ -8011,6 +8018,43 @@ mod tests {
                     reference: Some("cellXfs[0]".to_owned()),
                 })
         }));
+    }
+
+    #[test]
+    fn custom_datetime_fraction_does_not_become_decimal_precision() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let styles = package_text(&exported.value, "xl/styles.xml")
+            .replacen(
+                "<fonts count=\"1\">",
+                r#"<numFmts count="1"><numFmt numFmtId="164" formatCode="dd\-mmm\-yyyy\ hh:mm:ss.000"/></numFmts><fonts count="1">"#,
+                1,
+            )
+            .replacen(
+                "<cellXfs count=\"1\"><xf numFmtId=\"0\"",
+                "<cellXfs count=\"1\"><xf numFmtId=\"164\"",
+                1,
+            );
+        let bytes = rewrite_package(&exported.value, &[("xl/styles.xml", &styles)], &[]);
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+
+        let properties = &imported.value.styles[0].properties;
+        assert_eq!(properties.number, Some(NumberFormat::DateTime));
+        assert_eq!(properties.decimals, None);
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "core_styles"
+                && outcome.outcome == crate::FeatureOutcome::Approximated
+                && outcome.locations.contains(&ConversionLocation::Xlsx {
+                    part: "xl/styles.xml".to_owned(),
+                    reference: Some("cellXfs[0]".to_owned()),
+                })
+        }));
+
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        let reimported = import_xlsx(&reexported.value, ConversionLimits::default()).unwrap();
+        assert_eq!(
+            reimported.value.styles[0].properties.decimals, None,
+            "the exporter's DateTime projection must not create decimal precision"
+        );
     }
 
     #[test]

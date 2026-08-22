@@ -37,7 +37,7 @@ one defect per two files. Per-file provenance, licenses, and the full list of
 bugs and fixes are in [`real-world/README.md`](real-world/README.md).
 
 **Round-trip:** `roundtrip.sh` checks that `xlsx -> ms -> xlsx -> ms` is a
-fixed point -- **120 stable, 11 converge after one extra pass, 6 skipped**.
+fixed point -- **121 stable, 10 converge after one extra pass, 6 skipped**.
 Comparing the re-exported `.xlsx` byte-for-byte against the original would be
 the wrong bar, since Marksheet is deliberately a subset of XLSX; what must hold
 is that the surviving subset stops changing. The remaining convergent records
