@@ -90,7 +90,8 @@ impl<C: EvaluationContext + ?Sized> Evaluator<'_, C> {
             Ok(condition) => condition,
             Err(error) => return Ok(error_value(error)),
         };
-        self.expression(&call.arguments[usize::from(!condition) + 1])
+        let value = self.scalar(&call.arguments[usize::from(!condition) + 1])?;
+        Ok(RuntimeValue::Scalar(value))
     }
 
     pub(super) fn function_iferror(
@@ -100,11 +101,12 @@ impl<C: EvaluationContext + ?Sized> Evaluator<'_, C> {
         if call.arguments.len() != 2 {
             return Ok(error_value(CellError::Value));
         }
-        let value = self.expression(&call.arguments[0])?;
-        if matches!(value, RuntimeValue::Scalar(CalcValue::Error(_))) {
-            self.expression(&call.arguments[1])
+        let value = self.scalar(&call.arguments[0])?;
+        if matches!(value, CalcValue::Error(_)) {
+            let fallback = self.scalar(&call.arguments[1])?;
+            Ok(RuntimeValue::Scalar(fallback))
         } else {
-            Ok(value)
+            Ok(RuntimeValue::Scalar(value))
         }
     }
 

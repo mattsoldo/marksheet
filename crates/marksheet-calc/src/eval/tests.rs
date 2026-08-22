@@ -73,7 +73,7 @@ impl EvaluationContext for TestContext {
     }
 }
 
-fn value(formula: &str, context: &TestContext) -> CalcValue {
+fn value<C: EvaluationContext + ?Sized>(formula: &str, context: &C) -> CalcValue {
     let formula = parse(formula, &ParseLimits::default()).unwrap();
     evaluate_with_defaults(&formula, context).unwrap().value
 }
@@ -183,6 +183,32 @@ mod operators {
 mod aggregation_and_logic {
     use super::*;
 
+    #[derive(Default)]
+    struct RangeResolutionCounter {
+        resolutions: std::cell::Cell<usize>,
+    }
+
+    impl EvaluationContext for RangeResolutionCounter {
+        fn resolve(
+            &self,
+            reference: &Reference,
+            _span: ByteSpan,
+        ) -> Result<ResolvedValue, CellError> {
+            if matches!(reference, Reference::Range(_)) {
+                self.resolutions
+                    .set(self.resolutions.get().saturating_add(1));
+                return Ok(RectangularRange::new(
+                    2,
+                    1,
+                    vec![CalcValue::Number(2.0), CalcValue::Number(4.0)],
+                )
+                .unwrap()
+                .into());
+            }
+            Err(CellError::Reference)
+        }
+    }
+
     fn mixed_context() -> TestContext {
         TestContext::default()
             .with("A1", CalcValue::Number(2.0))
@@ -254,6 +280,39 @@ mod aggregation_and_logic {
             value("=AND(#N/A,FALSE)", &empty()),
             CalcValue::Error(CellError::NotAvailable)
         );
+    }
+
+    #[test]
+    fn lazy_scalar_logic_rejects_selected_ranges_without_evaluating_unused_branches() {
+        let context = TestContext::default()
+            .with("A1", CalcValue::Number(2.0))
+            .with("A2", CalcValue::Number(4.0));
+
+        assert_eq!(
+            value("=SUM(IF(TRUE,A1:A2,#N/A))", &context),
+            CalcValue::Error(CellError::Value)
+        );
+        assert_eq!(
+            value("=SUM(IF(FALSE,#N/A,A1:A2))", &context),
+            CalcValue::Error(CellError::Value)
+        );
+        assert_eq!(
+            value("=SUM(IFERROR(#N/A,A1:A2))", &context),
+            CalcValue::Error(CellError::Value)
+        );
+        assert_eq!(value("=IFERROR(A1:A2,9)", &context), CalcValue::Number(9.0));
+
+        let counter = RangeResolutionCounter::default();
+        assert_eq!(
+            value("=SUM(IF(TRUE,7,A1:A2))", &counter),
+            CalcValue::Number(7.0)
+        );
+        assert_eq!(counter.resolutions.get(), 0);
+        assert_eq!(
+            value("=SUM(IFERROR(3,A1:A2))", &counter),
+            CalcValue::Number(3.0)
+        );
+        assert_eq!(counter.resolutions.get(), 0);
     }
 }
 
