@@ -4,7 +4,7 @@ use marksheet_calc::formula::{ParseLimits, format_formula, parse};
 use marksheet_model::{Coordinate, Range, Value, canonical_number};
 
 use crate::ParsedDocument;
-use crate::cst::{CsvBlock, Directive, ExtensionBlock, Node};
+use crate::cst::{CsvBlock, CsvRecord, Directive, ExtensionBlock, Node};
 use crate::diagnostic::Diagnostic;
 use crate::tokens::{split_target_and_rest, split_tokens};
 
@@ -35,8 +35,17 @@ pub fn canonicalize(document: &ParsedDocument) -> Result<Vec<u8>, Vec<Diagnostic
                 format_directive(&mut output, source, directive);
             }
             Node::CsvBlock(block) => format_csv_block(&mut output, source, block),
+            Node::BareCsv(csv) => format_csv_records(&mut output, &csv.records, false, true),
             Node::Extension(extension) => format_extension(&mut output, source, extension),
         }
+    }
+    // A bare CSV record is delimited by its line ending.  Removing every
+    // trailing newline here would erase trailing blank records that were
+    // deliberately represented by the CSV parser.  `format_csv_records`
+    // always writes the canonical terminating newline for a non-empty bare
+    // document, so preserve that complete record sequence as-is.
+    if document.is_bare_csv() {
+        return Ok(output);
     }
     while output.last() == Some(&b'\n') {
         output.pop();
@@ -73,18 +82,36 @@ fn format_directive(output: &mut Vec<u8>, source: &[u8], directive: &Directive) 
 
 fn format_csv_block(output: &mut Vec<u8>, source: &[u8], block: &CsvBlock) {
     format_directive(output, source, &block.directive);
-    for record in &block.records {
+    format_csv_records(output, &block.records, true, false);
+    output.extend_from_slice(b"@end\n");
+}
+
+fn format_csv_records(
+    output: &mut Vec<u8>,
+    records: &[CsvRecord],
+    protect_end: bool,
+    protect_rich_marker: bool,
+) {
+    for (row_index, record) in records.iter().enumerate() {
         for (index, field) in record.fields.iter().enumerate() {
             if index != 0 {
                 output.push(b',');
             }
             let scalar = canonical_scalar(&Value::from_csv_field(&field.decoded));
-            let must_quote_end = record.fields.len() == 1 && scalar == "@end";
-            output.extend_from_slice(csv_quote(&scalar, must_quote_end).as_bytes());
+            let must_quote_end = protect_end && record.fields.len() == 1 && scalar == "@end";
+            // The grammar is selected from byte zero.  A canonical text scalar
+            // can lose its apostrophe escape, so protect a bare document from
+            // silently becoming a rich document when it is formatted.
+            let must_quote_rich_marker = protect_rich_marker
+                && row_index == 0
+                && index == 0
+                && (scalar.starts_with("#!marksheet") || scalar.starts_with('\u{feff}'));
+            output.extend_from_slice(
+                csv_quote(&scalar, must_quote_end || must_quote_rich_marker).as_bytes(),
+            );
         }
         output.push(b'\n');
     }
-    output.extend_from_slice(b"@end\n");
 }
 
 fn format_extension(output: &mut Vec<u8>, source: &[u8], extension: &ExtensionBlock) {
@@ -441,6 +468,54 @@ mod tests {
         let twice = canonical(&once);
 
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn bare_csv_canonicalization_stays_bare_when_text_would_start_the_rich_marker() {
+        let source = b"'#!marksheet still csv\n";
+        let once = canonical(source);
+        assert_eq!(once, b"\"#!marksheet still csv\"\n");
+        let reparsed = parse(&once);
+        assert!(
+            reparsed.is_bare_csv(),
+            "canonical CSV must not change profile"
+        );
+        assert_eq!(canonicalize(&reparsed).unwrap(), once);
+    }
+
+    #[test]
+    fn bare_csv_canonicalization_preserves_trailing_blank_records() {
+        let source = b"first\r\n\r\n\r\n";
+        let once = canonical(source);
+        assert_eq!(once, b"first\n\n\n");
+
+        let reparsed = parse(&once);
+        assert!(reparsed.is_bare_csv());
+        assert!(
+            !reparsed.has_errors(),
+            "canonical bare CSV must remain valid: {:?}",
+            reparsed.diagnostics
+        );
+        assert_eq!(canonicalize(&reparsed).unwrap(), once);
+    }
+
+    #[test]
+    fn bare_csv_canonicalization_quotes_a_semantic_bom_in_the_first_field() {
+        // The apostrophe makes this an authored text value without putting a
+        // BOM at byte zero in the source. Canonical scalar spelling would
+        // otherwise expose that BOM as the document prefix.
+        let source = b"'\xef\xbb\xbfbyte-order-mark-as-text\n";
+        let once = canonical(source);
+        assert_eq!(once, b"\"\xef\xbb\xbfbyte-order-mark-as-text\"\n");
+
+        let reparsed = parse(&once);
+        assert!(reparsed.is_bare_csv());
+        assert!(
+            !reparsed.has_errors(),
+            "a quoted first field must not be diagnosed as a byte-order mark: {:?}",
+            reparsed.diagnostics
+        );
+        assert_eq!(canonicalize(&reparsed).unwrap(), once);
     }
 
     #[test]

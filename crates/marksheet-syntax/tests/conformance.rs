@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use marksheet_model::{Severity, SheetItem};
+use marksheet_model::{Coordinate, Severity, SheetItem, Value};
 use marksheet_syntax::{canonicalize, lossless_bytes, parse};
 
 fn repository_root() -> PathBuf {
@@ -32,7 +32,11 @@ fn fixture_paths(directory: &str) -> Vec<PathBuf> {
                 .expect("fixture directory entry must be readable")
                 .path()
         })
-        .filter(|path| path.extension().is_some_and(|extension| extension == "ms"))
+        .filter(|path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| matches!(extension, "ms" | "csv"))
+        })
         .collect::<Vec<_>>();
     paths.sort();
     assert!(
@@ -475,5 +479,82 @@ fn header_like_comment_after_version_header_is_not_a_duplicate_header() {
             .any(|window| window == b"#!marksheet note\n"),
         "canonical output must retain the comment: {}",
         String::from_utf8_lossy(&canonical)
+    );
+}
+
+#[test]
+fn bare_csv_is_extension_independent_and_lossless() {
+    let csv_path = repository_root().join("tests/conformance/valid/bare_csv.csv");
+    let ms_path = repository_root().join("tests/conformance/valid/bare_csv.ms");
+    let csv_source = source(&csv_path);
+    let ms_source = source(&ms_path);
+    assert_eq!(
+        csv_source, ms_source,
+        "the extension pair must contain identical bytes"
+    );
+
+    let csv_document = parse(&csv_source);
+    let ms_document = parse(&ms_source);
+    assert!(csv_document.is_bare_csv());
+    assert!(ms_document.is_bare_csv());
+    assert!(
+        !csv_document.has_errors(),
+        "CSV diagnostics: {:?}",
+        diagnostic_codes(&csv_document)
+    );
+    assert!(
+        !ms_document.has_errors(),
+        "MS diagnostics: {:?}",
+        diagnostic_codes(&ms_document)
+    );
+    assert_eq!(csv_document.workbook, ms_document.workbook);
+    assert_eq!(lossless_bytes(&csv_document), csv_source.as_slice());
+    assert_eq!(lossless_bytes(&ms_document), ms_source.as_slice());
+
+    let canonical = canonicalize(&csv_document).expect("bare CSV must canonicalize");
+    assert_eq!(
+        canonical, csv_source,
+        "already-canonical bare CSV remains bare and unchanged"
+    );
+    assert_eq!(
+        canonicalize(&parse(&canonical)).expect("bare output must be idempotent"),
+        canonical
+    );
+    assert!(!canonical.starts_with(b"#!marksheet"));
+}
+
+#[test]
+fn bare_csv_lowers_to_the_implicit_sheet_and_a1_block_with_typed_values() {
+    let document = parse(&source(
+        &repository_root().join("tests/conformance/valid/bare_csv.csv"),
+    ));
+    assert!(document.is_bare_csv());
+    let workbook = document
+        .workbook
+        .as_ref()
+        .expect("valid bare CSV must lower to a workbook");
+    assert_eq!(workbook.sheets.len(), 1);
+    let sheet = &workbook.sheets[0];
+    assert_eq!(sheet.id.as_str(), marksheet_syntax::BARE_CSV_SHEET_ID);
+    assert_eq!(sheet.label, marksheet_syntax::BARE_CSV_SHEET_LABEL);
+    let [SheetItem::Block(block)] = sheet.items.as_slice() else {
+        panic!(
+            "bare CSV must lower to one unnamed block: {:?}",
+            sheet.items
+        );
+    };
+    assert_eq!(block.anchor, Coordinate::new(1, 1).unwrap());
+    assert_eq!(block.cells.len(), 3);
+    assert_eq!(block.cells[0].len(), 6);
+    assert_eq!(block.cells[1][1].value, Value::Number(4.0));
+    assert_eq!(block.cells[1][2].value, Value::Boolean(true));
+    assert!(matches!(block.cells[1][3].value, Value::Date(_)));
+    assert!(matches!(
+        &block.cells[1][4].value,
+        Value::Formula(formula) if formula.as_str() == "=B2*2"
+    ));
+    assert_eq!(
+        block.cells[1][5].value,
+        Value::Text("line\nbreak".to_owned())
     );
 }

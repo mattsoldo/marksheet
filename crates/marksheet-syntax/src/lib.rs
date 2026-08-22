@@ -16,15 +16,52 @@ pub mod cst;
 
 use marksheet_model::{Diagnostic, Severity, Workbook};
 
-pub use cst::Cst;
+pub use cst::{BareCsv, Cst};
 pub use format::canonicalize;
 pub use lower::ParseOptions;
 pub use serialize::serialize_workbook;
 pub use source_map::{
-    ApplyLocation, CellLocation, CsvBlockLocation, DirectiveLocation, ExtensionLocation,
-    FillLocation, NameLocation, SheetLocation, SourceMap, StyleLocation, TriviaKind,
-    TriviaLocation,
+    ApplyLocation, BareCsvLocation, CellLocation, CsvBlockLocation, DirectiveLocation,
+    ExtensionLocation, FillLocation, NameLocation, SheetLocation, SourceMap, StyleLocation,
+    TriviaKind, TriviaLocation,
 };
+
+/// Stable ID of the single implicit sheet in a bare CSV document.
+pub const BARE_CSV_SHEET_ID: &str = "sheet1";
+/// Display label of the single implicit sheet in a bare CSV document.
+pub const BARE_CSV_SHEET_LABEL: &str = "Sheet 1";
+/// Anchor of the single implicit block in a bare CSV document.
+pub const BARE_CSV_BLOCK_ANCHOR: &str = "A1";
+
+/// The source profile selected by content sniffing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceForm {
+    /// A version-marker-prefixed Marksheet document using the rich grammar.
+    Extended,
+    /// A plain RFC 4180-style CSV payload with implicit Marksheet semantics.
+    BareCsv,
+}
+
+/// Why a bare CSV document cannot be promoted to rich Marksheet source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromoteBareCsvError {
+    /// The parsed input was selected as the rich Marksheet profile.
+    NotBareCsv,
+    /// The bare CSV source has diagnostics, so wrapping it would give a
+    /// malformed document a misleading new representation.
+    InvalidDocument,
+}
+
+impl std::fmt::Display for PromoteBareCsvError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotBareCsv => formatter.write_str("document is not bare CSV"),
+            Self::InvalidDocument => formatter.write_str("bare CSV document is invalid"),
+        }
+    }
+}
+
+impl std::error::Error for PromoteBareCsvError {}
 
 /// Configurable resource limits for the outer syntax parser.
 ///
@@ -167,6 +204,7 @@ impl DiagnosticCollector {
 pub struct ParsedDocument {
     source: Vec<u8>,
     resource_limit_exceeded: bool,
+    source_form: SourceForm,
     pub cst: Cst,
     /// Syntax-owned locations usable even when semantic lowering recovered.
     pub source_map: SourceMap,
@@ -191,6 +229,24 @@ impl ParsedDocument {
     #[must_use]
     pub const fn resource_limit_exceeded(&self) -> bool {
         self.resource_limit_exceeded
+    }
+
+    /// Returns the source profile selected before parsing or lowering.
+    ///
+    /// This remains available for resource-limited parses, whose CST may not
+    /// retain decoded records.
+    #[must_use]
+    pub const fn source_form(&self) -> SourceForm {
+        self.source_form
+    }
+
+    /// Reports whether content sniffing selected the bare CSV profile.
+    ///
+    /// This remains true for a resource-limited bare input, even when limits
+    /// prevent the CST from retaining decoded records.
+    #[must_use]
+    pub const fn is_bare_csv(&self) -> bool {
+        matches!(self.source_form, SourceForm::BareCsv)
     }
 
     #[must_use]
@@ -272,6 +328,11 @@ pub fn parse_with_options_and_limits(
     ParsedDocument {
         source: source.to_vec(),
         resource_limit_exceeded,
+        source_form: if scanned.bare_csv {
+            SourceForm::BareCsv
+        } else {
+            SourceForm::Extended
+        },
         cst: scanned.cst,
         source_map,
         workbook,
@@ -285,10 +346,76 @@ pub fn lossless_bytes(document: &ParsedDocument) -> &[u8] {
     document.source_bytes()
 }
 
+/// Wraps valid bare CSV in the rich Marksheet profile without canonicalizing
+/// its CSV payload.
+///
+/// The resulting document has the standard implicit sheet and block identity.
+/// Every payload byte is retained except an unquoted one-field `@end` record,
+/// which must be quoted because it would otherwise become the rich block's
+/// terminator. A final record newline is added only when the bare payload did
+/// not already end with one.
+///
+/// # Errors
+///
+/// Returns [`PromoteBareCsvError::NotBareCsv`] for an already-rich document
+/// and [`PromoteBareCsvError::InvalidDocument`] when the bare source has
+/// diagnostics.
+pub fn promote_bare_csv(document: &ParsedDocument) -> Result<Vec<u8>, PromoteBareCsvError> {
+    if !document.is_bare_csv() {
+        return Err(PromoteBareCsvError::NotBareCsv);
+    }
+    if document.has_errors() {
+        return Err(PromoteBareCsvError::InvalidDocument);
+    }
+    let [cst::Node::BareCsv(csv)] = document.cst.nodes.as_slice() else {
+        // Resource-limited parses preserve the profile predicate but do not
+        // retain decoded CSV records, and are rejected by `has_errors` above.
+        return Err(PromoteBareCsvError::InvalidDocument);
+    };
+
+    let source = document.source_bytes();
+    let payload = promotion_payload(source, csv);
+    let mut output = Vec::with_capacity(payload.len() + 80);
+    output.extend_from_slice(b"#!marksheet 0.1\n@sheet ");
+    output.extend_from_slice(BARE_CSV_SHEET_ID.as_bytes());
+    output.extend_from_slice(b" \"");
+    output.extend_from_slice(BARE_CSV_SHEET_LABEL.as_bytes());
+    output.extend_from_slice(b"\"\n@block ");
+    output.extend_from_slice(BARE_CSV_BLOCK_ANCHOR.as_bytes());
+    output.extend_from_slice(b" csv\n");
+    output.extend_from_slice(&payload);
+    if payload.last() != Some(&b'\n') {
+        output.push(b'\n');
+    }
+    output.extend_from_slice(b"@end\n");
+    Ok(output)
+}
+
+fn promotion_payload(source: &[u8], csv: &BareCsv) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(source.len());
+    let mut cursor = 0;
+    for record in &csv.records {
+        let Some(field) = (record.fields.len() == 1)
+            .then(|| record.fields.first())
+            .flatten()
+            .filter(|field| !field.quoted && field.decoded == "@end")
+        else {
+            continue;
+        };
+        payload.extend_from_slice(&source[cursor..field.span.start]);
+        payload.extend_from_slice(b"\"@end\"");
+        cursor = field.span.end;
+    }
+    payload.extend_from_slice(&source[cursor..]);
+    payload
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use marksheet_model::{ByteSpan, Coordinate, NameId, NameTarget, SheetId, SheetItem, StyleId};
+    use marksheet_model::{
+        ByteSpan, Coordinate, NameId, NameTarget, SheetId, SheetItem, StyleId, Value,
+    };
 
     #[test]
     fn complete_example_lowers_and_is_already_canonical() {
@@ -481,13 +608,154 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_version_header_is_reported_exactly_once() {
+    fn empty_bare_csv_is_invalid_so_it_does_not_mean_an_authored_blank_cell() {
         let codes: Vec<_> = parse(b"")
             .diagnostics
             .iter()
             .map(|diagnostic| diagnostic.code.as_str().to_owned())
             .collect();
-        assert_eq!(codes, ["MS1001", "MS1101"]);
+        assert_eq!(codes, ["MS1101"]);
+    }
+
+    #[test]
+    fn bare_csv_lowers_to_one_implicit_sheet_and_unnamed_a1_block() {
+        let source = b"Name,Amount\r\nRent,1500\r\n";
+        let document = parse(source);
+        assert!(document.is_bare_csv());
+        assert_eq!(document.source_form(), SourceForm::BareCsv);
+        assert!(document.cst.is_bare_csv());
+        assert!(!document.has_errors(), "{:?}", document.diagnostics);
+        assert_eq!(
+            document.source_bytes(),
+            source,
+            "lossless bytes must not change"
+        );
+
+        let workbook = document.workbook.as_ref().expect("valid bare workbook");
+        assert_eq!(workbook.sheets.len(), 1);
+        let sheet = &workbook.sheets[0];
+        assert_eq!(sheet.id.as_str(), BARE_CSV_SHEET_ID);
+        assert_eq!(sheet.label, BARE_CSV_SHEET_LABEL);
+        assert_eq!(sheet.origin, None, "there is no authored @sheet span");
+        let [SheetItem::Block(block)] = sheet.items.as_slice() else {
+            panic!("bare CSV must be an unnamed block, never an inferred table");
+        };
+        assert_eq!(
+            block.anchor,
+            Coordinate::parse(BARE_CSV_BLOCK_ANCHOR).unwrap()
+        );
+        assert!(matches!(block.cells[0][0].value, Value::Text(ref value) if value == "Name"));
+        assert!(matches!(
+            block.cells[1][1].value,
+            Value::Number(value) if value.to_bits() == 1500.0_f64.to_bits()
+        ));
+
+        let canonical = canonicalize(&document).expect("valid bare CSV formats as bare CSV");
+        assert_eq!(canonical, b"Name,Amount\nRent,1500\n");
+        let reparsed = parse(&canonical);
+        assert!(reparsed.is_bare_csv());
+        assert_eq!(canonicalize(&reparsed).unwrap(), canonical);
+    }
+
+    #[test]
+    fn bare_csv_handles_lf_multiline_fields_and_formulas() {
+        let source = b"Name,Formula\n\"multi\nline\",\"=SUM(A1,1)\"\n";
+        let document = parse(source);
+        assert!(document.is_bare_csv());
+        assert!(!document.has_errors(), "{:?}", document.diagnostics);
+
+        let workbook = document.workbook.as_ref().expect("valid bare workbook");
+        let SheetItem::Block(block) = &workbook.sheets[0].items[0] else {
+            panic!("bare CSV must lower as a block");
+        };
+        assert!(
+            matches!(block.cells[1][0].value, Value::Text(ref value) if value == "multi\nline")
+        );
+        assert!(
+            matches!(block.cells[1][1].value, Value::Formula(ref formula) if formula.as_str() == "=SUM(A1,1)")
+        );
+    }
+
+    #[test]
+    fn marker_content_selects_rich_grammar_but_other_directive_like_csv_is_bare() {
+        let rich = parse(b"#!marksheet not-a-version\n");
+        assert!(!rich.is_bare_csv());
+        assert!(rich.has_errors(), "the marker must not fall through to CSV");
+
+        let directive_like = parse(b"@sheet main Main\n");
+        assert!(directive_like.is_bare_csv());
+        assert!(
+            !directive_like.has_errors(),
+            "{:?}",
+            directive_like.diagnostics
+        );
+        let SheetItem::Block(block) = &directive_like.workbook.as_ref().unwrap().sheets[0].items[0]
+        else {
+            panic!("directive-like CSV data must not become a directive");
+        };
+        assert!(
+            matches!(block.cells[0][0].value, Value::Text(ref value) if value == "@sheet main Main")
+        );
+
+        let bom_rich = parse(b"\xef\xbb\xbf#!marksheet 0.1\n@sheet s \"S\"\n");
+        assert!(!bom_rich.is_bare_csv());
+        assert!(
+            bom_rich
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_str() == "MS1002"),
+            "a BOM before a marker remains diagnosed as attempted rich source"
+        );
+    }
+
+    #[test]
+    fn bare_csv_source_map_locates_cells_without_inventing_directive_spans() {
+        let source = b"first,second\nthird,fourth\n";
+        let document = parse(source);
+        let map = &document.source_map;
+        let sheet = SheetId::parse(BARE_CSV_SHEET_ID).unwrap();
+        let b2 = map.cell(&sheet, Coordinate::parse("B2").unwrap()).unwrap();
+        assert_eq!(span_bytes(source, b2.field), b"fourth");
+        assert_eq!(span_bytes(source, b2.record), b"third,fourth");
+        assert_eq!(
+            b2.container,
+            ByteSpan::try_new(0, source.len() as u64).unwrap()
+        );
+        assert!(map.sheet(&sheet).is_none());
+        assert!(map.sheets().is_empty());
+        assert!(map.directives().is_empty());
+        assert!(map.csv_blocks().is_empty());
+        assert_eq!(map.bare_csv().unwrap().payload, b2.container);
+        assert_eq!(map.top_level_insertion(), None);
+    }
+
+    #[test]
+    fn bare_csv_promotion_wraps_without_implicit_canonicalization() {
+        let source = b"@end\r\nvalue";
+        let document = parse(source);
+        assert_eq!(canonicalize(&document).unwrap(), b"@end\nvalue\n");
+        let promoted = promote_bare_csv(&document).expect("valid bare CSV promotes");
+        assert_eq!(
+            promoted,
+            b"#!marksheet 0.1\n@sheet sheet1 \"Sheet 1\"\n@block A1 csv\n\"@end\"\r\nvalue\n@end\n"
+        );
+        let promoted_document = parse(&promoted);
+        assert!(!promoted_document.is_bare_csv());
+        assert!(
+            !promoted_document.has_errors(),
+            "{:?}",
+            promoted_document.diagnostics
+        );
+
+        let rich = parse(b"#!marksheet 0.1\n@sheet s \"S\"\n");
+        assert_eq!(
+            promote_bare_csv(&rich),
+            Err(PromoteBareCsvError::NotBareCsv)
+        );
+        assert_eq!(
+            promote_bare_csv(&parse(b"")),
+            Err(PromoteBareCsvError::InvalidDocument)
+        );
     }
 
     #[test]
@@ -914,6 +1182,21 @@ mod tests {
         assert_eq!(legacy.workbook, explicit.workbook);
         assert_eq!(legacy.diagnostics, explicit.diagnostics);
         assert_eq!(parse(source).workbook, legacy.workbook);
+    }
+
+    #[test]
+    fn bare_source_form_survives_a_limit_that_omits_the_cst_payload() {
+        let source = b"value";
+        let limits = SyntaxLimits {
+            max_input_bytes: Some(source.len() - 1),
+            ..SyntaxLimits::unbounded()
+        };
+        let document = parse_with_options_and_limits(source, &ParseOptions::default(), &limits);
+        assert!(document.resource_limit_exceeded());
+        assert_eq!(document.source_form(), SourceForm::BareCsv);
+        assert!(document.is_bare_csv());
+        assert!(!document.cst.is_bare_csv());
+        assert_eq!(document.source_map.bare_csv(), None);
     }
 
     #[test]

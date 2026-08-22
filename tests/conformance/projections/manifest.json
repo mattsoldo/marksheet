@@ -77,11 +77,6 @@
       "source": "tests/conformance/invalid/malformed_version.ms"
     },
     {
-      "id": "tests/conformance/invalid/missing_version",
-      "projection": "missing_version.json",
-      "source": "tests/conformance/invalid/missing_version.ms"
-    },
-    {
       "id": "tests/conformance/invalid/nonrectangular_block",
       "projection": "nonrectangular_block.json",
       "source": "tests/conformance/invalid/nonrectangular_block.ms"
@@ -187,6 +182,21 @@
       "source": "tests/conformance/valid/all_core.ms"
     },
     {
+      "id": "tests/conformance/valid/bare_csv.csv",
+      "projection": "bare_csv.csv.json",
+      "source": "tests/conformance/valid/bare_csv.csv"
+    },
+    {
+      "id": "tests/conformance/valid/bare_csv.ms",
+      "projection": "bare_csv.ms.json",
+      "source": "tests/conformance/valid/bare_csv.ms"
+    },
+    {
+      "id": "tests/conformance/valid/bare_directive_text",
+      "projection": "bare_directive_text.json",
+      "source": "tests/conformance/valid/bare_directive_text.ms"
+    },
+    {
       "id": "tests/conformance/valid/csv_edge_cases",
       "projection": "csv_edge_cases.json",
       "source": "tests/conformance/valid/csv_edge_cases.ms"
@@ -205,6 +215,11 @@
       "id": "tests/conversion/sources/core",
       "projection": "core.json",
       "source": "tests/conversion/sources/core.ms"
+    },
+    {
+      "id": "tests/conversion/sources/import",
+      "projection": "import.json",
+      "source": "tests/conversion/sources/import.csv"
     },
     {
       "id": "tests/extensions/assertions_failure",

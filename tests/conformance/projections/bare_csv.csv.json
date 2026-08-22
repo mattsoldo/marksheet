@@ -1,0 +1,338 @@
+{
+  "completeness": {
+    "calculation_complete": true,
+    "rendering_complete": true
+  },
+  "diagnostics": [],
+  "schema": "marksheet.conformance-projection@1",
+  "source": {
+    "byte_length": 111,
+    "physical_lines": [
+      {
+        "content_span": [
+          0,
+          33
+        ],
+        "ending": "lf",
+        "span": [
+          0,
+          34
+        ]
+      },
+      {
+        "content_span": [
+          34,
+          70
+        ],
+        "ending": "lf",
+        "span": [
+          34,
+          71
+        ]
+      },
+      {
+        "content_span": [
+          71,
+          77
+        ],
+        "ending": "lf",
+        "span": [
+          71,
+          78
+        ]
+      },
+      {
+        "content_span": [
+          78,
+          110
+        ],
+        "ending": "lf",
+        "span": [
+          78,
+          111
+        ]
+      }
+    ],
+    "sha256": "41b8c9ae92a4cce289a050f8f28da6c9e96dd21c311747405679158d9d87db74"
+  },
+  "workbook": {
+    "book": null,
+    "capabilities": [],
+    "extensions": [],
+    "names": [],
+    "settings": {
+      "formula_profile": "portable-a1@1",
+      "locale": "en-US",
+      "timezone": "UTC"
+    },
+    "sheets": [
+      {
+        "id": "sheet1",
+        "items": [
+          {
+            "anchor": {
+              "column": 1,
+              "row": 1
+            },
+            "body_span": [
+              0,
+              111
+            ],
+            "kind": "block",
+            "rows": [
+              [
+                {
+                  "source": {
+                    "raw": "Name",
+                    "span": [
+                      0,
+                      4
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Name"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "Count",
+                    "span": [
+                      5,
+                      10
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Count"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "Active",
+                    "span": [
+                      11,
+                      17
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Active"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "When",
+                    "span": [
+                      18,
+                      22
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "When"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "Total",
+                    "span": [
+                      23,
+                      28
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Total"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "Note",
+                    "span": [
+                      29,
+                      33
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Note"
+                  }
+                }
+              ],
+              [
+                {
+                  "source": {
+                    "raw": "Widget",
+                    "span": [
+                      34,
+                      40
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Widget"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "4",
+                    "span": [
+                      41,
+                      42
+                    ]
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": "4"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "true",
+                    "span": [
+                      43,
+                      47
+                    ]
+                  },
+                  "value": {
+                    "kind": "boolean",
+                    "value": true
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "2026-08-22",
+                    "span": [
+                      48,
+                      58
+                    ]
+                  },
+                  "value": {
+                    "kind": "date",
+                    "value": "2026-08-22"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "=B2*2",
+                    "span": [
+                      59,
+                      64
+                    ]
+                  },
+                  "value": {
+                    "kind": "formula",
+                    "value": "=B2*2"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "\"line\nbreak\"",
+                    "span": [
+                      65,
+                      77
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "line\nbreak"
+                  }
+                }
+              ],
+              [
+                {
+                  "source": {
+                    "raw": "Gadget",
+                    "span": [
+                      78,
+                      84
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Gadget"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "2",
+                    "span": [
+                      85,
+                      86
+                    ]
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": "2"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "false",
+                    "span": [
+                      87,
+                      92
+                    ]
+                  },
+                  "value": {
+                    "kind": "boolean",
+                    "value": false
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "2026-08-23",
+                    "span": [
+                      93,
+                      103
+                    ]
+                  },
+                  "value": {
+                    "kind": "date",
+                    "value": "2026-08-23"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "=B3*2",
+                    "span": [
+                      104,
+                      109
+                    ]
+                  },
+                  "value": {
+                    "kind": "formula",
+                    "value": "=B3*2"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "",
+                    "span": [
+                      110,
+                      110
+                    ]
+                  },
+                  "value": {
+                    "kind": "blank"
+                  }
+                }
+              ]
+            ],
+            "span": [
+              0,
+              111
+            ]
+          }
+        ],
+        "label": "Sheet 1",
+        "span": [
+          0,
+          111
+        ]
+      }
+    ],
+    "styles": []
+  }
+}

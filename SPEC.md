@@ -21,25 +21,41 @@ An implementation can conform as a parser, calculator, editor, or renderer; see
 
 ## 2. File identity and encoding
 
-- The recommended filename extension is `.ms`.
+- Marksheet has a bare CSV form and an extended form. Both represent the same
+  workbook model.
+- `.csv` is the recommended filename extension while a document remains bare.
+  `.ms` is recommended after it uses extended syntax.
+- A filename extension is only a host hint. Parsers MUST select the source form
+  from the contents and MUST parse identical bytes identically regardless of
+  filename.
 - A Marksheet document MUST be UTF-8.
-- A document MUST begin at byte zero with a version header. A UTF-8 byte-order
-  mark is not permitted.
+- A UTF-8 byte-order mark is not permitted.
 - Parsers MUST accept LF and CRLF input. Canonical output MUST use LF.
-- Canonical output MUST end with exactly one newline.
+- Canonical output MUST end with exactly one newline. In bare CSV, a blank
+  trailing record is represented by an additional record-ending newline before
+  that final terminator; canonicalization MUST retain those record boundaries.
 
-The first line has this form:
+An extended document begins at byte zero with this version header:
 
 ```text
 #!marksheet 0.1
 ```
 
-The version is part of the file contents so that file identity does not depend
-on an extension or media type.
+The byte prefix `#!marksheet` is reserved at the start of a document. A document
+whose first physical line begins with that prefix is parsed as extended
+Marksheet and MUST satisfy the version-header rules; an unsupported or malformed
+header MUST NOT fall back to bare CSV. Every other document is parsed as the
+bare CSV form defined in section 5.1. For error recovery, a parser MAY recognize
+the reserved prefix after a forbidden UTF-8 byte-order mark, but it MUST still
+diagnose that mark.
+
+The source form and version are therefore part of the contents rather than the
+filename or media type.
 
 ## 3. Versioning
 
-The header contains a `major.minor` format version.
+An extended document's header contains a `major.minor` format version. A bare
+CSV document uses the Draft 0.1 defaults and has no in-band version field.
 
 - Before 1.0, a new minor version MAY contain breaking changes.
 - Beginning with 1.0, a major version denotes breaking syntax or semantic
@@ -60,7 +76,8 @@ different rates.
 
 ## 4. Lexical structure
 
-Marksheet is line-oriented outside CSV and extension bodies.
+The extended Marksheet outer language is line-oriented outside CSV and
+extension bodies. In the bare form the complete document is CSV data.
 
 - A directive begins with `@` in column one.
 - A comment begins with `#` in column one, except for the version header.
@@ -124,8 +141,8 @@ therefore have only the exact forms specified in this document.
 
 ## 5. Document structure
 
-A document contains workbook-level declarations followed by one or more sheet
-sections.
+An extended document contains workbook-level declarations followed by one or
+more sheet sections.
 
 ```text
 #!marksheet 0.1
@@ -141,12 +158,56 @@ sections.
 # Sheet content
 ```
 
-The version header MUST occur exactly once. `@book` MAY occur once and MUST
+In the extended form, the version header MUST occur exactly once. `@book` MAY occur once and MUST
 precede the first `@sheet`. At least one `@sheet` is REQUIRED.
 
 Styles and names are workbook-scoped and MUST precede the first sheet in
 canonical output. `@use` and `@require` are workbook-scoped; `@extension` may
 be workbook- or sheet-scoped. Forward references are permitted.
+
+### 5.1 Bare CSV documents
+
+A document that does not select the extended form is one complete CSV payload
+using the dialect in section 9.1. It MUST contain at least one record and one
+field, and every record MUST contain the same number of fields.
+
+The bare form lowers to the ordinary workbook model with exactly these implicit
+constructs:
+
+```text
+workbook settings: Draft 0.1 defaults
+sheet id:          sheet1
+sheet label:       "Sheet 1"
+block anchor:      A1
+block kind:        unnamed
+```
+
+The first CSV record is data. A parser MUST NOT infer a table or treat the first
+record as headers. Scalar and formula interpretation is identical to fields in
+an explicit `@block`. Lines beginning with `#` or `@` have no directive or
+comment meaning in the bare form.
+
+Because `#!marksheet` is the byte-zero source-form marker, a bare document whose
+first decoded field begins with that text MUST CSV-quote that field. A first
+decoded field beginning U+FEFF MUST likewise be quoted so its UTF-8 spelling
+cannot become a forbidden byte-order mark. A canonicalizer MUST retain or add
+either quote even when ordinary CSV syntax would not otherwise require it, so
+canonicalization cannot change the selected source form or introduce a
+byte-order mark.
+
+Opening or saving a bare document without edits MUST preserve its exact bytes.
+Editing an existing authored field MAY keep the document bare. An operation
+that needs a construct the bare form cannot express MUST either promote the
+document to extended form as an explicit source-changing operation or refuse
+the operation; it MUST NOT silently promote an otherwise unchanged open-save
+cycle.
+
+Promotion wraps the existing CSV payload in an extended document with an
+explicit `@sheet` and `@block A1 csv`. A promotion operation SHOULD preserve the
+payload bytes exactly, adding a record newline when the payload lacks one before
+the new `@end` line and quoting any one-field record whose decoded value is
+`@end`, as required by section 9. Promotion MAY let the caller replace the
+implicit sheet identifier and label with explicit values.
 
 ## 6. Workbook settings
 
@@ -241,6 +302,10 @@ advance across columns and subsequent records advance down rows.
 Sheets are sparse because any number of blocks can be anchored at distant
 coordinates without representing the intervening cells.
 
+The bare CSV form is semantically equivalent to one unnamed block at `A1`, as
+defined in section 5.1. Its CSV payload occupies the whole document and has no
+`@block` line or `@end` terminator.
+
 ### 9.1 CSV dialect
 
 The core `csv` body follows the field, quote, and record rules of
@@ -254,8 +319,8 @@ The core `csv` body follows the field, quote, and record rules of
 - a CRLF sequence inside a quoted field decodes to one LF scalar, while the
   original field bytes remain available to lossless source-aware tools;
 - canonical output uses LF; and
-- canonical output quotes a field only when required by CSV syntax or by the
-  `@end` terminator rule.
+- canonical output quotes a field only when required by CSV syntax, by the
+  `@end` terminator rule, or by the bare-form marker rule in section 5.1.
 
 CSV quoting does not make a value textual. Scalar interpretation happens after
 CSV decoding.
@@ -945,7 +1010,14 @@ Canonical serialization exists to make generated files reproducible and Git
 diffs stable. It is an explicit operation; editors SHOULD preserve local source
 spelling during ordinary edits.
 
-Canonical output MUST:
+Canonical output MUST preserve the source form. A bare CSV document remains
+bare CSV: it serializes only its records, uses the scalar and formula rules
+below, applies minimal CSV quoting, and uses LF. It terminates the final CSV
+record with exactly one newline; immediately preceding newlines that represent
+trailing blank records MUST remain. It does not gain a version header, sheet
+declaration, block declaration, or `@end` terminator.
+
+Canonical output for an extended document MUST:
 
 1. Use UTF-8 without a byte-order mark.
 2. Use LF line endings and one final newline.
@@ -1188,6 +1260,9 @@ human explanation and stable structured object identifiers suitable for tools.
 
 A conforming core parser MUST:
 
+- select bare or extended source form from content rather than filename;
+- accept every rectangular bare CSV document as the implicit `sheet1` workbook
+  defined in section 5.1;
 - accept every valid 0.1 core document;
 - reject invalid core syntax with a line and column or byte range;
 - build the workbook, sheets, sparse blocks, tables, values, names, formulas,
@@ -1395,13 +1470,19 @@ required conversion capability, including a malformed package or invalid
 semantic workbook. These codes are stable at the
 `marksheet-conversion@1` boundary.
 
-CSV is a single rectangular table and has no faithful workbook default. A CSV
-export request MUST select exactly one named table or one sheet plus an explicit
-concrete range; a selection that is absent, ambiguous, crosses sheets, or has
-no authored or virtual rectangle is rejected. The conversion report identifies
-the selection and reports omitted workbook features outside it. CSV import
-produces one selected target sheet and block or table using the RFC 4180 dialect
-from section 9.1; callers must supply the target sheet identifier and label.
+Bare CSV has the faithful workbook default defined in section 5.1 and is opened
+directly by a Marksheet parser; that operation is not import or conversion. A
+CSV export request from an extended workbook MUST still select exactly one named
+table or one sheet plus an explicit concrete range; a selection that is absent,
+ambiguous, crosses sheets, or has no authored or virtual rectangle is rejected.
+The conversion report identifies the selection and reports omitted workbook
+features outside it.
+
+The separate CSV-import converter remains useful for placing external CSV into
+an explicitly chosen sheet, anchor, or named table while producing a conversion
+report. That converter requires the caller to supply its target sheet identifier
+and label. Its target requirement does not apply when a parser opens a bare CSV
+document as the implicit workbook.
 
 ### 20.7 Automation and coding-harness profile
 

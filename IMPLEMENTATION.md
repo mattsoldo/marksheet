@@ -26,7 +26,7 @@ client of the library, not the library's reason for existing.
 ## 2. Architectural shape
 
 ```text
-Marksheet source
+Marksheet source (bare CSV or extended)
       |
       v
 lossless syntax tree -----> diagnostics
@@ -116,9 +116,18 @@ prototype validates the design.
 
 ### 5.1 Scanner
 
-The scanner recognizes the version header, comments, blank lines, directives,
-CSV bodies, and opaque extension bodies. It must understand CSV quote state so
-that an `@end` inside a multiline quoted field is data rather than a terminator.
+Before outer scanning, the parser selects a source form from content. A source
+beginning with the reserved `#!marksheet` marker uses the extended scanner; all
+other source uses the bare CSV scanner and lowers to the implicit `sheet1`,
+`"Sheet 1"`, `A1` block defined by the format specification. Filename
+extensions do not participate in this decision.
+
+The extended scanner recognizes the version header, comments, blank lines,
+directives, CSV bodies, and opaque extension bodies. It must understand CSV
+quote state so that an `@end` inside a multiline quoted field is data rather
+than a terminator. The bare scanner applies the same CSV decoding, scalar
+interpretation, diagnostics, source spans, and resource limits to the complete
+input without manufacturing directive spans.
 
 The scanner records byte offsets and line/column positions. UTF-8 byte offsets
 are authoritative for patching; line and Unicode-column positions are for

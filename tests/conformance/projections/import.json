@@ -1,0 +1,133 @@
+{
+  "completeness": {
+    "calculation_complete": true,
+    "rendering_complete": true
+  },
+  "diagnostics": [],
+  "schema": "marksheet.conformance-projection@1",
+  "source": {
+    "byte_length": 24,
+    "physical_lines": [
+      {
+        "content_span": [
+          0,
+          11
+        ],
+        "ending": "lf",
+        "span": [
+          0,
+          12
+        ]
+      },
+      {
+        "content_span": [
+          12,
+          23
+        ],
+        "ending": "lf",
+        "span": [
+          12,
+          24
+        ]
+      }
+    ],
+    "sha256": "003d4aef816efd214b66790846f9bb42f825569526af8068431fdb5a5aad3294"
+  },
+  "workbook": {
+    "book": null,
+    "capabilities": [],
+    "extensions": [],
+    "names": [],
+    "settings": {
+      "formula_profile": "portable-a1@1",
+      "locale": "en-US",
+      "timezone": "UTC"
+    },
+    "sheets": [
+      {
+        "id": "sheet1",
+        "items": [
+          {
+            "anchor": {
+              "column": 1,
+              "row": 1
+            },
+            "body_span": [
+              0,
+              24
+            ],
+            "kind": "block",
+            "rows": [
+              [
+                {
+                  "source": {
+                    "raw": "Item",
+                    "span": [
+                      0,
+                      4
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Item"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "Amount",
+                    "span": [
+                      5,
+                      11
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Amount"
+                  }
+                }
+              ],
+              [
+                {
+                  "source": {
+                    "raw": "Widget",
+                    "span": [
+                      12,
+                      18
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Widget"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "12.5",
+                    "span": [
+                      19,
+                      23
+                    ]
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": "12.5"
+                  }
+                }
+              ]
+            ],
+            "span": [
+              0,
+              24
+            ]
+          }
+        ],
+        "label": "Sheet 1",
+        "span": [
+          0,
+          24
+        ]
+      }
+    ],
+    "styles": []
+  }
+}

@@ -8,7 +8,13 @@ import sys
 import unittest
 from pathlib import Path
 
-from generate_projections import AVAILABLE_EXTENSIONS, MANIFEST, discover_sources, projection_name
+from generate_projections import (
+    AVAILABLE_EXTENSIONS,
+    MANIFEST,
+    discover_sources,
+    fixture_id,
+    projection_name,
+)
 from marksheet_projection import (
     ISO_4217_CURRENCY_CODES,
     MAX_CSV_FIELD_BYTES,
@@ -40,7 +46,8 @@ class ExistingCorpusTests(unittest.TestCase):
             self.assertFalse(is_iso_4217_currency_code(code), code)
 
     def test_valid_fixtures_have_no_errors_and_expected_warnings(self) -> None:
-        for fixture in sorted((ROOT / "tests" / "conformance" / "valid").glob("*.ms")):
+        valid = ROOT / "tests" / "conformance" / "valid"
+        for fixture in (source for source in discover_sources() if source.parent == valid):
             with self.subTest(fixture=fixture.name):
                 projection = project_bytes(fixture.read_bytes())
                 self.assertFalse(
@@ -80,9 +87,14 @@ class ExistingCorpusTests(unittest.TestCase):
         self.assertEqual(manifest["available_extensions"], list(AVAILABLE_EXTENSIONS))
         self.assertEqual(
             [fixture["projection"] for fixture in manifest["fixtures"]],
-            [projection_name(source) for source in discover_sources()],
+            [projection_name(source, discover_sources()) for source in discover_sources()],
+        )
+        self.assertEqual(
+            [fixture["id"] for fixture in manifest["fixtures"]],
+            [fixture_id(source, discover_sources()) for source in discover_sources()],
         )
         self.assertEqual(len({fixture["projection"] for fixture in manifest["fixtures"]}), len(expected_sources))
+        self.assertEqual(len({fixture["id"] for fixture in manifest["fixtures"]}), len(expected_sources))
 
     def test_invalid_recovery_keeps_only_semantically_lowered_objects(self) -> None:
         invalid = ROOT / "tests" / "conformance" / "invalid"
@@ -101,9 +113,14 @@ class ExistingCorpusTests(unittest.TestCase):
         self.assertEqual(recovered["source"]["raw"], '"unterminated\n@end\n')
         self.assertEqual(recovered["value"], {"kind": "text", "value": "unterminated\n@end\n"})
 
-        missing_header = project_bytes((invalid / "missing_version.ms").read_bytes())
-        self.assertEqual(missing_header["workbook"]["sheets"][0]["id"], "main")
-        self.assertEqual(missing_header["workbook"]["sheets"][0]["span"], [0, 18])
+        bare_directive = project_bytes(
+            (ROOT / "tests" / "conformance" / "valid" / "bare_directive_text.ms").read_bytes()
+        )
+        self.assertEqual(bare_directive["workbook"]["sheets"][0]["id"], "sheet1")
+        self.assertEqual(bare_directive["workbook"]["sheets"][0]["items"][0]["rows"][0][0]["value"], {
+            "kind": "text",
+            "value": "@sheet main Main",
+        })
 
         self.assertEqual(
             project_bytes((invalid / "nonrectangular_block.ms").read_bytes())["workbook"]["sheets"][0]["items"],
@@ -119,6 +136,123 @@ class ExistingCorpusTests(unittest.TestCase):
             [sheet["id"] for sheet in sheet_boundary["workbook"]["sheets"]], ["first", "final"]
         )
         self.assertEqual(codes(sheet_boundary).count("MS1102"), 1)
+
+
+class BareCsvTests(unittest.TestCase):
+    def test_bare_csv_projects_an_implicit_sheet_and_unnamed_a1_block(self) -> None:
+        data = b'Name,Count,Active,When,Formula,Note\nWidget,4,true,2026-08-22,=B2*2,"line\nbreak"\n'
+        projection = project_bytes(data)
+
+        self.assertEqual(projection["diagnostics"], [])
+        [sheet] = projection["workbook"]["sheets"]
+        self.assertEqual(sheet["id"], "sheet1")
+        self.assertEqual(sheet["label"], "Sheet 1")
+        self.assertEqual(sheet["span"], [0, len(data)])
+        [block] = sheet["items"]
+        self.assertEqual(block["kind"], "block")
+        self.assertNotIn("id", block)
+        self.assertEqual(block["anchor"], {"column": 1, "row": 1})
+        self.assertEqual(block["span"], [0, len(data)])
+        self.assertEqual(block["body_span"], [0, len(data)])
+        values = [cell["value"] for cell in block["rows"][1]]
+        self.assertEqual(values[1], {"kind": "number", "value": "4"})
+        self.assertEqual(values[2], {"kind": "boolean", "value": True})
+        self.assertEqual(values[3], {"kind": "date", "value": "2026-08-22"})
+        self.assertEqual(values[4], {"kind": "formula", "value": "=B2*2"})
+        self.assertEqual(values[5], {"kind": "text", "value": "line\nbreak"})
+
+    def test_extension_pair_is_discovered_as_one_content_grammar(self) -> None:
+        sources = discover_sources()
+        csv_source = ROOT / "tests" / "conformance" / "valid" / "bare_csv.csv"
+        ms_source = ROOT / "tests" / "conformance" / "valid" / "bare_csv.ms"
+
+        self.assertIn(csv_source, sources)
+        self.assertIn(ms_source, sources)
+        self.assertEqual(csv_source.read_bytes(), ms_source.read_bytes())
+        self.assertEqual(project_bytes(csv_source.read_bytes()), project_bytes(ms_source.read_bytes()))
+        self.assertNotEqual(projection_name(csv_source, sources), projection_name(ms_source, sources))
+        self.assertEqual(projection_name(csv_source, sources), "bare_csv.csv.json")
+        self.assertEqual(projection_name(ms_source, sources), "bare_csv.ms.json")
+        self.assertNotEqual(fixture_id(csv_source, sources), fixture_id(ms_source, sources))
+
+    def test_bare_csv_rejects_ragged_rows_without_inventing_a_table(self) -> None:
+        projection = project_bytes(b"Name,Count\nWidget\n")
+
+        self.assertEqual(codes(projection), ["MS1204"])
+        sheet = projection["workbook"]["sheets"][0]
+        self.assertEqual(sheet["id"], "sheet1")
+        self.assertEqual(sheet["items"], [])
+
+    def test_bare_csv_syntax_diagnostics_identify_the_offending_row(self) -> None:
+        projection = project_bytes(b"ok\nbad\"quote\n")
+
+        [diagnostic] = projection["diagnostics"]
+        self.assertEqual(diagnostic["code"], "MS1102")
+        self.assertEqual(diagnostic["span"], [3, 12])
+
+    def test_bare_csv_lone_cr_splits_unquoted_records_like_the_reference_parser(self) -> None:
+        projection = project_bytes(b"a\rb")
+
+        self.assertEqual(codes(projection), ["MS1102"])
+        [diagnostic] = projection["diagnostics"]
+        self.assertEqual(diagnostic["span"], [0, 3])
+        rows = projection["workbook"]["sheets"][0]["items"][0]["rows"]
+        self.assertEqual(
+            rows,
+            [
+                [{"source": {"span": [0, 1], "raw": "a"}, "value": {"kind": "text", "value": "a"}}],
+                [{"source": {"span": [2, 3], "raw": "b"}, "value": {"kind": "text", "value": "b"}}],
+            ],
+        )
+
+    def test_bare_csv_lone_cr_in_a_quoted_field_normalizes_like_the_reference_parser(self) -> None:
+        projection = project_bytes(b'"a\rb"')
+
+        self.assertEqual(codes(projection), ["MS1102"])
+        [diagnostic] = projection["diagnostics"]
+        self.assertEqual(diagnostic["span"], [0, 5])
+        cell = projection["workbook"]["sheets"][0]["items"][0]["rows"][0][0]
+        self.assertEqual(cell["source"], {"span": [0, 5], "raw": '"a\rb"'})
+        self.assertEqual(cell["value"], {"kind": "text", "value": "a\nb"})
+
+    def test_bare_csv_normalizes_duplicate_lone_cr_diagnostics_after_span_projection(self) -> None:
+        projection = project_bytes(b"a\rb\rc")
+
+        self.assertEqual(codes(projection), ["MS1102"])
+        self.assertEqual(projection["diagnostics"][0]["span"], [0, 5])
+        rows = projection["workbook"]["sheets"][0]["items"][0]["rows"]
+        self.assertEqual([row[0]["value"] for row in rows], [
+            {"kind": "text", "value": "a"},
+            {"kind": "text", "value": "b"},
+            {"kind": "text", "value": "c"},
+        ])
+
+    def test_bare_csv_normalizes_unterminated_quote_and_lone_cr_diagnostics(self) -> None:
+        projection = project_bytes(b'"a\r')
+
+        self.assertEqual(codes(projection), ["MS1102"])
+        self.assertEqual(projection["diagnostics"][0]["span"], [0, 3])
+        cell = projection["workbook"]["sheets"][0]["items"][0]["rows"][0][0]
+        self.assertEqual(cell["value"], {"kind": "text", "value": "a\n"})
+
+    def test_invalid_utf8_bare_csv_still_reports_lone_cr_csv_syntax_without_a_workbook(self) -> None:
+        projection = project_bytes(b"a\r\xff")
+
+        self.assertEqual(codes(projection), ["MS1003", "MS1102"])
+        self.assertEqual([item["span"] for item in projection["diagnostics"]], [[0, 3], [0, 3]])
+        self.assertEqual(projection["workbook"]["sheets"], [])
+
+    def test_empty_bare_csv_is_invalid(self) -> None:
+        projection = project_bytes(b"")
+
+        self.assertEqual(codes(projection), ["MS1101"])
+        self.assertEqual(projection["workbook"]["sheets"][0]["items"], [])
+
+    def test_reserved_marker_candidates_never_fall_back_to_bare_csv(self) -> None:
+        projection = project_bytes(b"#!marksheet nope\nName,Count\n")
+
+        self.assertIn("MS1001", codes(projection))
+        self.assertEqual(projection["workbook"]["sheets"], [])
 
 
 class ByteLevelTests(unittest.TestCase):

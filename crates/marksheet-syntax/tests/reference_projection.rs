@@ -23,6 +23,7 @@ use serde_json::{Map, Value as JsonValue, json};
 const SCHEMA: &str = "marksheet.conformance-projection@1";
 const MANIFEST_SCHEMA: &str = "marksheet.conformance-projection-manifest@1";
 const PROJECTION_DIRECTORY: &str = "tests/conformance/projections";
+const SOURCE_EXTENSIONS: &[&str] = &["csv", "ms"];
 
 const CORPUS_ROOTS: &[&str] = &[
     "tests/conformance/valid",
@@ -141,7 +142,99 @@ fn read_manifest(root: &Path) -> ProjectionManifest {
     }
 }
 
-fn discover_ms_files(root: &Path, directory: &Path, output: &mut BTreeSet<String>) {
+fn manifest_path(path: &Path) -> String {
+    path.components()
+        .map(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .expect("corpus paths must be valid UTF-8")
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn source_extension(path: &Path) -> &str {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_else(|| panic!("fixture source must have an extension: {}", path.display()));
+    assert!(
+        SOURCE_EXTENSIONS.contains(&extension),
+        "fixture source must end in .ms or .csv: {}",
+        path.display()
+    );
+    extension
+}
+
+fn source_stem(path: &Path) -> &str {
+    path.file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or_else(|| panic!("fixture source must have a UTF-8 stem: {}", path.display()))
+}
+
+fn manifest_fixture_names(sources: &[PathBuf]) -> BTreeMap<PathBuf, (String, String)> {
+    let mut by_stem = BTreeMap::<String, Vec<&PathBuf>>::new();
+    for source in sources {
+        by_stem
+            .entry(source_stem(source).to_owned())
+            .or_default()
+            .push(source);
+    }
+
+    let mut names = BTreeMap::new();
+    for (stem, group) in by_stem {
+        if group.len() == 1 {
+            let source = group[0];
+            names.insert(
+                source.clone(),
+                (
+                    manifest_path(&source.with_extension("")),
+                    format!("{stem}.json"),
+                ),
+            );
+            continue;
+        }
+
+        let candidates = group
+            .iter()
+            .map(|source| {
+                let source = (*source).clone();
+                let projection = format!("{stem}.{}.json", source_extension(&source));
+                (source, projection)
+            })
+            .collect::<Vec<_>>();
+        let candidate_names = candidates
+            .iter()
+            .map(|(_, projection)| projection)
+            .collect::<BTreeSet<_>>();
+        if candidate_names.len() == candidates.len() {
+            for (source, projection) in candidates {
+                let id = manifest_path(&source);
+                names.insert(source, (id, projection));
+            }
+            continue;
+        }
+
+        // Retain the root-relative path for an unusual same-stem,
+        // same-extension collision in separate corpus directories. This
+        // mirrors the independent Python manifest generator and still keeps
+        // projections direct children of the checked projection directory.
+        for source in group {
+            let source_path = manifest_path(source);
+            names.insert(
+                source.clone(),
+                (
+                    source_path.clone(),
+                    format!("{}.json", source_path.replace('/', "__")),
+                ),
+            );
+        }
+    }
+    names
+}
+
+fn discover_source_files(root: &Path, directory: &Path, output: &mut BTreeSet<String>) {
     let mut entries = fs::read_dir(directory)
         .unwrap_or_else(|error| {
             panic!(
@@ -163,14 +256,17 @@ fn discover_ms_files(root: &Path, directory: &Path, output: &mut BTreeSet<String
             path.display()
         );
         if file_type.is_dir() {
-            discover_ms_files(root, &path, output);
-        } else if file_type.is_file() && path.extension().is_some_and(|extension| extension == "ms")
+            discover_source_files(root, &path, output);
+        } else if file_type.is_file()
+            && path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| SOURCE_EXTENSIONS.contains(&extension))
         {
             let relative = path
                 .strip_prefix(root)
-                .expect("corpus path remains below repository root")
-                .to_string_lossy()
-                .into_owned();
+                .expect("corpus path remains below repository root");
+            let relative = manifest_path(relative);
             assert!(
                 output.insert(relative.clone()),
                 "duplicate source {relative}"
@@ -188,7 +284,7 @@ fn discovered_corpus(root: &Path) -> BTreeSet<String> {
             "missing corpus root {}",
             directory.display()
         );
-        discover_ms_files(root, &directory, &mut sources);
+        discover_source_files(root, &directory, &mut sources);
     }
     assert!(!sources.is_empty(), "projection corpus must not be empty");
     sources
@@ -229,27 +325,7 @@ fn validate_manifest_bijection(root: &Path, manifest: &ProjectionManifest) {
             1,
             "fixture projection must be a direct child of the projection directory"
         );
-        assert_eq!(
-            source_path.extension().and_then(|value| value.to_str()),
-            Some("ms"),
-            "fixture source must end in .ms"
-        );
-        assert_eq!(
-            fixture.id,
-            source_path.with_extension("").to_string_lossy(),
-            "fixture ID must be its root-relative source path without .ms"
-        );
-        let expected_projection = format!(
-            "{}.json",
-            source_path
-                .file_stem()
-                .and_then(|value| value.to_str())
-                .expect("fixture source must have a UTF-8 stem")
-        );
-        assert_eq!(
-            fixture.projection, expected_projection,
-            "fixture projection name must derive from the source stem"
-        );
+        source_extension(&source_path);
         assert!(
             ids.insert(fixture.id.clone()),
             "duplicate fixture ID {:?}",
@@ -271,10 +347,33 @@ fn validate_manifest_bijection(root: &Path, manifest: &ProjectionManifest) {
         ordered_sources.windows(2).all(|pair| pair[0] < pair[1]),
         "manifest fixtures must be sorted by source and unique"
     );
+    let source_paths = manifest
+        .fixtures
+        .iter()
+        .map(|fixture| relative_path(&fixture.source, "fixture source"))
+        .collect::<Vec<_>>();
+    let expected_names = manifest_fixture_names(&source_paths);
+    for fixture in &manifest.fixtures {
+        let source = relative_path(&fixture.source, "fixture source");
+        let (expected_id, expected_projection) = expected_names.get(&source).unwrap_or_else(|| {
+            panic!(
+                "fixture source must have expected names: {:?}",
+                fixture.source
+            )
+        });
+        assert_eq!(
+            &fixture.id, expected_id,
+            "fixture ID must follow the deterministic source-collision rule"
+        );
+        assert_eq!(
+            &fixture.projection, expected_projection,
+            "fixture projection name must follow the deterministic source-collision rule"
+        );
+    }
     assert_eq!(
         sources,
         discovered_corpus(root),
-        "manifest source set must be a bijection over every declared corpus .ms file"
+        "manifest source set must be a bijection over every declared corpus .ms or .csv file"
     );
     assert_eq!(
         projections,
@@ -475,10 +574,12 @@ fn fill_target_text(target: &FillTarget) -> String {
 fn decoded_csv_fields(document: &ParsedDocument) -> BTreeMap<ByteSpan, String> {
     let mut fields = BTreeMap::new();
     for node in &document.cst.nodes {
-        let marksheet_syntax::cst::Node::CsvBlock(block) = node else {
-            continue;
+        let records = match node {
+            marksheet_syntax::cst::Node::CsvBlock(block) => &block.records,
+            marksheet_syntax::cst::Node::BareCsv(csv) => &csv.records,
+            _ => continue,
         };
-        for record in &block.records {
+        for record in records {
             for field in &record.fields {
                 fields.insert(
                     ByteSpan {
@@ -545,12 +646,27 @@ fn csv_item(
     block: &marksheet_model::Block,
 ) -> JsonValue {
     let origin = required_origin(block.origin, kind);
-    let location = document
-        .source_map
-        .csv_blocks()
-        .iter()
-        .find(|candidate| candidate.span == origin)
-        .unwrap_or_else(|| panic!("{kind} origin {origin:?} must have a source-map entry"));
+    let (span, body_span) = if document.is_bare_csv() {
+        assert_eq!(kind, "block", "bare CSV cannot lower as a table");
+        assert!(id.is_none(), "bare CSV cannot have a table identifier");
+        let full_source = ByteSpan {
+            start: 0,
+            end: source.len() as u64,
+        };
+        assert_eq!(
+            origin, full_source,
+            "the implicit bare-CSV block must own the complete source"
+        );
+        (full_source, full_source)
+    } else {
+        let location = document
+            .source_map
+            .csv_blocks()
+            .iter()
+            .find(|candidate| candidate.span == origin)
+            .unwrap_or_else(|| panic!("{kind} origin {origin:?} must have a source-map entry"));
+        (content_span(source, location.directive.line), location.body)
+    };
     let mut result = Map::new();
     result.insert("kind".to_owned(), json!(kind));
     if let Some(id) = id {
@@ -560,11 +676,8 @@ fn csv_item(
         "anchor".to_owned(),
         json!({ "column": block.anchor.column, "row": block.anchor.row }),
     );
-    result.insert(
-        "span".to_owned(),
-        span_json(content_span(source, location.directive.line)),
-    );
-    result.insert("body_span".to_owned(), span_json(location.body));
+    result.insert("span".to_owned(), span_json(span));
+    result.insert("body_span".to_owned(), span_json(body_span));
     result.insert(
         "rows".to_owned(),
         cells_projection(source, fields, &block.cells),
@@ -691,6 +804,33 @@ fn extension_projection(
     })
 }
 
+fn sheet_projection(
+    source: &[u8],
+    document: &ParsedDocument,
+    fields: &BTreeMap<ByteSpan, String>,
+    sheet: &marksheet_model::Sheet,
+) -> JsonValue {
+    let span = sheet.origin.map_or_else(
+        || {
+            assert!(
+                document.is_bare_csv(),
+                "a rich sheet must retain its authored @sheet span"
+            );
+            ByteSpan {
+                start: 0,
+                end: source.len() as u64,
+            }
+        },
+        |origin| content_span(source, origin.span),
+    );
+    json!({
+        "id": sheet.id.as_str(),
+        "label": sheet.label,
+        "span": span_json(span),
+        "items": sheet_items(source, document, fields, &sheet.items),
+    })
+}
+
 fn workbook_projection(source: &[u8], document: &ParsedDocument, workbook: &Workbook) -> JsonValue {
     let fields = decoded_csv_fields(document);
     let book = workbook.book_origin.map_or(JsonValue::Null, |origin| {
@@ -765,14 +905,7 @@ fn workbook_projection(source: &[u8], document: &ParsedDocument, workbook: &Work
     let sheets = workbook
         .sheets
         .iter()
-        .map(|sheet| {
-            json!({
-                "id": sheet.id.as_str(),
-                "label": sheet.label,
-                "span": span_json(content_span(source, required_origin(sheet.origin, "sheet"))),
-                "items": sheet_items(source, document, &fields, &sheet.items),
-            })
-        })
+        .map(|sheet| sheet_projection(source, document, &fields, sheet))
         .collect::<Vec<_>>();
 
     json!({

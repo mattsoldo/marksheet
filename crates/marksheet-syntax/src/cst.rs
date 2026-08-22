@@ -87,6 +87,19 @@ pub struct CsvBlock {
     pub span: Span,
 }
 
+/// A complete bare CSV document.
+///
+/// Bare CSV deliberately has no synthetic header, sheet directive, or block
+/// directive.  Semantic lowering supplies its one implicit sheet and A1 block
+/// while the CST continues to represent only the bytes that were authored.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BareCsv {
+    /// The complete CSV payload.
+    pub body: Span,
+    pub records: Vec<CsvRecord>,
+    pub span: Span,
+}
+
 /// A complete opaque extension instance.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExtensionBlock {
@@ -106,6 +119,7 @@ pub enum Node {
     Blank(Line),
     Directive(Directive),
     CsvBlock(CsvBlock),
+    BareCsv(BareCsv),
     Extension(ExtensionBlock),
     /// Bytes that could not be classified as a valid outer construct.
     Recovery(Line),
@@ -120,6 +134,7 @@ impl Node {
             }
             Self::Directive(directive) => directive.line.span,
             Self::CsvBlock(block) => block.span,
+            Self::BareCsv(csv) => csv.span,
             Self::Extension(extension) => extension.span,
         }
     }
@@ -130,4 +145,12 @@ impl Node {
 pub struct Cst {
     pub nodes: Vec<Node>,
     pub span: Span,
+}
+
+impl Cst {
+    /// Reports whether this CST consists of a single bare CSV payload.
+    #[must_use]
+    pub fn is_bare_csv(&self) -> bool {
+        matches!(self.nodes.as_slice(), [Node::BareCsv(_)])
+    }
 }

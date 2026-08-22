@@ -199,7 +199,7 @@ fn nonportable_profiles_remain_opaque_to_the_portable_formula_parser() {
 
 #[test]
 fn formula_errors_do_not_hide_mixed_structural_errors() {
-    let source = b"missing header\n@sheet s \"Sheet\"\n@block A1 csv\n=SUM(\n@end\n";
+    let source = b"#!marksheet 0\n@sheet s \"Sheet\"\n@block A1 csv\n=SUM(\n@end\n";
     let document = parse(source);
 
     assert!(document.has_formula_errors());

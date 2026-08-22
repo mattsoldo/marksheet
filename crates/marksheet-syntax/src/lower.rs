@@ -11,10 +11,13 @@ use marksheet_model::{
     Value, VerticalAlignment, Workbook, is_iso_4217_currency_code,
 };
 
-use crate::cst::{CsvBlock, CsvKind, Directive, ExtensionBlock, Node, Span};
+use crate::cst::{BareCsv, CsvBlock, CsvKind, CsvRecord, Directive, ExtensionBlock, Node, Span};
 use crate::diagnostic::{error, formula_error, warning};
 use crate::tokens::{split_target_and_rest, split_tokens};
-use crate::{DiagnosticCollector, SyntaxLimits};
+use crate::{
+    BARE_CSV_BLOCK_ANCHOR, BARE_CSV_SHEET_ID, BARE_CSV_SHEET_LABEL, DiagnosticCollector,
+    SyntaxLimits,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct ParseOptions {
@@ -32,6 +35,12 @@ pub(crate) fn lower(
     let Ok(text) = std::str::from_utf8(source) else {
         return None;
     };
+    if let Some(csv) = nodes.iter().find_map(|node| match node {
+        Node::BareCsv(csv) => Some(csv),
+        _ => None,
+    }) {
+        return lower_bare_csv(source, text, csv, options, limits, diagnostics);
+    }
     let mut lowerer = Lowerer {
         source: text,
         options,
@@ -79,6 +88,49 @@ pub(crate) fn lower(
             Span::new(source.len(), source.len()),
         ));
     }
+    Some(lowerer.workbook)
+}
+
+fn lower_bare_csv(
+    source: &[u8],
+    text: &str,
+    csv: &BareCsv,
+    options: &ParseOptions,
+    limits: &SyntaxLimits,
+    diagnostics: &mut DiagnosticCollector,
+) -> Option<Workbook> {
+    let mut lowerer = Lowerer {
+        source: text,
+        options,
+        limits,
+        workbook: Workbook::default(),
+        current_sheet: None,
+        diagnostics,
+        book_span: None,
+        saw_sheet_boundary: true,
+        sheet_ids: HashMap::new(),
+        style_ids: HashMap::new(),
+        value_ids: HashMap::new(),
+        table_headers: HashMap::new(),
+        reservations: FootprintReservations::default(),
+        pending_names: Vec::new(),
+    };
+    lowerer.workbook.origin = Some(origin(Span::new(0, source.len())));
+    let sheet =
+        SheetId::parse(BARE_CSV_SHEET_ID).expect("the implicit bare-CSV sheet identifier is valid");
+    lowerer.sheet_ids.insert(sheet.to_string(), csv.span);
+    lowerer.current_sheet = Some(Sheet {
+        id: sheet,
+        label: BARE_CSV_SHEET_LABEL.to_owned(),
+        items: Vec::new(),
+        // There is no authored @sheet directive in bare CSV.
+        origin: None,
+    });
+    lowerer.lower_bare_csv(csv);
+    if lowerer.diagnostics.resource_limit_exceeded() {
+        return None;
+    }
+    lowerer.finish_sheet();
     Some(lowerer.workbook)
 }
 
@@ -243,8 +295,14 @@ impl Lowerer<'_, '_> {
         match node {
             Node::Directive(directive) => self.lower_directive(directive),
             Node::CsvBlock(block) => self.lower_csv_block(block),
+            // Bare CSV is dispatched before the rich-document lowerer is
+            // constructed, so it cannot appear in this path.
             Node::Extension(extension) => self.lower_extension(extension),
-            Node::Header(_) | Node::Comment(_) | Node::Blank(_) | Node::Recovery(_) => {}
+            Node::BareCsv(_)
+            | Node::Header(_)
+            | Node::Comment(_)
+            | Node::Blank(_)
+            | Node::Recovery(_) => {}
         }
     }
 
@@ -372,7 +430,7 @@ impl Lowerer<'_, '_> {
         }
         let expected = if csv.kind == CsvKind::Block { 2 } else { 3 };
         let Some(tokens) = self.exact_tokens(csv.directive.arguments, expected) else {
-            self.validate_csv_formulas(csv, None);
+            self.validate_csv_formulas(&csv.records, None);
             return;
         };
         // The grammar spells the encoding as a bare `csv` literal, so a JSON
@@ -381,7 +439,7 @@ impl Lowerer<'_, '_> {
         if encoding.quoted {
             let span = encoding.span;
             self.invalid(span, "block encoding must not be a JSON string");
-            self.validate_csv_formulas(csv, None);
+            self.validate_csv_formulas(&csv.records, None);
             return;
         }
         if encoding.text != "csv" {
@@ -389,7 +447,7 @@ impl Lowerer<'_, '_> {
                 csv.directive.arguments,
                 "only the csv block encoding is supported",
             );
-            self.validate_csv_formulas(csv, None);
+            self.validate_csv_formulas(&csv.records, None);
             return;
         }
         let anchor_index = usize::from(csv.kind == CsvKind::Table);
@@ -399,7 +457,7 @@ impl Lowerer<'_, '_> {
                 "block anchor must not be a JSON string",
                 tokens[anchor_index].span,
             ));
-            self.validate_csv_formulas(csv, None);
+            self.validate_csv_formulas(&csv.records, None);
             return;
         }
         let Ok(anchor) = Coordinate::parse(&tokens[anchor_index].text) else {
@@ -408,10 +466,10 @@ impl Lowerer<'_, '_> {
                 "invalid block anchor",
                 tokens[anchor_index].span,
             ));
-            self.validate_csv_formulas(csv, None);
+            self.validate_csv_formulas(&csv.records, None);
             return;
         };
-        self.validate_csv_formulas(csv, Some(anchor));
+        self.validate_csv_formulas(&csv.records, Some(anchor));
         if csv.records.is_empty() {
             self.invalid(csv.body, "CSV block requires at least one record");
             return;
@@ -529,12 +587,90 @@ impl Lowerer<'_, '_> {
         }
     }
 
-    fn validate_csv_formulas(&mut self, csv: &CsvBlock, anchor: Option<Coordinate>) {
+    fn lower_bare_csv(&mut self, csv: &BareCsv) {
+        // An empty byte stream has no CSV record.  Treating it as a blank cell
+        // would make it indistinguishable from an authored empty record, so
+        // bare CSV requires at least one record.
+        if csv.records.is_empty() {
+            self.invalid(csv.body, "bare CSV requires at least one record");
+            return;
+        }
+        let anchor = Coordinate::parse(BARE_CSV_BLOCK_ANCHOR)
+            .expect("the implicit bare-CSV block anchor is valid");
+        self.validate_csv_formulas(&csv.records, Some(anchor));
+        let width = csv.records[0].fields.len();
+        if width == 0
+            || csv
+                .records
+                .iter()
+                .any(|record| record.fields.len() != width)
+        {
+            self.diagnostics
+                .push(error("MS1204", "CSV records must be rectangular", csv.body));
+            return;
+        }
+        let Some(block) = self.block_from_csv_records(&csv.records, anchor, csv.body, csv.span)
+        else {
+            return;
+        };
+        self.push_sheet_item(SheetItem::Block(block), csv.body);
+    }
+
+    fn block_from_csv_records(
+        &mut self,
+        records: &[CsvRecord],
+        anchor: Coordinate,
+        body: Span,
+        span: Span,
+    ) -> Option<Block> {
+        let mut cells = Vec::with_capacity(records.len());
+        for record in records {
+            let mut row = Vec::with_capacity(record.fields.len());
+            for field in &record.fields {
+                let value = match Value::parse_strict(&field.decoded) {
+                    Ok(value) => value,
+                    Err(parse_error) => {
+                        self.diagnostics
+                            .push(error("MS2201", parse_error.to_string(), field.span));
+                        Value::from_csv_field(&field.decoded)
+                    }
+                };
+                row.push(Cell {
+                    value,
+                    origin: Some(origin(field.span)),
+                });
+            }
+            cells.push(row);
+        }
+        let Ok(mut block) = Block::new(anchor, cells) else {
+            self.diagnostics
+                .push(error("MS1204", "invalid rectangular block", body));
+            return None;
+        };
+        block.origin = Some(origin(span));
+        let Ok(footprint) = block
+            .footprint()
+            .and_then(marksheet_model::Footprint::range)
+        else {
+            self.diagnostics.push(error(
+                "MS1202",
+                "block footprint exceeds coordinate limits",
+                body,
+            ));
+            return None;
+        };
+        if !self.reserve(footprint, body) {
+            return None;
+        }
+        Some(block)
+    }
+
+    fn validate_csv_formulas(&mut self, records: &[CsvRecord], anchor: Option<Coordinate>) {
         if self.workbook.settings.formula_profile != PORTABLE_A1_V1 {
             return;
         }
         let sheet = self.current_sheet.as_ref().map(|sheet| sheet.id.clone());
-        for (row_index, record) in csv.records.iter().enumerate() {
+        for (row_index, record) in records.iter().enumerate() {
             for (column_index, field) in record.fields.iter().enumerate() {
                 let Ok(formula) = FormulaSource::new(&field.decoded) else {
                     continue;

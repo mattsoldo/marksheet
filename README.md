@@ -5,6 +5,12 @@
 Marksheet is a plain-text, Git-friendly spreadsheet format designed to be easy
 for people and coding agents to read, write, review, and generate.
 
+Ordinary rectangular CSV is already a valid Marksheet document: it opens as one
+implicit sheet named `sheet1`, with one unnamed grid anchored at `A1`. When the
+document needs more, that same CSV payload can be promoted into extended
+Marksheet and surrounded with sheets, tables, sparse blocks, names, styles, and
+other declarations.
+
 A Marksheet workbook can contain multiple sparse sheets, formulas, named
 ranges, named tables, and basic presentation formatting. It is intended to
 open in a spreadsheet GUI while remaining useful in any text editor and in
@@ -54,9 +60,9 @@ CSV fragments, and Markdown tables. Marksheet aims to provide the missing
 source format: small enough for an agent to author, expressive enough for a
 real workbook, and predictable enough for independent implementations.
 
-The `.ms` extension is proposed for Marksheet workbooks. Every file also begins
-with a self-identifying and versioned `#!marksheet` header, so tools do not need
-to trust the extension.
+Bare documents conventionally use `.csv`; extended documents conventionally
+use `.ms` and begin with a self-identifying `#!marksheet` header. The contents,
+not the filename extension, select the source form.
 
 ## Documents
 

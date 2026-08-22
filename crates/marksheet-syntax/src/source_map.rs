@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use marksheet_model::{ByteSpan, Coordinate, NameId, SheetId, StyleId, TableId};
 
-use crate::cst::{Cst, CsvBlock, CsvKind, Directive, ExtensionBlock, Line, Node, Span};
+use crate::cst::{BareCsv, Cst, CsvBlock, CsvKind, Directive, ExtensionBlock, Line, Node, Span};
+use crate::{BARE_CSV_BLOCK_ANCHOR, BARE_CSV_SHEET_ID};
 
 /// A directive's exact outer-language source spelling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,7 +31,8 @@ pub struct CellLocation {
     pub field: ByteSpan,
     /// Record spelling, excluding its record-ending newline.
     pub record: ByteSpan,
-    /// The enclosing `@block` or `@table` construct.
+    /// The enclosing `@block` or `@table` construct, or the complete bare CSV
+    /// payload for a bare-CSV document.
     pub container: ByteSpan,
 }
 
@@ -55,6 +57,16 @@ pub struct CsvBlockLocation {
     pub insertion: Option<ByteSpan>,
     /// The complete CSV construct.
     pub span: ByteSpan,
+}
+
+/// Exact source location for a bare CSV payload.
+///
+/// This deliberately has no directive or sheet fields: bare CSV did not
+/// author either construct.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BareCsvLocation {
+    /// The complete bare CSV payload.
+    pub payload: ByteSpan,
 }
 
 /// Source spans for an `@sheet` declaration.
@@ -167,6 +179,7 @@ struct CellKey {
 pub struct SourceMap {
     directives: Vec<DirectiveLocation>,
     csv_blocks: Vec<CsvBlockLocation>,
+    bare_csv: Option<BareCsvLocation>,
     sheets: Vec<SheetLocation>,
     names: Vec<NameLocation>,
     styles: Vec<StyleLocation>,
@@ -203,6 +216,12 @@ impl SourceMap {
     #[must_use]
     pub fn csv_blocks(&self) -> &[CsvBlockLocation] {
         &self.csv_blocks
+    }
+
+    /// The exact bare CSV payload, when the CST selected the bare profile.
+    #[must_use]
+    pub const fn bare_csv(&self) -> Option<BareCsvLocation> {
+        self.bare_csv
     }
 
     /// Every recognized sheet declaration in source order.
@@ -329,6 +348,7 @@ impl<'a> Builder<'a> {
             match node {
                 Node::Directive(directive) => self.visit_directive(index, directive),
                 Node::CsvBlock(block) => self.visit_csv_block(block),
+                Node::BareCsv(csv) => self.visit_bare_csv(csv),
                 Node::Extension(extension) => self.visit_extension(extension),
                 Node::Comment(line) => self.visit_trivia(TriviaKind::Comment, *line),
                 Node::Blank(line) => self.visit_trivia(TriviaKind::Blank, *line),
@@ -526,6 +546,44 @@ impl<'a> Builder<'a> {
                         field: byte_span(field.span),
                         record: byte_span(record.span),
                         container: byte_span(block.span),
+                    },
+                );
+            }
+        }
+    }
+
+    fn visit_bare_csv(&mut self, csv: &BareCsv) {
+        // A bare document has no authored sheet or directive spans.  It does
+        // still own exact CSV fields, so cell edits can remain source-local.
+        let sheet = SheetId::parse(BARE_CSV_SHEET_ID)
+            .expect("the implicit bare-CSV sheet identifier is valid");
+        let anchor = Coordinate::parse(BARE_CSV_BLOCK_ANCHOR)
+            .expect("the implicit bare-CSV block anchor is valid");
+        self.map.bare_csv = Some(BareCsvLocation {
+            payload: byte_span(csv.body),
+        });
+        for (row_offset, record) in csv.records.iter().enumerate() {
+            let Some(row_offset) = u64::try_from(row_offset).ok() else {
+                break;
+            };
+            for (column_offset, field) in record.fields.iter().enumerate() {
+                let Some(column_offset) = u64::try_from(column_offset).ok() else {
+                    break;
+                };
+                let Ok(coordinate) = anchor.offset(column_offset, row_offset) else {
+                    continue;
+                };
+                insert_unambiguous(
+                    &mut self.map.cells,
+                    &mut self.ambiguous_cells,
+                    CellKey {
+                        sheet: sheet.clone(),
+                        coordinate,
+                    },
+                    CellLocation {
+                        field: byte_span(field.span),
+                        record: byte_span(record.span),
+                        container: byte_span(csv.span),
                     },
                 );
             }

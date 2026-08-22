@@ -1227,7 +1227,7 @@ mod tests {
     fn invalid_drift_is_reparsed_before_undo_conflict() {
         let mut session = EditSession::new(sample());
         session.execute(set_a2(10.0)).unwrap();
-        let invalid = b"not a marksheet document\n".to_vec();
+        let invalid = b"#!marksheet 0.1\n@sheet\n".to_vec();
         session.replace_source(invalid.clone());
 
         let error = session.undo().unwrap_err();

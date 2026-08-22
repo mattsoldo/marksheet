@@ -27,6 +27,9 @@ from typing import Any, Iterable
 
 
 SCHEMA = "marksheet.conformance-projection@1"
+BARE_CSV_SHEET_ID = "sheet1"
+BARE_CSV_SHEET_LABEL = "Sheet 1"
+BARE_CSV_BLOCK_ANCHOR = {"column": 1, "row": 1}
 U64_MAX = (1 << 64) - 1
 # This conformance consumer accepts untrusted bytes in CI and developer tools.
 # The bounds deliberately sit far above the checked corpus while preventing a
@@ -145,12 +148,21 @@ class DiagnosticBag:
         return iter(self.items)
 
 
-def physical_lines(data: bytes) -> tuple[list[PhysicalLine], list[Diagnostic]]:
+def is_extended_document(data: bytes) -> bool:
+    """Return whether content selects Marksheet's extended source form."""
+
+    source = data[3:] if data.startswith(b"\xef\xbb\xbf") else data
+    return source.startswith(b"#!marksheet")
+
+
+def physical_lines(
+    data: bytes, *, diagnose_lone_carriage_returns: bool = True
+) -> tuple[list[PhysicalLine], list[Diagnostic]]:
     """Split bytes without normalizing line endings.
 
-    Bare carriage returns are retained as data in the physical line but are
-    diagnosed.  This makes source spans unambiguous while enforcing the core
-    LF/CRLF input requirement.
+    Bare carriage returns are retained as data in the physical line. The
+    extended outer grammar diagnoses them here, while bare CSV delegates them
+    to its CSV parser so it can retain the corresponding record boundary.
     """
 
     result: list[PhysicalLine] = []
@@ -179,7 +191,11 @@ def physical_lines(data: bytes) -> tuple[list[PhysicalLine], list[Diagnostic]]:
             if len(result) >= MAX_PHYSICAL_LINES:
                 add_diagnostic(Diagnostic(STRUCTURAL_LIMIT_CODE, "error", start, min(start + 1, len(data))))
                 return result, diagnostics
-        elif byte == 0x0D and (index + 1 == len(data) or data[index + 1] != 0x0A):
+        elif (
+            diagnose_lone_carriage_returns
+            and byte == 0x0D
+            and (index + 1 == len(data) or data[index + 1] != 0x0A)
+        ):
             add_diagnostic(Diagnostic("MS1101", "error", index, index + 1))
         index += 1
     if start < len(data):
@@ -262,11 +278,15 @@ class MarksheetProjection:
         self.available_extensions = frozenset(available_extensions)
         self.diagnostics = DiagnosticBag()
         self.input_limited = len(data) > MAX_INPUT_BYTES
+        self._extended_document = is_extended_document(data)
         if self.input_limited:
             self.lines = [PhysicalLine(0, min(len(data), MAX_INPUT_BYTES), min(len(data), MAX_INPUT_BYTES), "none")]
             self.diagnostics.append(Diagnostic(STRUCTURAL_LIMIT_CODE, "error", 0, min(len(data), MAX_INPUT_BYTES)))
         else:
-            self.lines, early_diagnostics = physical_lines(data)
+            self.lines, early_diagnostics = physical_lines(
+                data,
+                diagnose_lone_carriage_returns=self._extended_document,
+            )
             for diagnostic in early_diagnostics:
                 self.diagnostics.append(diagnostic)
         self.text_lines: list[str] = []
@@ -347,7 +367,90 @@ class MarksheetProjection:
         if self.input_limited:
             return self.projection()
         if not self.decode():
+            # Rust still scans bare CSV syntax after finding invalid UTF-8, so
+            # a lone CR retains its CSV diagnostic even though semantic
+            # lowering is withheld. The extended outer-parser recovery remains
+            # intentionally unchanged.
+            if not self._is_extended_document():
+                diagnostics_start = len(self.diagnostics.items)
+                first_line = self.lines[0] if self.lines else PhysicalLine(0, 0, 0, "none")
+                self._parse_csv(
+                    0,
+                    len(self.data),
+                    first_line,
+                    diagnostics_at_source=True,
+                    diagnostics_only=True,
+                )
+                self._deduplicate_bare_csv_diagnostics(diagnostics_start)
             return self.projection()
+
+        # Marksheet has two source forms. The reserved marker selects the
+        # extended grammar from the content, never a filename; every other
+        # valid UTF-8 byte sequence is one implicit A1 CSV block. A marker
+        # after a forbidden BOM still selects extended syntax solely so its
+        # malformed header can be recovered and diagnosed rather than silently
+        # becoming a CSV field.
+        if not self._is_extended_document():
+            self._parse_bare_csv()
+            return self.projection()
+
+        self._parse_extended_document()
+        return self.projection()
+
+    def _is_extended_document(self) -> bool:
+        return self._extended_document
+
+    def _parse_bare_csv(self) -> None:
+        """Lower a whole source stream as one implicit, unnamed CSV block."""
+
+        source_span = [0, len(self.data)]
+        sheet = {
+            "id": BARE_CSV_SHEET_ID,
+            "label": BARE_CSV_SHEET_LABEL,
+            # Bare CSV has no authored @sheet directive. Its source ownership
+            # is the entire byte stream, matching the implicit block below.
+            "span": source_span,
+            "items": [],
+        }
+        self.workbook["sheets"].append(sheet)
+        self._sheet_ids[BARE_CSV_SHEET_ID] = sheet
+        self._current_sheet = sheet
+
+        first_line = self.lines[0] if self.lines else PhysicalLine(0, 0, 0, "none")
+        diagnostics_start = len(self.diagnostics.items)
+        rows = self._parse_csv(0, len(self.data), first_line, diagnostics_at_source=True)
+        self._deduplicate_bare_csv_diagnostics(diagnostics_start)
+
+        if not rows:
+            self.diagnostic("MS1101", first_line)
+            return
+        width = len(rows[0])
+        if not width or any(len(row) != width for row in rows):
+            self.diagnostic("MS1204", first_line)
+            return
+        sheet["items"].append(
+            {
+                "kind": "block",
+                "anchor": BARE_CSV_BLOCK_ANCHOR.copy(),
+                "span": source_span,
+                "body_span": source_span,
+                "rows": rows,
+            }
+        )
+
+    def _deduplicate_bare_csv_diagnostics(self, start: int) -> None:
+        """Match the reference projection's per-bare-CSV diagnostic normalization."""
+
+        seen: set[tuple[str, str, int, int]] = set()
+        retained: list[Diagnostic] = []
+        for diagnostic in self.diagnostics.items[start:]:
+            key = (diagnostic.code, diagnostic.severity, diagnostic.start, diagnostic.end)
+            if key not in seen:
+                seen.add(key)
+                retained.append(diagnostic)
+        self.diagnostics.items[start:] = retained
+
+    def _parse_extended_document(self) -> None:
         if not self.lines or self.text_lines[0] != "#!marksheet 0.1":
             first = self.lines[0] if self.lines else PhysicalLine(0, 0, 0, "none")
             self.diagnostic("MS1001", first)
@@ -358,9 +461,9 @@ class MarksheetProjection:
             text = self.text_lines[line_index]
             # A malformed or missing header is diagnosed above, but the first
             # line is still ordinary source during recovery unless it is an
-            # actual version-header attempt.  In particular, `@sheet` on byte
-            # zero must survive `missing_version` as it does in the semantic
-            # model rather than being silently skipped by the scanner.
+            # actual version-header attempt. In particular, an `@sheet` after
+            # a malformed marker must survive recovery rather than being
+            # silently skipped by the scanner.
             if line_index == 0 and text.startswith("#!marksheet"):
                 line_index += 1
                 continue
@@ -388,7 +491,6 @@ class MarksheetProjection:
 
         self._validate_references()
         self._extension_diagnostics()
-        return self.projection()
 
     def projection(self) -> dict[str, Any]:
         diagnostics = sorted(
@@ -941,7 +1043,14 @@ class MarksheetProjection:
         return in_quotes
 
     def _parse_csv(
-        self, start: int, end: int, directive_line: PhysicalLine, *, structural_only: bool = False
+        self,
+        start: int,
+        end: int,
+        directive_line: PhysicalLine,
+        *,
+        structural_only: bool = False,
+        diagnostics_at_source: bool = False,
+        diagnostics_only: bool = False,
     ) -> list[list[dict[str, Any]]] | None:
         data = self.data[start:end]
         rows: list[list[dict[str, Any]]] = []
@@ -954,19 +1063,32 @@ class MarksheetProjection:
         index = 0
         cell_count = 0
 
+        def csv_diagnostic(code: str, offset: int) -> None:
+            line = self.line_at(start + offset) if diagnostics_at_source else directive_line
+            self.diagnostic(code, line)
+
         def finish_field(field_end: int) -> None:
             nonlocal decoded, field_start, field_quoted, after_quote, cell_count
-            try:
-                text = bytes(decoded).decode("utf-8")
-            except UnicodeDecodeError:
-                text = ""
-                self.diagnostic("MS1001", directive_line)
-            value = (
-                {"kind": "text", "value": text}
-                if structural_only
-                else self._scalar(text, start + field_start, start + field_end)
-            )
-            row.append({"source": {"span": [start + field_start, start + field_end], "raw": data[field_start:field_end].decode("utf-8", "replace")}, "value": value})
+            if not diagnostics_only:
+                try:
+                    text = bytes(decoded).decode("utf-8")
+                except UnicodeDecodeError:
+                    text = ""
+                    self.diagnostic("MS1001", directive_line)
+                value = (
+                    {"kind": "text", "value": text}
+                    if structural_only
+                    else self._scalar(text, start + field_start, start + field_end)
+                )
+                row.append(
+                    {
+                        "source": {
+                            "span": [start + field_start, start + field_end],
+                            "raw": data[field_start:field_end].decode("utf-8", "replace"),
+                        },
+                        "value": value,
+                    }
+                )
             cell_count += 1
             decoded = bytearray()
             field_start = field_end + 1
@@ -980,10 +1102,10 @@ class MarksheetProjection:
 
         while index < len(data):
             if index - field_start > MAX_CSV_FIELD_BYTES:
-                self.diagnostic("MS1102", directive_line)
+                csv_diagnostic("MS1102", index)
                 return None
             if len(rows) >= MAX_CSV_ROWS or cell_count >= MAX_CSV_CELLS:
-                self.diagnostic("MS1102", directive_line)
+                csv_diagnostic("MS1102", index)
                 return None
             byte = data[index]
             if quoted:
@@ -991,6 +1113,15 @@ class MarksheetProjection:
                 # decoded scalar value has normalized LF line breaks.  The
                 # source object below still exposes the original raw bytes and
                 # byte span, so lossless consumers do not lose CRLF evidence.
+                if byte == 0x0D and diagnostics_at_source:
+                    carriage_return = index
+                    index += 1
+                    if index < len(data) and data[index] == 0x0A:
+                        index += 1
+                    else:
+                        csv_diagnostic("MS1102", carriage_return)
+                    decoded.append(0x0A)
+                    continue
                 if byte == 0x0D and index + 1 < len(data) and data[index + 1] == 0x0A:
                     decoded.append(0x0A)
                     index += 2
@@ -1010,7 +1141,7 @@ class MarksheetProjection:
             if after_quote:
                 if byte == 0x2C:
                     if len(row) >= MAX_CSV_FIELDS_PER_ROW - 1:
-                        self.diagnostic("MS1102", directive_line)
+                        csv_diagnostic("MS1102", index)
                         return None
                     finish_field(index)
                     index += 1
@@ -1023,12 +1154,18 @@ class MarksheetProjection:
                 if byte == 0x0D and index + 1 < len(data) and data[index + 1] == 0x0A:
                     index += 1
                     continue
-                self.diagnostic("MS1102", directive_line)
+                if byte == 0x0D and diagnostics_at_source:
+                    csv_diagnostic("MS1102", index)
+                    finish_record(index)
+                    index += 1
+                    field_start = index
+                    continue
+                csv_diagnostic("MS1102", index)
                 index += 1
                 continue
             if byte == 0x22:
                 if index != field_start:
-                    self.diagnostic("MS1102", directive_line)
+                    csv_diagnostic("MS1102", index)
                     decoded.append(byte)
                 else:
                     quoted = True
@@ -1037,7 +1174,7 @@ class MarksheetProjection:
                 continue
             if byte == 0x2C:
                 if len(row) >= MAX_CSV_FIELDS_PER_ROW - 1:
-                    self.diagnostic("MS1102", directive_line)
+                    csv_diagnostic("MS1102", index)
                     return None
                 finish_field(index)
                 index += 1
@@ -1050,10 +1187,16 @@ class MarksheetProjection:
             if byte == 0x0D and index + 1 < len(data) and data[index + 1] == 0x0A:
                 index += 1
                 continue
+            if byte == 0x0D and diagnostics_at_source:
+                csv_diagnostic("MS1102", index)
+                finish_record(index)
+                index += 1
+                field_start = index
+                continue
             decoded.append(byte)
             index += 1
         if quoted:
-            self.diagnostic("MS1102", directive_line)
+            csv_diagnostic("MS1102", index)
         # The physical newline immediately before @end closes a record.  Do not
         # manufacture an extra all-blank record after it.
         if field_start < len(data) or decoded or row:

@@ -28,8 +28,9 @@ Spreadsheet data has no equivalent default:
 - XLSX is capable but packaged, difficult to diff, and awkward when Excel is
   unavailable.
 - Cloud spreadsheets depend on a particular service and conversion workflow.
-- CSV is portable but represents only one flat table. It has no workbook,
-  formulas, references, names, or presentation.
+- CSV is portable and already describes the simplest useful spreadsheet: one
+  flat grid. It has no way to grow into multiple sheets, sparse regions, names,
+  or presentation without changing formats.
 - Markdown tables are readable for small datasets but do not scale naturally
   to large or sparse sheets, formulas, or multiple worksheets.
 - Existing open spreadsheet formats optimize for complete office-suite
@@ -47,7 +48,9 @@ Git diffs when changed.
 
 Marksheet provides:
 
-- one versioned UTF-8 text file per workbook;
+- one UTF-8 text file per workbook, beginning as ordinary CSV when that is
+  sufficient and gaining an in-band version header when richer features are
+  added;
 - any number of sheets;
 - sparse placement of rectangular data blocks at A1 coordinates;
 - named tables and named ranges;
@@ -190,7 +193,8 @@ extension payloads remain in the source and survive a lossless edit.
 ### 8.1 Create with an agent
 
 1. The user describes a workbook.
-2. The agent writes one `.ms` file.
+2. The agent writes ordinary CSV when one grid is sufficient, or extended
+   Marksheet source when the workbook needs richer features.
 3. A linter reports precise source locations for any problems.
 4. The user opens the same file as a spreadsheet or reviews it as text.
 
@@ -289,7 +293,8 @@ Marksheet is ready for a stable 1.0 when:
 5. Unknown optional extensions survive a lossless edit byte-for-byte.
 6. Unsupported required extensions produce a visible failure, not silent data
    loss.
-7. At least one XLSX converter and one CSV converter publish conversion reports.
+7. Bare CSV opens directly as Marksheet, and XLSX plus selected-grid CSV
+   conversions publish conversion reports.
 8. Large sparse sheets render without allocating every intervening cell.
 9. The grammar and versioning policy have passed public implementation review.
 10. A documented harness integration kit can create, inspect, calculate, and

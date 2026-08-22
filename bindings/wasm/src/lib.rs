@@ -2414,7 +2414,7 @@ mod tests {
 
     #[test]
     fn malformed_formula_does_not_make_a_structural_error_recoverable() {
-        let source = b"not-a-header\n@sheet budget \"Budget\"\n@block A1 csv\n=SUM(\n@end\n";
+        let source = b"#!marksheet 0\n@sheet budget \"Budget\"\n@block A1 csv\n=SUM(\n@end\n";
         let error = WorkbenchSession::open(source.to_vec(), SessionLimits::default()).unwrap_err();
 
         assert_eq!(error.code, WorkerErrorCode::InvalidSource);

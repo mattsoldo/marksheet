@@ -1,13 +1,15 @@
 //! Bytewise scanner for outer Marksheet syntax and embedded CSV.
 
 use crate::cst::{
-    Cst, CsvBlock, CsvField, CsvKind, CsvRecord, Directive, ExtensionBlock, Line, Node, Span,
+    BareCsv, Cst, CsvBlock, CsvField, CsvKind, CsvRecord, Directive, ExtensionBlock, Line, Node,
+    Span,
 };
 use crate::diagnostic::error;
 use crate::{DiagnosticCollector, SyntaxLimits};
 
 pub(crate) struct ScanResult {
     pub cst: Cst,
+    pub bare_csv: bool,
 }
 
 pub(crate) fn scan(
@@ -15,6 +17,7 @@ pub(crate) fn scan(
     limits: &SyntaxLimits,
     diagnostics: &mut DiagnosticCollector,
 ) -> ScanResult {
+    let extended = is_extended_document(source);
     if limits
         .max_input_bytes
         .is_some_and(|maximum| source.len() > maximum)
@@ -25,7 +28,7 @@ pub(crate) fn scan(
             format!("syntax input exceeds the limit of {maximum} bytes"),
             Span::new(maximum.min(source.len()), source.len()),
         );
-        return empty_scan(source);
+        return empty_scan(source, !extended);
     }
     if let Some(maximum) = limits.max_physical_lines {
         if let Some(excess) = first_excess_physical_line(source, maximum) {
@@ -34,7 +37,7 @@ pub(crate) fn scan(
                 format!("syntax input exceeds the limit of {maximum} physical lines"),
                 excess,
             );
-            return empty_scan(source);
+            return empty_scan(source, !extended);
         }
     }
 
@@ -47,6 +50,9 @@ pub(crate) fn scan(
         csv_cells: 0,
     };
 
+    // The marker after a BOM still selects the rich grammar for useful
+    // recovery, but a BOM is never valid Marksheet source, including bare
+    // CSV.  It remains in the lossless source and first-field spelling.
     if source.starts_with(&[0xef, 0xbb, 0xbf]) {
         scanner.diagnostics.push(error(
             "MS1002",
@@ -66,21 +72,37 @@ pub(crate) fn scan(
         ));
     }
 
-    scanner.run();
+    if extended {
+        scanner.run();
+    } else {
+        scanner.scan_bare_csv();
+    }
     ScanResult {
         cst: Cst {
             nodes: scanner.nodes,
             span: Span::new(0, source.len()),
         },
+        bare_csv: !extended,
     }
 }
 
-fn empty_scan(source: &[u8]) -> ScanResult {
+/// Content, not a filename extension, selects the rich grammar.  A BOM is
+/// considered only for detecting an attempted rich document so that it can be
+/// diagnosed there; it remains CSV data for every other input.
+fn is_extended_document(source: &[u8]) -> bool {
+    source
+        .strip_prefix(&[0xef, 0xbb, 0xbf])
+        .unwrap_or(source)
+        .starts_with(b"#!marksheet")
+}
+
+fn empty_scan(source: &[u8], bare_csv: bool) -> ScanResult {
     ScanResult {
         cst: Cst {
             nodes: Vec::new(),
             span: Span::new(0, source.len()),
         },
+        bare_csv,
     }
 }
 
@@ -153,6 +175,29 @@ impl Scanner<'_, '_> {
             }
             first = false;
         }
+    }
+
+    fn scan_bare_csv(&mut self) {
+        let body = Span::new(0, self.source.len());
+        let records = if self.diagnostics.resource_limit_exceeded() {
+            Vec::new()
+        } else if self.limits.max_csv_field_bytes.is_none() && self.limits.max_csv_cells.is_none() {
+            parse_csv(self.source, body, self.diagnostics).0
+        } else if let Err(limit) =
+            check_csv_limits(self.source, body, self.limits, &mut self.csv_cells)
+        {
+            self.diagnostics
+                .resource_limit("MS1102", limit.message, limit.span);
+            Vec::new()
+        } else {
+            parse_csv(self.source, body, self.diagnostics).0
+        };
+        self.nodes.push(Node::BareCsv(BareCsv {
+            body,
+            records,
+            span: body,
+        }));
+        self.offset = self.source.len();
     }
 
     /// Only LF and CRLF are valid line endings, so a lone carriage return is an

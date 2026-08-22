@@ -21,12 +21,12 @@ byte spans separately, so this normalization does not compromise lossless
 source inspection.
 
 The checked corpus is enumerated, not hand-picked, in
-`tests/conformance/projections/manifest.json`. It contains every `.ms` file in
-`tests/conformance/{valid,invalid}`, `tests/roundtrip`, `tests/extensions`,
-and `tests/conversion/sources`; source paths and projection file names form a
-checked bijection. Projections use an explicitly empty extension registry, so
-unavailable-capability diagnostics are deterministic rather than dependent on
-the host's installed extensions.
+`tests/conformance/projections/manifest.json`. It contains every `.ms` and
+`.csv` file in `tests/conformance/{valid,invalid}`, `tests/roundtrip`,
+`tests/extensions`, and `tests/conversion/sources`; source paths and projection
+file names form a checked bijection. Projections use an explicitly empty
+extension registry, so unavailable-capability diagnostics are deterministic
+rather than dependent on the host's installed extensions.
 
 The consumer refuses oversized input, physical-line, directive/token, CSV
 row/field/cell, and diagnostic workloads. Refusals emit visible stable
