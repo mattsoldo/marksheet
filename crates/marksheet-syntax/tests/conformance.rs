@@ -445,3 +445,35 @@ fn warning_only_documents_are_still_canonicalizable() {
     assert!(!document.has_errors());
     assert!(canonicalize(&document).is_ok());
 }
+
+#[test]
+fn header_like_comment_after_version_header_is_not_a_duplicate_header() {
+    let source =
+        b"#!marksheet 0.1\n#!marksheet note\n@sheet main \"Main\"\n@block A1 csv\nRetained\n@end\n";
+    let document = parse(source);
+
+    assert!(
+        !diagnostic_codes(&document)
+            .iter()
+            .any(|code| code == "MS1001"),
+        "header-like comments after the first line must not be version headers: {:?}",
+        diagnostic_codes(&document)
+    );
+    assert!(!document.has_errors(), "{:?}", diagnostic_codes(&document));
+    let workbook = document
+        .workbook
+        .as_ref()
+        .expect("the valid document must retain its semantic workbook");
+    assert_eq!(workbook.sheets.len(), 1);
+    assert_eq!(workbook.sheets[0].id.as_str(), "main");
+    assert_eq!(lossless_bytes(&document), source);
+
+    let canonical = canonicalize(&document).expect("the valid document must canonicalize");
+    assert!(
+        canonical
+            .windows(b"#!marksheet note\n".len())
+            .any(|window| window == b"#!marksheet note\n"),
+        "canonical output must retain the comment: {}",
+        String::from_utf8_lossy(&canonical)
+    );
+}

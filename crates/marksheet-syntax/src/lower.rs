@@ -110,9 +110,7 @@ impl Lowerer<'_, '_> {
             .iter()
             .filter_map(|node| match node {
                 Node::Header(line) => Some(*line),
-                Node::Comment(line) if self.slice(line.content).starts_with("#!marksheet") => {
-                    Some(*line)
-                }
+                Node::Comment(line) if self.slice(line.content) == "#!marksheet 0.1" => Some(*line),
                 _ => None,
             })
             .collect();

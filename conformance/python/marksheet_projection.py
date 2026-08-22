@@ -353,7 +353,7 @@ class MarksheetProjection:
                 line_index += 1
                 continue
             if not text or text.startswith("#"):
-                if text.startswith("#!marksheet"):
+                if text == "#!marksheet 0.1":
                     self.diagnostic("MS1001", line)
                 line_index += 1
                 continue

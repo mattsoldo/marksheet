@@ -122,6 +122,13 @@ class ExistingCorpusTests(unittest.TestCase):
 
 
 class ByteLevelTests(unittest.TestCase):
+    def test_header_like_comment_after_the_version_header_is_not_a_duplicate(self) -> None:
+        data = b'#!marksheet 0.1\n#!marksheet note\n@sheet main "Main"\n@block A1 csv\nRetained\n@end\n'
+        projection = project_bytes(data)
+
+        self.assertNotIn("MS1001", codes(projection))
+        self.assertEqual([sheet["id"] for sheet in projection["workbook"]["sheets"]], ["main"])
+
     def test_bom_invalid_utf8_and_bare_cr_are_diagnosed(self) -> None:
         bom = project_bytes(b"\xef\xbb\xbf#!marksheet 0.1\n@sheet s \"S\"\n")
         self.assertIn("MS1002", codes(bom))
