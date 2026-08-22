@@ -27,6 +27,7 @@ use crate::{
     ConversionLocation, ConversionReport, ConversionResult, ConvertError, ConvertErrorCode,
     FormatDescriptor, FormulaDisposition,
     formula_profile::{FormulaProfileError, validate_formula_expression},
+    project::effective_column_runs,
 };
 
 use super::{
@@ -675,7 +676,14 @@ fn import_xlsx_inner(
                 }));
             }
         }
-        items.extend(worksheet.columns.drain(..).map(SheetItem::ColumnGeometry));
+        for (start, end, width) in effective_column_runs(&worksheet.columns) {
+            items.push(SheetItem::ColumnGeometry(ColumnGeometry {
+                columns: ColumnRange::new(start, end)
+                    .map_err(|error| invalid(sheet_part, &error.to_string()))?,
+                width,
+                origin: None,
+            }));
+        }
         items.extend(worksheet.rows.drain(..).map(SheetItem::RowGeometry));
         for feature in worksheet.omitted_features {
             report.omit(
@@ -6623,6 +6631,48 @@ mod tests {
             "canonical exporter XML produced import outcomes: {:?}",
             imported.report.outcomes()
         );
+    }
+
+    #[test]
+    fn imported_column_geometry_is_canonicalized_with_last_declaration_wins() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml").replacen(
+            "<sheetData>",
+            concat!(
+                "<cols>",
+                "<col min=\"1\" max=\"3\" width=\"10\" customWidth=\"1\"/>",
+                "<col min=\"3\" max=\"5\" width=\"20\" customWidth=\"1\"/>",
+                "<col min=\"6\" max=\"7\" width=\"20\" customWidth=\"1\"/>",
+                "</cols><sheetData>"
+            ),
+            1,
+        );
+        let bytes = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", &worksheet)],
+            &[],
+        );
+
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+        assert!(
+            imported.report.outcomes().iter().any(|outcome| {
+                outcome.feature == "row_column_geometry"
+                    && outcome.outcome == crate::FeatureOutcome::Exact
+            }),
+            "column geometry should retain its exact conversion report: {:?}",
+            imported.report.outcomes()
+        );
+        let columns: Vec<_> = imported.value.sheets[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SheetItem::ColumnGeometry(geometry) => {
+                    Some((geometry.columns.start, geometry.columns.end, geometry.width))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(columns, vec![(1, 2, 10.0), (3, 7, 20.0)]);
     }
 
     #[test]

@@ -225,8 +225,8 @@ than failed, since several are deliberately defective.
 The authoritative per-file records live in `../expectations.json`, and
 `../gate.py` holds every file to them in CI -- strictly in both directions, so
 a regression fails and a silent improvement fails too, with a message saying
-which record to promote. Current records over all 137 real-world files: **121
-byte-stable, 10 converge after one extra pass, 0 diverge, 6 correctly
+which record to promote. Current records over all 137 real-world files: **129
+byte-stable, 2 converge after one extra pass, 0 diverge, 6 correctly
 refused, 0 known-gap refusals** -- with no export or re-import failures at all.
 
 **Style identifiers are canonical on import and export.** Equal supported
@@ -241,7 +241,8 @@ Preserving explicit currency precision makes `gsheets/employee_schedule.xlsx`
 byte-stable as well. A custom datetime format's fractional seconds now stay
 separate from numeric decimal precision, making `poi/DateFormatTests.xlsx`
 byte-stable. Using Excel's bounded grid when validating table names moves
-another seven workbooks to immediate byte stability. The remaining 10
+another seven workbooks to immediate byte stability. Canonicalizing imported
+column declarations with the same last-declaration-wins projection as export
+moves the remaining eight affected workbooks to immediate stability. The two
 convergent records reflect other intentional lossy XLSX projections, not
-oscillation in style identifiers or table names; `gsheets/annual_budget_tracker.xlsx`
-still canonicalizes two adjacent equal-width column declarations into one range.
+oscillation in style identifiers, table names, or column geometry.
