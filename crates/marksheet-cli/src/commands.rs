@@ -589,11 +589,8 @@ fn source_span_index_overlaps(index: &BTreeSet<ByteSpan>, candidate: ByteSpan) -
 pub(crate) fn parse_with_extensions(source: &[u8]) -> CliParsedDocument {
     let registry = marksheet_extensions::ExtensionRegistry::with_assertions();
     let options = cli_parse_options();
-    let parsed = marksheet_syntax::parse_with_options_and_limits(
-        source,
-        &options,
-        &marksheet_syntax::SyntaxLimits::default(),
-    );
+    let limits = cli_syntax_limits();
+    let parsed = marksheet_syntax::parse_with_options_and_limits(source, &options, &limits);
     let mut diagnostics = parsed.diagnostics.clone();
     let mut capabilities_complete = true;
     if let Some(workbook) = parsed.workbook.as_ref() {
@@ -622,6 +619,15 @@ pub(crate) fn parse_with_extensions(source: &[u8]) -> CliParsedDocument {
         diagnostics,
         capabilities_complete,
     }
+}
+
+/// The bounded parser policy shared by every direct CLI Marksheet command.
+///
+/// Keeping this in one gateway means source admission and parser admission use
+/// the same byte ceiling. Automation routes deliberately retain their own
+/// bounded-reader policy and call this parser gateway after admission.
+pub(crate) fn cli_syntax_limits() -> marksheet_syntax::SyntaxLimits {
+    marksheet_syntax::SyntaxLimits::default()
 }
 
 pub(crate) fn cli_parse_options() -> marksheet_syntax::ParseOptions {
@@ -1013,10 +1019,43 @@ fn validate_human_format_candidate(source: &[u8]) -> Result<(), Vec<Diagnostic>>
 }
 
 pub(crate) fn read_source(path: &Path) -> Result<Vec<u8>, CliError> {
-    fs::read(path).map_err(|source| CliError::Read {
+    let maximum = cli_syntax_limits()
+        .max_input_bytes
+        .expect("the direct CLI parser must retain a finite input limit");
+    read_source_prefix(path, maximum)
+}
+
+/// Reads a regular source file through a bounded prefix.
+///
+/// The extra byte is intentional: the parser owns the resource-limit
+/// diagnostic, so an oversized source follows the same structured diagnostic
+/// path as any other parser limit instead of becoming an unstructured I/O
+/// refusal. Accepted sources are returned byte-for-byte unchanged.
+fn read_source_prefix(path: &Path, maximum_bytes: usize) -> Result<Vec<u8>, CliError> {
+    let file = fs::File::open(path).map_err(|source| CliError::Read {
         path: path.to_owned(),
         source,
-    })
+    })?;
+    let metadata = file.metadata().map_err(|source| CliError::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(CliError::NonRegularFile(path.to_owned()));
+    }
+
+    let read_limit = u64::try_from(maximum_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let initial_capacity = maximum_bytes.saturating_add(1).min(64 * 1024);
+    let mut contents = Vec::with_capacity(initial_capacity);
+    file.take(read_limit)
+        .read_to_end(&mut contents)
+        .map_err(|source| CliError::Read {
+            path: path.to_owned(),
+            source,
+        })?;
+    Ok(contents)
 }
 
 /// Reads a regular source file only when it fits within `maximum_bytes`.
@@ -1371,6 +1410,42 @@ mod tests {
                 .expect("matching replacement succeeds")
         );
         assert_eq!(fs::read(&path).expect("read replacement"), b"replacement");
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn source_prefix_preserves_bytes_and_reads_one_admission_byte() {
+        let directory =
+            std::env::temp_dir().join(format!("marksheet-source-prefix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir(&directory).expect("create test directory");
+        let path = directory.join("workbook.ms");
+        fs::write(&path, b"abcdef").expect("write source");
+
+        assert_eq!(
+            read_source_prefix(&path, 3).expect("read bounded prefix"),
+            b"abcd"
+        );
+        assert_eq!(
+            read_source_prefix(&path, 6).expect("read accepted source"),
+            b"abcdef"
+        );
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn source_prefix_rejects_nonregular_files() {
+        let directory = std::env::temp_dir().join(format!(
+            "marksheet-source-prefix-directory-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir(&directory).expect("create test directory");
+
+        assert!(matches!(
+            read_source_prefix(&directory, 3),
+            Err(CliError::NonRegularFile(path)) if path == directory
+        ));
         fs::remove_dir_all(directory).expect("remove test directory");
     }
 }

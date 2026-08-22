@@ -228,6 +228,32 @@ fn diff_refuses_invalid_inputs_without_emitting_a_partial_change_report() {
 }
 
 #[test]
+fn diff_attributes_oversized_source_diagnostic_to_the_input_path() {
+    let valid = TempFile::write(
+        "diff-valid-for-oversized.ms",
+        b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\n1\n@end\n",
+    );
+    let oversized = TempFile::oversized("diff-oversized.ms");
+
+    let output = diff(&valid, &oversized)
+        .args(["--format", "json"])
+        .output()
+        .expect("CLI executes");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let output: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert_eq!(output["status"], "invalid");
+    assert!(output.get("changes").is_none());
+    assert_eq!(output["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        output["diagnostics"][0]["path"],
+        oversized.path.display().to_string()
+    );
+    assert_eq!(output["diagnostics"][0]["code"], "MS1101");
+}
+
+#[test]
 fn diff_json_is_deterministic_and_read_failures_use_exit_two() {
     let old = TempFile::write(
         "diff-old.ms",
@@ -299,6 +325,23 @@ impl TempFile {
     fn write(name: &str, contents: &[u8]) -> Self {
         let path = unique_path(name);
         fs::write(&path, contents).expect("write temporary fixture");
+        Self { path }
+    }
+
+    fn oversized(name: &str) -> Self {
+        let path = unique_path(name);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create oversized source");
+        let length = marksheet_syntax::SyntaxLimits::default()
+            .max_input_bytes
+            .expect("finite CLI source limit")
+            .checked_add(1)
+            .expect("test source length fits usize");
+        file.set_len(length as u64)
+            .expect("create oversized source contents");
         Self { path }
     }
 }

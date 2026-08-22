@@ -22,10 +22,7 @@ pub(crate) fn scan(
         let maximum = limits.max_input_bytes.expect("checked above");
         diagnostics.resource_limit(
             "MS1101",
-            format!(
-                "syntax input is {} bytes; limit is {maximum} bytes",
-                source.len()
-            ),
+            format!("syntax input exceeds the limit of {maximum} bytes"),
             Span::new(maximum.min(source.len()), source.len()),
         );
         return empty_scan(source);
@@ -697,6 +694,26 @@ mod tests {
                 .iter()
                 .any(|diagnostic| diagnostic.code.as_str() == "MS1003")
         );
+    }
+
+    #[test]
+    fn input_limit_diagnostic_does_not_claim_an_unknown_full_source_size() {
+        let source = b"#!marksheet 0.1\n";
+        let mut diagnostics = DiagnosticCollector::new(None);
+        let limits = SyntaxLimits {
+            max_input_bytes: Some(source.len() - 1),
+            ..SyntaxLimits::unbounded()
+        };
+
+        let _ = scan(source, &limits, &mut diagnostics);
+        let diagnostics = diagnostics.into_diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code.as_str(), "MS1101");
+        assert_eq!(
+            diagnostics[0].message,
+            "syntax input exceeds the limit of 15 bytes"
+        );
+        assert!(!diagnostics[0].message.contains("16 bytes"));
     }
 
     #[test]

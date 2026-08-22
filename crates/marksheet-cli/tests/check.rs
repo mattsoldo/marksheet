@@ -68,6 +68,31 @@ fn check_json_includes_stable_codes_and_positions() {
 }
 
 #[test]
+fn check_json_reports_oversized_source_as_a_parser_diagnostic() {
+    let temporary = TempFile::oversized("oversized-check.ms");
+    let output = marksheet()
+        .args(["check", "--format", "json"])
+        .arg(temporary.path())
+        .output()
+        .expect("CLI executes");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("JSON diagnostics are valid");
+    assert_eq!(output["status"], "invalid");
+    assert_eq!(output["diagnostics"][0]["code"], "MS1101");
+    assert_eq!(
+        output["diagnostics"][0]["message"],
+        "syntax input exceeds the limit of 67108864 bytes"
+    );
+}
+
+#[test]
 fn check_reports_io_failures_with_exit_code_two() {
     let missing = unique_path("missing.ms");
     let output = marksheet()
@@ -315,6 +340,30 @@ fn fmt_refuses_symbolic_links_without_touching_the_target() {
     drop(link_cleanup);
 }
 
+#[test]
+fn fmt_refuses_oversized_source_without_rewriting_it() {
+    let temporary = TempFile::oversized("oversized-format.ms");
+    let before = fs::metadata(temporary.path())
+        .expect("source metadata")
+        .len();
+
+    let output = marksheet()
+        .arg("fmt")
+        .arg(temporary.path())
+        .output()
+        .expect("CLI executes");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("error[MS1101]"));
+    assert_eq!(
+        fs::metadata(temporary.path())
+            .expect("source remains present")
+            .len(),
+        before
+    );
+}
+
 fn marksheet() -> Command {
     Command::new(env!("CARGO_BIN_EXE_marksheet"))
 }
@@ -348,6 +397,23 @@ impl TempFile {
 
     fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn oversized(name: &str) -> Self {
+        let path = unique_path(name);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create oversized source");
+        let length = marksheet_syntax::SyntaxLimits::default()
+            .max_input_bytes
+            .expect("finite CLI source limit")
+            .checked_add(1)
+            .expect("test source length fits usize");
+        file.set_len(length as u64)
+            .expect("create oversized source contents");
+        Self { path }
     }
 }
 

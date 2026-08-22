@@ -247,6 +247,20 @@ fn calc_rejects_syntax_errors_and_missing_selectors_without_stdout() {
     assert!(missing_sheet.stdout.is_empty());
 }
 
+#[test]
+fn calc_rejects_oversized_source_without_stdout() {
+    let workbook = TempFile::oversized("oversized-calc.ms");
+    let output = marksheet()
+        .args(["calc", "--sheet", "s", "--range", "A1"])
+        .arg(workbook.path())
+        .output()
+        .expect("CLI executes");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(text(&output.stderr).contains("error[MS1101]"));
+}
+
 fn marksheet() -> Command {
     Command::new(env!("CARGO_BIN_EXE_marksheet"))
 }
@@ -282,6 +296,23 @@ impl TempFile {
 
     fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn oversized(name: &str) -> Self {
+        let path = unique_path(name);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create oversized source");
+        let length = marksheet_syntax::SyntaxLimits::default()
+            .max_input_bytes
+            .expect("finite CLI source limit")
+            .checked_add(1)
+            .expect("test source length fits usize");
+        file.set_len(length as u64)
+            .expect("create oversized source contents");
+        Self { path }
     }
 }
 

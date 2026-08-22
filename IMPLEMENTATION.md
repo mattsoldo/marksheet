@@ -205,9 +205,12 @@ parser-limited conversion is `MS4101` rather than the generic `MS4105` source
 rejection.
 
 These CLI limits are fixed defaults in Draft 0.1; there is no bypass or tuning
-flag. Bounded reads for every non-automation CLI path, finite-limit adoption by
-the Wasm surface, and reusable edit-transaction parse limits remain follow-on
-work. The legacy syntax-library wrappers remain unbounded as documented above.
+flag. The direct CLI Marksheet commands also admit regular files through a
+bounded max-plus-one-byte prefix before this gateway, so oversized inputs
+produce the same structured parser diagnostic without retaining the full
+source. Finite-limit adoption by the Wasm surface and reusable edit-transaction
+parse limits remain follow-on work. The legacy syntax-library wrappers remain
+unbounded as documented above.
 
 ## 6. Workbook intermediate representation
 
