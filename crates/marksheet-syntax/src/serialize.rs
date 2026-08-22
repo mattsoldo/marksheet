@@ -547,14 +547,13 @@ fn canonical_formula(formula: &FormulaSource) -> Result<String, String> {
 }
 
 fn canonical_extension_payload(payload: &str) -> Result<String, String> {
-    if !payload.is_empty() && !payload.ends_with(['\n', '\r']) {
+    if !payload.is_empty() && !payload.ends_with('\n') {
         return Err("non-empty extension payload must end at a physical line boundary".to_owned());
     }
     let mut normalized = String::with_capacity(payload.len());
     let mut characters = payload.chars().peekable();
     while let Some(character) = characters.next() {
-        if character == '\r' {
-            characters.next_if_eq(&'\n');
+        if character == '\r' && characters.next_if_eq(&'\n').is_some() {
             normalized.push('\n');
         } else {
             normalized.push(character);
@@ -727,6 +726,37 @@ mod tests {
         Coordinate::new(column, row).expect("valid test coordinate")
     }
 
+    fn workbook_with_extension_payload(payload: &str) -> Workbook {
+        let extension_id = ExtensionId::parse("opaque@1").unwrap();
+        Workbook {
+            extensions: vec![ExtensionDeclaration {
+                capability: extension_id.clone(),
+                required: false,
+                origin: None,
+            }],
+            extension_instances: vec![Extension {
+                capability: extension_id,
+                name: "mixed-newlines".to_owned(),
+                payload: payload.to_owned(),
+                origin: None,
+                payload_origin: None,
+            }],
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![SheetItem::Block(
+                    Block::new(
+                        coordinate(1, 1),
+                        vec![vec![cell(Value::Text("value".to_owned()))]],
+                    )
+                    .unwrap(),
+                )],
+                origin: None,
+            }],
+            ..Workbook::default()
+        }
+    }
+
     #[test]
     fn valid_conformance_fixtures_round_trip_from_semantic_ir() {
         for source in [
@@ -757,6 +787,34 @@ mod tests {
             assert!(!once.ends_with(b"\n\n"));
             assert!(!once.windows(2).any(|window| window == b"\r\n"));
         }
+    }
+
+    #[test]
+    fn semantic_extension_payload_normalizes_only_crlf() {
+        let workbook = workbook_with_extension_payload("crlf\r\nlone\rbyte\n");
+
+        let source = serialize_workbook(&workbook).expect("semantic workbook serializes");
+
+        assert!(
+            source
+                .windows(b"crlf\nlone\rbyte\n@end\n".len())
+                .any(|window| window == b"crlf\nlone\rbyte\n@end\n")
+        );
+        assert!(!source.windows(2).any(|window| window == b"\r\n"));
+    }
+
+    #[test]
+    fn semantic_extension_payload_rejects_trailing_lone_cr() {
+        let workbook = workbook_with_extension_payload("not-a-boundary\r");
+
+        let diagnostics = serialize_workbook(&workbook).unwrap_err();
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code.as_str(), "MS1101");
+        assert_eq!(
+            diagnostics[0].message,
+            "non-empty extension payload must end at a physical line boundary"
+        );
     }
 
     #[test]
