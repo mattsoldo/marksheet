@@ -753,10 +753,20 @@ Draft 0.1 style properties are:
 | `valign` | `top`, `middle`, `bottom` |
 | `number` | `general`, `integer`, `decimal`, `percent`, `currency`, `date`, `datetime` |
 | `decimals` | Integer from 0 through 15 |
-| `currency` | Three-letter ISO 4217 code string |
+| `currency` | Uppercase alpha-3 assignment from the frozen ISO 4217 policy below |
 
 `decimals` is meaningful with `decimal`, `percent`, and `currency`. `currency`
 is required when `number=currency`.
+
+For Draft 0.1, a currency string MUST be one of the 307 alpha-3 assignments in
+the union of SIX ISO 4217 [List One](https://www.six-group.com/dam/download/financial-information/data-center/iso-currrency/lists/list-one.xml)
+and [List Three](https://www.six-group.com/dam/download/financial-information/data-center/iso-currrency/lists/list-three.xml)
+published on 2026-01-01. The frozen union includes current, historical or
+withdrawn, fund, metal, and special-purpose assignments, including `BGN`,
+`XCG`, `ZWG`, `XTS`, and `XXX`. It does not accept unofficial market
+conventions such as `CNH`, arbitrary placeholders such as `ZZZ`, or a
+non-uppercase spelling. Implementations MUST vendor this fixed set or an
+equivalent snapshot; style validation MUST NOT perform a network lookup.
 
 A style is applied within the current sheet:
 

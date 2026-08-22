@@ -10,6 +10,7 @@ from pathlib import Path
 
 from generate_projections import AVAILABLE_EXTENSIONS, MANIFEST, discover_sources, projection_name
 from marksheet_projection import (
+    ISO_4217_CURRENCY_CODES,
     MAX_CSV_FIELD_BYTES,
     MAX_CSV_FIELDS_PER_ROW,
     MAX_CSV_ROWS,
@@ -18,6 +19,7 @@ from marksheet_projection import (
     MAX_PHYSICAL_LINES,
     MAX_TOKEN_BYTES,
     dump_projection,
+    is_iso_4217_currency_code,
     project_bytes,
 )
 
@@ -30,6 +32,13 @@ def codes(projection: dict) -> list[str]:
 
 
 class ExistingCorpusTests(unittest.TestCase):
+    def test_iso_4217_currency_policy_loads_the_shared_snapshot(self) -> None:
+        self.assertEqual(len(ISO_4217_CURRENCY_CODES), 307)
+        for code in ("USD", "BGN", "XCG", "ZWG", "XTS", "XXX"):
+            self.assertTrue(is_iso_4217_currency_code(code), code)
+        for code in ("CNH", "ZZZ", "usd", "US", "USDD", "US1"):
+            self.assertFalse(is_iso_4217_currency_code(code), code)
+
     def test_valid_fixtures_have_no_errors_and_expected_warnings(self) -> None:
         for fixture in sorted((ROOT / "tests" / "conformance" / "valid").glob("*.ms")):
             with self.subTest(fixture=fixture.name):

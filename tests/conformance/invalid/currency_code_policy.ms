@@ -1,0 +1,12 @@
+#!marksheet 0.1
+@style usd number=currency currency="USD"
+@style historical number=currency currency="BGN"
+@style fund number=currency currency="XCG"
+@style gold number=currency currency="ZWG"
+@style testing number=currency currency="XTS"
+@style no_currency number=currency currency="XXX"
+@style cnh currency="CNH"
+@style zzz currency="ZZZ"
+@style lowercase currency="usd"
+@style bad_length currency="US"
+@sheet main "Main"

@@ -8,7 +8,7 @@ use marksheet_model::{
     ExtensionDeclaration, ExtensionId, Fill, FillTarget, FormulaSource, HorizontalAlignment, Name,
     NameId, NameTarget, NumberFormat, Origin, Range, RowGeometry, RowRange, Sheet, SheetCoordinate,
     SheetId, SheetItem, SheetRange, Style, StyleId, StyleProperties, Table, TableId, TableRegion,
-    Value, VerticalAlignment, Workbook,
+    Value, VerticalAlignment, Workbook, is_iso_4217_currency_code,
 };
 
 use crate::cst::{CsvBlock, CsvKind, Directive, ExtensionBlock, Node, Span};
@@ -552,7 +552,7 @@ impl Lowerer<'_, '_> {
         if style.number == Some(NumberFormat::Currency) && style.currency.is_none() {
             self.diagnostics.push(error(
                 "MS2201",
-                "currency number styles require currency=\"XXX\"",
+                "currency number styles require a valid ISO 4217 currency code, such as currency=\"USD\"",
                 directive.line.content,
             ));
         }
@@ -1497,7 +1497,7 @@ fn assign_currency(property: &Property, target: &mut Option<String>) -> bool {
     let PropertyValue::String(value) = &property.value else {
         return false;
     };
-    if value.len() == 3 && value.bytes().all(|byte| byte.is_ascii_uppercase()) {
+    if is_iso_4217_currency_code(value) {
         *target = Some(value.clone());
         true
     } else {

@@ -11,6 +11,7 @@ use marksheet_model::{
     Fill, FillTarget, FormulaSource, HorizontalAlignment, Name, NameId, NameTarget, NumberFormat,
     Range, RowGeometry, RowRange, Sheet, SheetCoordinate, SheetId, SheetItem, SheetRange, Style,
     StyleId, StyleProperties, Table, TableId, Value, VerticalAlignment, Workbook,
+    is_iso_4217_currency_code,
 };
 use quick_xml::{
     Reader,
@@ -108,37 +109,6 @@ const STRICT_OFFICE_RELATIONSHIPS_NS: &[u8] =
 const MARKUP_COMPATIBILITY_NS: &[u8] =
     b"http://schemas.openxmlformats.org/markup-compatibility/2006";
 const XML_NS: &[u8] = b"http://www.w3.org/XML/1998/namespace";
-/// ISO 4217 alpha-3 assignments accepted from a literal `[$XXX]` currency
-/// section. This is a static union of SIX List One and List Three, published
-/// 2026-01-01, including current and historical assignments, so conversion
-/// remains hermetic and does not guess from a symbol or locale.
-const ISO_4217_CODES: &[&str] = &[
-    "ADP", "AED", "AFA", "AFN", "ALK", "ALL", "AMD", "ANG", "AOA", "AOK", "AON", "AOR", "ARA",
-    "ARP", "ARS", "ARY", "ATS", "AUD", "AWG", "AYM", "AZM", "AZN", "BAD", "BAM", "BBD", "BDT",
-    "BEC", "BEF", "BEL", "BGJ", "BGK", "BGL", "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BOP",
-    "BOV", "BRB", "BRC", "BRE", "BRL", "BRN", "BRR", "BSD", "BTN", "BUK", "BWP", "BYB", "BYN",
-    "BYR", "BZD", "CAD", "CDF", "CHC", "CHE", "CHF", "CHW", "CLF", "CLP", "CNY", "COP", "COU",
-    "CRC", "CSD", "CSJ", "CSK", "CUC", "CUP", "CVE", "CYP", "CZK", "DDM", "DEM", "DJF", "DKK",
-    "DOP", "DZD", "ECS", "ECV", "EEK", "EGP", "ERN", "ESA", "ESB", "ESP", "ETB", "EUR", "FIM",
-    "FJD", "FKP", "FRF", "GBP", "GEK", "GEL", "GHC", "GHP", "GHS", "GIP", "GMD", "GNE", "GNF",
-    "GNS", "GQE", "GRD", "GTQ", "GWE", "GWP", "GYD", "HKD", "HNL", "HRD", "HRK", "HTG", "HUF",
-    "IDR", "IEP", "ILP", "ILR", "ILS", "INR", "IQD", "IRR", "ISJ", "ISK", "ITL", "JMD", "JOD",
-    "JPY", "KES", "KGS", "KHR", "KMF", "KPW", "KRW", "KWD", "KYD", "KZT", "LAJ", "LAK", "LBP",
-    "LKR", "LRD", "LSL", "LSM", "LTL", "LTT", "LUC", "LUF", "LUL", "LVL", "LVR", "LYD", "MAD",
-    "MDL", "MGA", "MGF", "MKD", "MLF", "MMK", "MNT", "MOP", "MRO", "MRU", "MTL", "MTP", "MUR",
-    "MVQ", "MVR", "MWK", "MXN", "MXP", "MXV", "MYR", "MZE", "MZM", "MZN", "NAD", "NGN", "NIC",
-    "NIO", "NLG", "NOK", "NPR", "NZD", "OMR", "PAB", "PEH", "PEI", "PEN", "PES", "PGK", "PHP",
-    "PKR", "PLN", "PLZ", "PTE", "PYG", "QAR", "RHD", "ROK", "ROL", "RON", "RSD", "RUB", "RUR",
-    "RWF", "SAR", "SBD", "SCR", "SDD", "SDG", "SDP", "SEK", "SGD", "SHP", "SIT", "SKK", "SLE",
-    "SLL", "SOS", "SRD", "SRG", "SSP", "STD", "STN", "SUR", "SVC", "SYP", "SZL", "THB", "TJR",
-    "TJS", "TMM", "TMT", "TND", "TOP", "TPE", "TRL", "TRY", "TTD", "TWD", "TZS", "UAH", "UAK",
-    "UGS", "UGW", "UGX", "USD", "USN", "USS", "UYI", "UYN", "UYP", "UYU", "UYW", "UZS", "VEB",
-    "VED", "VEF", "VES", "VNC", "VND", "VUV", "WST", "XAD", "XAF", "XAG", "XAU", "XBA", "XBB",
-    "XBC", "XBD", "XCD", "XCG", "XDR", "XEU", "XFO", "XFU", "XOF", "XPD", "XPF", "XPT", "XRE",
-    "XSU", "XTS", "XUA", "XXX", "YDD", "YER", "YUD", "YUM", "YUN", "ZAL", "ZAR", "ZMK", "ZMW",
-    "ZRN", "ZRZ", "ZWC", "ZWD", "ZWG", "ZWL", "ZWN", "ZWR",
-];
-
 /// The largest `decimals` a Draft 0.1 `@style` accepts.
 const MAX_STYLE_DECIMALS: usize = 15;
 
@@ -2059,7 +2029,7 @@ fn iso_4217_code(token: &str) -> Option<String> {
         return None;
     }
     let upper = token.to_ascii_uppercase();
-    ISO_4217_CODES.contains(&upper.as_str()).then_some(upper)
+    is_iso_4217_currency_code(&upper).then_some(upper)
 }
 
 fn apply_number_format(
@@ -5113,6 +5083,24 @@ mod tests {
         apply_number_format(&mut style, 210, Some(&"[$ZZZ]0.00".to_owned()), &mut false);
         assert_eq!(style.number, Some(NumberFormat::Decimal));
         assert_eq!(style.currency, None);
+    }
+
+    #[test]
+    fn xlsx_currency_tokens_are_uppercased_then_checked_against_the_shared_snapshot() {
+        for (token, expected) in [
+            ("usd", Some("USD")),
+            ("BGN", Some("BGN")),
+            ("xcg", Some("XCG")),
+            ("ZWG", Some("ZWG")),
+            ("xts", Some("XTS")),
+            ("XXX", Some("XXX")),
+            ("CNH", None),
+            ("ZZZ", None),
+            ("US", None),
+            ("USDD", None),
+        ] {
+            assert_eq!(iso_4217_code(token).as_deref(), expected, "{token}");
+        }
     }
 
     /// Narrowing a format's precision is a real loss and must not be reported

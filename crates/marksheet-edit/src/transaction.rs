@@ -15,7 +15,7 @@ use marksheet_model::{
     ApplyTarget, Block, ByteSpan, Color, ColumnRange, Coordinate, Diagnostic, Fill, FillTarget,
     HorizontalAlignment, NameId, NameTarget, NumberFormat, Range, RowRange, SheetId, SheetItem,
     Style, StyleId, StyleProperties, Table, TableId, TableRegion, Value, VerticalAlignment,
-    Workbook,
+    Workbook, is_iso_4217_currency_code,
 };
 use marksheet_syntax::{ParseOptions, ParsedDocument, SourceMap, parse_with_options};
 use serde::{Deserialize, Serialize};
@@ -1290,7 +1290,7 @@ fn validate_style_properties(properties: &StyleProperties, index: usize) -> Resu
         ));
     }
     if let Some(currency) = &properties.currency {
-        if currency.len() != 3 || !currency.bytes().all(|byte| byte.is_ascii_uppercase()) {
+        if !is_iso_4217_currency_code(currency) {
             return Err(operation_error(
                 index,
                 EditErrorKind::InvalidStyle,
@@ -3536,6 +3536,49 @@ mod tests {
         .execute(source)
         .unwrap_err();
         assert_eq!(invalid.kind, EditErrorKind::InvalidStyle);
+    }
+
+    #[test]
+    fn define_style_requires_codes_from_the_frozen_iso_4217_snapshot() {
+        let source = b"#!marksheet 0.1\n@sheet data \"Data\"\n";
+        for (index, currency) in ["USD", "BGN", "XCG", "ZWG", "XTS", "XXX"]
+            .into_iter()
+            .enumerate()
+        {
+            let result = execute_one(
+                source,
+                EditOperation::DefineStyle {
+                    style: style_id(&format!("style{index}")),
+                    properties: StyleProperties {
+                        number: Some(NumberFormat::Currency),
+                        currency: Some(currency.to_owned()),
+                        ..StyleProperties::default()
+                    },
+                },
+            );
+            assert!(
+                String::from_utf8_lossy(&result.source)
+                    .contains(&format!("currency=\"{currency}\"")),
+                "did not preserve {currency}"
+            );
+        }
+
+        for currency in ["CNH", "ZZZ", "usd", "US", "USDD"] {
+            let error = EditTransaction::single(EditOperation::DefineStyle {
+                style: style_id("invalid_currency"),
+                properties: StyleProperties {
+                    currency: Some(currency.to_owned()),
+                    ..StyleProperties::default()
+                },
+            })
+            .execute(source)
+            .unwrap_err();
+            assert_eq!(
+                error.kind,
+                EditErrorKind::InvalidStyle,
+                "accepted {currency}"
+            );
+        }
     }
 
     #[test]

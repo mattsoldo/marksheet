@@ -1,0 +1,301 @@
+{
+  "completeness": {
+    "calculation_complete": true,
+    "rendering_complete": true
+  },
+  "diagnostics": [
+    {
+      "code": "MS2201",
+      "severity": "error",
+      "span": [
+        289,
+        314
+      ]
+    },
+    {
+      "code": "MS2201",
+      "severity": "error",
+      "span": [
+        315,
+        340
+      ]
+    },
+    {
+      "code": "MS2201",
+      "severity": "error",
+      "span": [
+        341,
+        372
+      ]
+    },
+    {
+      "code": "MS2201",
+      "severity": "error",
+      "span": [
+        373,
+        404
+      ]
+    }
+  ],
+  "schema": "marksheet.conformance-projection@1",
+  "source": {
+    "byte_length": 424,
+    "physical_lines": [
+      {
+        "content_span": [
+          0,
+          15
+        ],
+        "ending": "lf",
+        "span": [
+          0,
+          16
+        ]
+      },
+      {
+        "content_span": [
+          16,
+          57
+        ],
+        "ending": "lf",
+        "span": [
+          16,
+          58
+        ]
+      },
+      {
+        "content_span": [
+          58,
+          106
+        ],
+        "ending": "lf",
+        "span": [
+          58,
+          107
+        ]
+      },
+      {
+        "content_span": [
+          107,
+          149
+        ],
+        "ending": "lf",
+        "span": [
+          107,
+          150
+        ]
+      },
+      {
+        "content_span": [
+          150,
+          192
+        ],
+        "ending": "lf",
+        "span": [
+          150,
+          193
+        ]
+      },
+      {
+        "content_span": [
+          193,
+          238
+        ],
+        "ending": "lf",
+        "span": [
+          193,
+          239
+        ]
+      },
+      {
+        "content_span": [
+          239,
+          288
+        ],
+        "ending": "lf",
+        "span": [
+          239,
+          289
+        ]
+      },
+      {
+        "content_span": [
+          289,
+          314
+        ],
+        "ending": "lf",
+        "span": [
+          289,
+          315
+        ]
+      },
+      {
+        "content_span": [
+          315,
+          340
+        ],
+        "ending": "lf",
+        "span": [
+          315,
+          341
+        ]
+      },
+      {
+        "content_span": [
+          341,
+          372
+        ],
+        "ending": "lf",
+        "span": [
+          341,
+          373
+        ]
+      },
+      {
+        "content_span": [
+          373,
+          404
+        ],
+        "ending": "lf",
+        "span": [
+          373,
+          405
+        ]
+      },
+      {
+        "content_span": [
+          405,
+          423
+        ],
+        "ending": "lf",
+        "span": [
+          405,
+          424
+        ]
+      }
+    ],
+    "sha256": "eb9a0b1126efd975301c172c9151cd24b553a3dc0be7de0ea28055df3c78e75b"
+  },
+  "workbook": {
+    "book": null,
+    "capabilities": [],
+    "extensions": [],
+    "names": [],
+    "settings": {
+      "formula_profile": "portable-a1@1",
+      "locale": "en-US",
+      "timezone": "UTC"
+    },
+    "sheets": [
+      {
+        "id": "main",
+        "items": [],
+        "label": "Main",
+        "span": [
+          405,
+          423
+        ]
+      }
+    ],
+    "styles": [
+      {
+        "id": "usd",
+        "properties": {
+          "currency": "USD",
+          "number": "currency"
+        },
+        "span": [
+          16,
+          57
+        ]
+      },
+      {
+        "id": "historical",
+        "properties": {
+          "currency": "BGN",
+          "number": "currency"
+        },
+        "span": [
+          58,
+          106
+        ]
+      },
+      {
+        "id": "fund",
+        "properties": {
+          "currency": "XCG",
+          "number": "currency"
+        },
+        "span": [
+          107,
+          149
+        ]
+      },
+      {
+        "id": "gold",
+        "properties": {
+          "currency": "ZWG",
+          "number": "currency"
+        },
+        "span": [
+          150,
+          192
+        ]
+      },
+      {
+        "id": "testing",
+        "properties": {
+          "currency": "XTS",
+          "number": "currency"
+        },
+        "span": [
+          193,
+          238
+        ]
+      },
+      {
+        "id": "no_currency",
+        "properties": {
+          "currency": "XXX",
+          "number": "currency"
+        },
+        "span": [
+          239,
+          288
+        ]
+      },
+      {
+        "id": "cnh",
+        "properties": {},
+        "span": [
+          289,
+          314
+        ]
+      },
+      {
+        "id": "zzz",
+        "properties": {},
+        "span": [
+          315,
+          340
+        ]
+      },
+      {
+        "id": "lowercase",
+        "properties": {},
+        "span": [
+          341,
+          372
+        ]
+      },
+      {
+        "id": "bad_length",
+        "properties": {},
+        "span": [
+          373,
+          404
+        ]
+      }
+    ]
+  }
+}

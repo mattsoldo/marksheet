@@ -568,6 +568,16 @@ The XLSX converter should initially target:
 - core styles; and
 - row and column geometry.
 
+Currency style validation is centralized in `marksheet-model` over a checked-in
+SIX ISO 4217 List One plus List Three snapshot published on 2026-01-01. The
+snapshot contains the exact 307-code Draft 0.1 union, including historical,
+fund, metal, and special-purpose assignments; it is shared with the independent
+Python conformance consumer and is never fetched at runtime. Source parsing and
+edit transactions require an exact uppercase member. When an OOXML currency
+section itself spells an alphabetic code, the XLSX importer uppercases that
+three-letter token before applying the same predicate; it does not promote an
+arbitrary symbol or literal text to a currency code.
+
 Macros, external links, unsupported formula functions, advanced conditional
 formatting, pivots, and charts must appear in the conversion report.
 

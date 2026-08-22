@@ -9,6 +9,24 @@ use std::{fmt, str::FromStr};
 use serde::{Deserialize, Serialize};
 use time::{Date, OffsetDateTime, format_description::well_known::Rfc3339};
 
+const ISO_4217_SNAPSHOT: &str = include_str!("../data/iso-4217-2026-01-01.txt");
+
+/// Returns whether `code` is an uppercase ISO 4217 alpha-3 assignment in the
+/// frozen SIX List One and List Three snapshot dated 2026-01-01.
+///
+/// The accepted set includes current, historical/withdrawn, fund, metal, and
+/// special-purpose assignments. It deliberately does not accept unofficial
+/// market conventions such as `CNH`. The checked-in snapshot keeps this
+/// policy hermetic; this function never performs a network lookup.
+#[must_use]
+pub fn is_iso_4217_currency_code(code: &str) -> bool {
+    code.len() == 3
+        && code.bytes().all(|byte| byte.is_ascii_uppercase())
+        && ISO_4217_SNAPSHOT
+            .lines()
+            .any(|snapshot_code| snapshot_code == code)
+}
+
 /// A half-open byte interval in UTF-8 source text: `[start, end)`.
 #[derive(
     Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
@@ -1535,6 +1553,23 @@ pub struct Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iso_4217_currency_snapshot_has_the_expected_policy_boundaries() {
+        let snapshot_codes = ISO_4217_SNAPSHOT
+            .lines()
+            .filter(|line| line.len() == 3 && line.bytes().all(|byte| byte.is_ascii_uppercase()))
+            .collect::<Vec<_>>();
+        assert_eq!(snapshot_codes.len(), 307);
+        assert!(snapshot_codes.windows(2).all(|pair| pair[0] < pair[1]));
+
+        for code in ["USD", "BGN", "XCG", "ZWG", "XTS", "XXX"] {
+            assert!(is_iso_4217_currency_code(code), "missing {code}");
+        }
+        for code in ["CNH", "ZZZ", "usd", "US", "USDD", "US1"] {
+            assert!(!is_iso_4217_currency_code(code), "accepted {code}");
+        }
+    }
 
     #[test]
     fn default_workbook_has_no_explicit_book_origin() {

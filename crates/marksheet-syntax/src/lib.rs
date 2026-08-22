@@ -650,6 +650,33 @@ mod tests {
     }
 
     #[test]
+    fn currency_styles_require_codes_from_the_frozen_iso_4217_snapshot() {
+        let valid = parse(
+            b"#!marksheet 0.1\n@style usd number=currency currency=\"USD\"\n@style bgn number=currency currency=\"BGN\"\n@style xcg number=currency currency=\"XCG\"\n@style zwg number=currency currency=\"ZWG\"\n@style xts number=currency currency=\"XTS\"\n@style no_currency number=currency currency=\"XXX\"\n@sheet s \"Sheet\"\n",
+        );
+        assert!(!valid.has_errors(), "{:#?}", valid.diagnostics);
+
+        for code in ["CNH", "ZZZ", "usd", "US", "USDD"] {
+            let source = format!(
+                "#!marksheet 0.1\n@style bad number=currency currency=\"{code}\"\n@sheet s \"Sheet\"\n"
+            );
+            let document = parse(source.as_bytes());
+            let codes = document
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(codes, ["MS2201", "MS2201"], "accepted {code}");
+            assert!(
+                document
+                    .workbook
+                    .as_ref()
+                    .is_some_and(|workbook| { workbook.styles[0].properties.currency.is_none() })
+            );
+        }
+    }
+
+    #[test]
     fn boolean_literals_are_reserved_name_identifiers() {
         for reserved in ["true", "false"] {
             let source = format!(

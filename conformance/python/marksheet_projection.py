@@ -59,6 +59,24 @@ SHEET_TARGET = re.compile(
 )
 TABLE_TARGET = re.compile(r"^([a-z][a-z0-9_]*)\[([^\]]+)\]$")
 ERROR_TOKENS = {"#DIV/0!", "#N/A", "#NAME?", "#NUM!", "#REF!", "#VALUE!", "#CIRC!"}
+ISO_4217_SNAPSHOT = (
+    Path(__file__).resolve().parents[2]
+    / "crates"
+    / "marksheet-model"
+    / "data"
+    / "iso-4217-2026-01-01.txt"
+)
+ISO_4217_CURRENCY_CODES = frozenset(
+    line.strip()
+    for line in ISO_4217_SNAPSHOT.read_text(encoding="ascii").splitlines()
+    if re.fullmatch(r"[A-Z]{3}", line.strip()) is not None
+)
+
+
+def is_iso_4217_currency_code(code: str) -> bool:
+    """Return whether the frozen SIX snapshot accepts this source spelling."""
+
+    return code in ISO_4217_CURRENCY_CODES
 
 
 @dataclass(frozen=True)
@@ -669,10 +687,7 @@ class MarksheetProjection:
                 properties.pop("decimals")
                 valid = False
         if "currency" in properties:
-            if not (
-                isinstance(properties["currency"], str)
-                and re.fullmatch(r"[A-Z]{3}", properties["currency"]) is not None
-            ):
+            if not (isinstance(properties["currency"], str) and is_iso_4217_currency_code(properties["currency"])):
                 properties.pop("currency")
                 valid = False
         if properties.get("number") == "currency":

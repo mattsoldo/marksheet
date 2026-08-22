@@ -27,6 +27,11 @@
       "source": "tests/conformance/invalid/bad_property.ms"
     },
     {
+      "id": "tests/conformance/invalid/currency_code_policy",
+      "projection": "currency_code_policy.json",
+      "source": "tests/conformance/invalid/currency_code_policy.ms"
+    },
+    {
       "id": "tests/conformance/invalid/directive_name_suffix",
       "projection": "directive_name_suffix.json",
       "source": "tests/conformance/invalid/directive_name_suffix.ms"
