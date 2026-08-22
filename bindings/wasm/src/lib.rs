@@ -497,9 +497,10 @@ impl WorkbenchSession {
         Ok(self.snapshot())
     }
 
-    /// Returns only authored cells inside the requested viewport. It does not
-    /// allocate a dense used extent; fills, styles, and geometry are projected
-    /// by `marksheet-view` only for the requested coordinates.
+    /// Returns the complete sparse projection inside the requested viewport.
+    /// It does not allocate a dense used extent; authored values, fills,
+    /// calculated values, styles, and geometry are projected only for the
+    /// requested coordinates.
     ///
     /// # Errors
     ///
@@ -519,11 +520,17 @@ impl WorkbenchSession {
         sheet_id: &str,
         range: Range,
     ) -> Result<(ViewVisibleRegion, usize), WorkerError> {
-        validate_area(range, self.limits.max_viewport_cells, "viewport")?;
+        validate_area(
+            range,
+            complete_visible_region_limit(&self.limits),
+            "visible region",
+        )?;
         let sheet = parse_sheet_id(sheet_id)?;
-        let mut request = VisibleRegionRequest::new(sheet, range);
-        // Formula calculation remains a separate worker operation.
-        request.calculate = false;
+        // `marksheet-worker@1` always returns the complete standard
+        // projection. `VisibleRegionRequest::new` therefore keeps its default
+        // of including calculated values; the standalone `calculate` request
+        // remains available for callers that need an explicit calculation.
+        let request = VisibleRegionRequest::new(sheet, range);
         let mut region = self.view.visible_region(&request).map_err(|error| {
             WorkerError::new(
                 WorkerErrorCode::Session,
@@ -1220,13 +1227,22 @@ fn view_limits(session: &SessionLimits) -> ViewLimits {
     calculation.work.max_dirty_cells = bounded_work_limit(session.max_calculation_cells);
     calculation.work.max_evaluated_cells = bounded_work_limit(session.max_calculation_cells);
     ViewLimits {
-        max_viewport_cells: session.max_viewport_cells,
+        max_viewport_cells: complete_visible_region_limit(session),
         max_presented_cells: session.max_presented_cells,
         max_style_regions: session.max_presented_cells,
         max_style_layers_per_cell: 1_000,
         max_style_applications: 1_024,
         calculation,
     }
+}
+
+/// The `marksheet-worker@1` visible-region response always includes
+/// calculation, so it may not admit a rectangle larger than either operation's
+/// independently configured budget.
+fn complete_visible_region_limit(session: &SessionLimits) -> u64 {
+    session
+        .max_viewport_cells
+        .min(session.max_calculation_cells)
 }
 
 fn bounded_work_limit(cells: u64) -> usize {
@@ -1947,6 +1963,217 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn visible_region_json_response_includes_authored_and_calculated_layers() {
+        let source = include_bytes!("../../../tests/view/layers_geometry.ms");
+        let mut runtime = WorkerRuntime::new(SessionLimits::default());
+
+        let opened: serde_json::Value = serde_json::from_str(
+            &runtime.dispatch_json(
+                &serde_json::json!({
+                    "protocol": PROTOCOL_VERSION,
+                    "request_id": "open-layers",
+                    "revision": 0,
+                    "request": { "kind": "open", "source": source.to_vec() },
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(opened["protocol"], PROTOCOL_VERSION);
+        assert_eq!(opened["request_id"], "open-layers");
+        assert_eq!(opened["revision"], 1);
+        assert_eq!(opened["response"]["kind"], "opened");
+
+        let visible: serde_json::Value = serde_json::from_str(
+            &runtime.dispatch_json(
+                &serde_json::json!({
+                    "protocol": PROTOCOL_VERSION,
+                    "request_id": "visible-layers",
+                    "revision": 1,
+                    "request": {
+                        "kind": "visible_region",
+                        "sheet": "view",
+                        "range": {
+                            "start": { "column": 1, "row": 1 },
+                            "end": { "column": 3, "row": 2 },
+                        },
+                    },
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(visible["protocol"], PROTOCOL_VERSION);
+        assert_eq!(visible["request_id"], "visible-layers");
+        assert_eq!(visible["revision"], 1);
+        assert_eq!(visible["response"]["kind"], "visible_region");
+
+        let cells = visible["response"]["region"]["cells"]
+            .as_array()
+            .expect("visible-region response cells");
+        let cell = |column: u64, row: u64| {
+            cells
+                .iter()
+                .find(|cell| {
+                    cell["coordinate"]["column"].as_u64() == Some(column)
+                        && cell["coordinate"]["row"].as_u64() == Some(row)
+                })
+                .unwrap_or_else(|| panic!("missing visible cell {column}:{row}"))
+        };
+
+        let b2 = cell(2, 2);
+        assert_eq!(b2["source"]["Authored"]["value"]["kind"], "formula");
+        assert_eq!(b2["source"]["Authored"]["value"]["value"], "=A2*3");
+        assert_eq!(b2["calculated"]["kind"], "number");
+        assert_eq!(b2["calculated"]["value"].as_f64(), Some(6.0));
+
+        let c2 = cell(3, 2);
+        assert_eq!(c2["source"]["VirtualFill"]["formula"], "=B2*2");
+        assert_eq!(c2["calculated"]["kind"], "number");
+        assert_eq!(c2["calculated"]["value"].as_f64(), Some(12.0));
+    }
+
+    #[test]
+    fn visible_region_uses_the_calculation_cap_without_mutating_the_session() {
+        let limits = SessionLimits {
+            max_viewport_cells: 4,
+            max_calculation_cells: 3,
+            ..SessionLimits::default()
+        };
+        assert_eq!(view_limits(&limits).max_viewport_cells, 3);
+        let mut runtime = WorkerRuntime::new(limits);
+        let opened = runtime.dispatch(envelope(
+            0,
+            WorkerRequest::Open {
+                source: SOURCE.to_vec(),
+            },
+        ));
+        assert_eq!(opened.revision, 1);
+
+        let limited = runtime.dispatch(envelope(
+            1,
+            WorkerRequest::VisibleRegion {
+                sheet: "budget".to_owned(),
+                range: Range::parse("A1:D1").unwrap(),
+            },
+        ));
+        assert_eq!(limited.revision, 1);
+        assert!(matches!(
+            limited.response,
+            WorkerResponse::Error {
+                error: WorkerError {
+                    code: WorkerErrorCode::Limit,
+                    ref message,
+                    ..
+                }
+            } if message.contains("visible region")
+        ));
+
+        let snapshot = runtime.dispatch(envelope(1, WorkerRequest::WorkbookSnapshot));
+        assert_eq!(snapshot.revision, 1);
+        assert!(matches!(snapshot.response, WorkerResponse::Snapshot { .. }));
+    }
+
+    #[test]
+    fn calculation_preparation_limit_keeps_visible_region_explicitly_incomplete() {
+        let mut source =
+            String::from("#!marksheet 0.1\n@sheet chain \"Chain\"\n@block A1 csv\n1\n");
+        for row in 2..=12 {
+            source.push_str("=A");
+            source.push_str(&(row - 1).to_string());
+            source.push_str("+1\n");
+        }
+        source.push_str("@end\n");
+        let source = source.into_bytes();
+        let limits = SessionLimits {
+            max_viewport_cells: 1,
+            max_calculation_cells: 1,
+            ..SessionLimits::default()
+        };
+        let mut runtime = WorkerRuntime::new(limits);
+
+        let opened = runtime.dispatch(envelope(
+            0,
+            WorkerRequest::Open {
+                source: source.clone(),
+            },
+        ));
+        assert_eq!(opened.revision, 1);
+        let WorkerResponse::Opened { snapshot } = opened.response else {
+            panic!("expected opened response");
+        };
+        assert!(!snapshot.extension_support.calculation_complete);
+        assert!(
+            snapshot
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_str() == "MS2901")
+        );
+
+        let visible = runtime.dispatch(envelope(
+            1,
+            WorkerRequest::VisibleRegion {
+                sheet: "chain".to_owned(),
+                range: Range::parse("A12").unwrap(),
+            },
+        ));
+        assert_eq!(visible.revision, 1);
+        let WorkerResponse::VisibleRegion { region, .. } = visible.response else {
+            panic!("expected visible-region response");
+        };
+        assert!(!region.completeness.calculation_complete);
+        assert!(region.completeness.rendering_complete);
+        assert!(matches!(
+            region.cells.first(),
+            Some(marksheet_view::PresentedCell {
+                source: marksheet_view::CellSource::Authored {
+                    value: Value::Formula(formula),
+                    ..
+                },
+                calculated: None,
+                ..
+            }) if formula.as_str() == "=A11+1"
+        ));
+        assert!(
+            region
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_str() == "MS2901")
+        );
+
+        let calculation = runtime.dispatch(envelope(
+            1,
+            WorkerRequest::Calculate {
+                sheet: "chain".to_owned(),
+                range: Range::parse("A12").unwrap(),
+            },
+        ));
+        assert_eq!(calculation.revision, 1);
+        assert!(matches!(
+            calculation.response,
+            WorkerResponse::Error {
+                error: WorkerError {
+                    code: WorkerErrorCode::Calculation,
+                    ..
+                }
+            }
+        ));
+
+        let source_reply = runtime.dispatch(envelope(1, WorkerRequest::SourceBytes));
+        assert_eq!(source_reply.revision, 1);
+        assert!(matches!(
+            source_reply.response,
+            WorkerResponse::SourceBytes { source: returned } if returned == source
+        ));
+        let snapshot = runtime.dispatch(envelope(1, WorkerRequest::WorkbookSnapshot));
+        assert_eq!(snapshot.revision, 1);
+        let WorkerResponse::Snapshot { snapshot } = snapshot.response else {
+            panic!("expected snapshot response");
+        };
+        assert!(!snapshot.extension_support.calculation_complete);
     }
 
     #[test]

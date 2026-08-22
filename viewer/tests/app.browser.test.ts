@@ -39,11 +39,6 @@ function diagnostic(code: string, message: string, start = 0): Diagnostic {
   };
 }
 
-const emptyStats = {
-  dirty_cells: [], evaluated_cells: [], dirty_cell_count: 0, evaluated_cell_count: 0,
-  evaluation_steps: 0, range_cells: 0, text_bytes: 0,
-};
-
 function response(payload: WorkerResponseEnvelope["response"], revision = 1): WorkerResponseEnvelope {
   return { protocol: "marksheet-worker@1", request_id: crypto.randomUUID(), revision, response: payload };
 }
@@ -108,7 +103,7 @@ function region(
   range: A1Range,
   completeness: ViewCompleteness = { calculation_complete: true, rendering_complete: true },
   cellValue: AuthoredValue = { kind: "formula", value: "=1+1" },
-  calculated: ScalarValue = { kind: "number", value: 2 },
+  calculated: ScalarValue | null = { kind: "number", value: 2 },
 ): VisibleRegion {
   return {
     sheet: {
@@ -143,20 +138,18 @@ class MockAdapter implements WorkbenchAdapter {
   currentRevision = 0;
   lastAcceptedSource: Uint8Array | undefined;
   source: Uint8Array<ArrayBufferLike> = encoder.encode("@marksheet 0.1\n@sheet inputs \"Inputs\"\n1\n");
-  calculationMakesViewOnly = false;
-  calculationError: unknown;
-  calculated = false;
   diagnostics: Diagnostic[] = [];
   diagnosticsOmitted = 0;
   regionDiagnosticsOmitted = 0;
-  calculationDiagnosticsOmitted = 0;
+  regionDiagnostics: Diagnostic[] = [];
+  visibleRegionError: unknown;
   editable = true;
   extensionState = completeExtensions();
   regionCompleteness: ViewCompleteness = { calculation_complete: true, rendering_complete: true };
   sheets = defaultSheets;
   styleRegions: StyledRegion[] = [];
   cellValue: AuthoredValue = { kind: "formula", value: "=1+1" };
-  cellCalculated: ScalarValue = { kind: "number", value: 2 };
+  cellCalculated: ScalarValue | null = { kind: "number", value: 2 };
   edit = vi.fn(async (_transaction: EditTransaction) => {
     this.currentRevision += 1;
     this.source = encoder.encode("@marksheet 0.1\n@sheet inputs \"Inputs\"\n2\n");
@@ -180,7 +173,6 @@ class MockAdapter implements WorkbenchAdapter {
     this.currentRevision = repeated ? this.currentRevision + 1 : 1;
     this.source = source.slice();
     this.lastAcceptedSource = source.slice();
-    this.calculated = false;
     this.sheets = new TextDecoder().decode(source) === "second"
       ? [{ id: "other", label: "Other", authored_cell_count: 0, table_count: 0 }]
       : defaultSheets;
@@ -215,13 +207,12 @@ class MockAdapter implements WorkbenchAdapter {
   }
 
   async snapshot() {
-    const viewOnly = this.calculationMakesViewOnly && this.calculated;
     return response({
       kind: "snapshot",
       snapshot: snapshot(
         this.currentRevision,
-        this.editable && !viewOnly,
-        viewOnly ? [diagnostic("MS2303", "formula cycle")] : this.diagnostics,
+        this.editable,
+        this.diagnostics,
         this.sheets,
         this.diagnosticsOmitted,
         this.extensionState,
@@ -229,34 +220,22 @@ class MockAdapter implements WorkbenchAdapter {
     }, this.currentRevision);
   }
 
-  async visibleRegion(sheet: string, range: A1Range) {
+  visibleRegion = vi.fn(async (sheet: string, range: A1Range) => {
+    if (this.visibleRegionError) throw this.visibleRegionError;
     const visible = region(sheet, range, this.regionCompleteness, this.cellValue, this.cellCalculated);
     visible.style_regions = this.styleRegions;
+    visible.diagnostics = this.regionDiagnostics;
     const payload = {
       kind: "visible_region" as const,
       region: visible,
       diagnostics_omitted: this.regionDiagnosticsOmitted,
     };
     return response(payload, this.currentRevision);
-  }
+  });
 
-  async calculate(_sheet: string, _range: A1Range) {
-    if (this.calculationError) throw this.calculationError;
-    this.calculated = true;
-    return response({
-      kind: "calculation",
-      calculation: {
-        cells: [{
-          cell: { sheet: _sheet, coordinate: { column: 1, row: 1 } },
-          value: { kind: "number", value: 2 },
-        }],
-        diagnostics: [],
-        revision: this.currentRevision,
-        stats: emptyStats,
-      },
-      diagnostics_omitted: this.calculationDiagnosticsOmitted,
-    }, this.currentRevision);
-  }
+  calculate = vi.fn(async (_sheet: string, _range: A1Range) => {
+    throw new Error("visible-region refresh must not request standalone calculation");
+  });
 
   async sourceBytes() {
     return response({ kind: "source_bytes", source: [...this.source] }, this.currentRevision);
@@ -270,7 +249,8 @@ describe("viewer browser shell", () => {
   it("keeps source-order tabs and realizes only the bounded viewport", async () => {
     const root = document.createElement("main");
     document.body.append(root);
-    const app = new ViewerApp(root, new MockAdapter());
+    const adapter = new MockAdapter();
+    const app = new ViewerApp(root, adapter);
 
     await app.openSource(encoder.encode("fixture"), "fixture.ms");
 
@@ -278,6 +258,23 @@ describe("viewer browser shell", () => {
     expect(root.querySelectorAll(".grid-cell")).toHaveLength(648);
     expect(root.querySelector<HTMLElement>("[data-coordinate='1:1']")?.textContent).toBe("2");
     expect((root.querySelector("#formula-input") as HTMLInputElement).value).toBe("=1+1");
+    expect(adapter.calculate).not.toHaveBeenCalled();
+    app.dispose();
+    root.remove();
+  });
+
+  it("renders calculated values from visible-region without standalone calculation", async () => {
+    const root = document.createElement("main");
+    document.body.append(root);
+    const adapter = new MockAdapter();
+    adapter.cellCalculated = { kind: "number", value: 17 };
+    const app = new ViewerApp(root, adapter);
+
+    await app.openSource(encoder.encode("fixture"), "projection.ms");
+
+    expect(root.querySelector<HTMLElement>("[data-coordinate='1:1']")?.textContent).toBe("17");
+    expect(adapter.visibleRegion).toHaveBeenCalledTimes(1);
+    expect(adapter.calculate).not.toHaveBeenCalled();
     app.dispose();
     root.remove();
   });
@@ -365,17 +362,15 @@ describe("viewer browser shell", () => {
     adapter.diagnostics = [diagnostic("MS1000", "first"), diagnostic("MS1001", "second", 2)];
     adapter.diagnosticsOmitted = 17;
     adapter.regionDiagnosticsOmitted = 19;
-    adapter.calculationDiagnosticsOmitted = 23;
     const app = new ViewerApp(root, adapter);
 
     await app.openSource(encoder.encode("fixture"), "truncated.ms");
 
     expect(root.querySelector("#diagnostic-count")?.textContent)
-      .toBe("2 rendered · document +17 · viewport +19 · calculation +23");
+      .toBe("2 rendered · document +17 · viewport +19");
     expect([...root.querySelectorAll(".diagnostic-overflow")].map((row) => row.textContent)).toEqual([
       "17 additional document diagnostics were omitted by the worker resource cap.",
       "19 additional viewport diagnostics were omitted by the worker resource cap.",
-      "23 additional calculation diagnostics were omitted by the worker resource cap.",
     ]);
     expect(root.querySelectorAll(".diagnostic:not(.diagnostic-overflow)")).toHaveLength(2);
     app.dispose();
@@ -617,10 +612,6 @@ describe("viewer browser shell", () => {
     adapter.edit = vi.fn(async (transaction: EditTransaction) => {
       const result = await edit(transaction);
       adapter.regionCompleteness = { calculation_complete: false, rendering_complete: false };
-      adapter.calculationError = Object.assign(new Error("workbook capabilities are incomplete"), {
-        diagnostics: [diagnostic("MS3101", "required extension unavailable")],
-        diagnostics_omitted: 0,
-      });
       return result;
     });
     const app = new ViewerApp(root, adapter);
@@ -637,11 +628,37 @@ describe("viewer browser shell", () => {
     root.remove();
   });
 
-  it("switches to view-only controls after calculation discovers formula errors", async () => {
+  it("reports a committed edit when it makes the refreshed workbook view-only", async () => {
     const root = document.createElement("main");
     document.body.append(root);
     const adapter = new MockAdapter();
-    adapter.calculationMakesViewOnly = true;
+    const edit = adapter.edit;
+    adapter.edit = vi.fn(async (transaction: EditTransaction) => {
+      const result = await edit(transaction);
+      adapter.editable = false;
+      adapter.cellCalculated = { kind: "error", value: "#CIRC!" };
+      return result;
+    });
+    const app = new ViewerApp(root, adapter);
+    await app.openSource(encoder.encode("fixture"), "cycle.ms");
+
+    const formula = root.querySelector("#formula-input") as HTMLInputElement;
+    formula.value = "=A1";
+    formula.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+
+    await vi.waitFor(() => expect(root.querySelector("#status")?.textContent).toContain("Committed 1 focused patch"));
+    expect((root.querySelector("#formula-input") as HTMLInputElement).disabled).toBe(true);
+    expect(adapter.calculate).not.toHaveBeenCalled();
+    app.dispose();
+    root.remove();
+  });
+
+  it("switches to view-only controls for an opened workbook with formula errors", async () => {
+    const root = document.createElement("main");
+    document.body.append(root);
+    const adapter = new MockAdapter();
+    adapter.editable = false;
+    adapter.diagnostics = [diagnostic("MS2303", "formula cycle")];
     const app = new ViewerApp(root, adapter);
 
     await app.openSource(encoder.encode("fixture"), "cycles.ms");
@@ -654,11 +671,37 @@ describe("viewer browser shell", () => {
     root.remove();
   });
 
-  it("keeps the viewport usable while surfacing a truncated calculation failure", async () => {
+  it("keeps a complete-flagged view-only projection non-ready after navigation", async () => {
     const root = document.createElement("main");
     document.body.append(root);
     const adapter = new MockAdapter();
-    adapter.calculationError = Object.assign(new Error("unsupported formula function"), {
+    adapter.editable = false;
+    adapter.cellCalculated = null;
+    const app = new ViewerApp(root, adapter);
+
+    await app.openSource(encoder.encode("fixture"), "view-only.ms");
+    expect(root.querySelector("#status")?.textContent)
+      .toBe("Opened view-only.ms view-only; resolve formula diagnostics before editing");
+
+    (root.querySelector("#pan-down") as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(adapter.visibleRegion).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(root.querySelector("#status")?.textContent)
+      .toBe("Workbook is view-only; resolve formula diagnostics before editing"));
+
+    expect(root.querySelector("#status")?.textContent)
+      .toBe("Workbook is view-only; resolve formula diagnostics before editing");
+    expect(root.querySelector("#status")?.className).toBe("status-warning");
+    expect(root.querySelector("#status")?.textContent).not.toContain("Ready at revision");
+    expect(adapter.calculate).not.toHaveBeenCalled();
+    app.dispose();
+    root.remove();
+  });
+
+  it("surfaces a truncated visible-region failure without standalone calculation", async () => {
+    const root = document.createElement("main");
+    document.body.append(root);
+    const adapter = new MockAdapter();
+    adapter.visibleRegionError = Object.assign(new Error("unsupported formula function"), {
       diagnostics: [diagnostic("MS2401", "unsupported formula")],
       diagnostics_omitted: 7,
     });
@@ -666,14 +709,14 @@ describe("viewer browser shell", () => {
 
     await app.openSource(encoder.encode("fixture"), "unsupported.ms");
 
-    expect(root.querySelector("[data-coordinate='1:1']")?.textContent).toBe("2");
     expect(root.querySelector("#status")?.textContent)
-      .toBe("Calculation failed: unsupported formula function");
+      .toBe("unsupported formula function");
     expect(root.querySelector("#status")?.className).toBe("status-error");
-    expect(root.querySelector("#diagnostic-count")?.textContent).toBe("1 rendered · calculation +7");
+    expect(root.querySelector("#diagnostic-count")?.textContent).toBe("1 rendered · error +7");
     expect(root.querySelector("#diagnostic-list")?.textContent).toContain("unsupported formula");
     expect(root.querySelector("#diagnostic-list")?.textContent)
-      .toContain("7 additional calculation diagnostics were omitted by the worker resource cap.");
+      .toContain("7 additional error diagnostics were omitted by the worker resource cap.");
+    expect(adapter.calculate).not.toHaveBeenCalled();
     app.dispose();
     root.remove();
   });
@@ -704,10 +747,6 @@ describe("viewer browser shell", () => {
       supported: false,
     }];
     adapter.regionCompleteness = { calculation_complete: false, rendering_complete: false };
-    adapter.calculationError = Object.assign(new Error("workbook capabilities are incomplete"), {
-      diagnostics: adapter.diagnostics,
-      diagnostics_omitted: 0,
-    });
     const app = new ViewerApp(root, adapter);
 
     await app.openSource(encoder.encode("fixture"), "required.ms");

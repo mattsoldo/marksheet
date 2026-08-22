@@ -44,7 +44,7 @@ interface FilePickerWindow extends Window {
   }>>;
 }
 
-type DiagnosticScope = "document" | "viewport" | "calculation" | "error";
+type DiagnosticScope = "document" | "viewport" | "error";
 type DiagnosticOmissions = Partial<Record<DiagnosticScope, number>>;
 
 export class ViewerApp {
@@ -338,67 +338,34 @@ export class ViewerApp {
     });
     this.setBusy(true, `Loading ${sheet}…`);
     try {
-      const [envelope, calculation] = await Promise.all([
-        this.adapter.visibleRegion(sheet, range),
-        this.adapter.calculate(sheet, range).then(
-          (response) => ({ response } as const),
-          (error: unknown) => ({ error } as const),
-        ),
-      ]);
+      const envelope = await this.adapter.visibleRegion(sheet, range);
       if (!this.#regionGate.isCurrent(generation) || this.#disposed) return false;
       const refreshedSnapshot = responsePayload(await this.adapter.snapshot(), "snapshot").snapshot;
       if (!this.#regionGate.isCurrent(generation) || this.#disposed) return false;
       this.#snapshot = refreshedSnapshot;
       this.updateWorkbookChrome();
-      let mergedRegion = responsePayload(envelope, "visible_region").region;
+      const region = responsePayload(envelope, "visible_region").region;
       const upstreamDiagnosticsOmitted: DiagnosticOmissions = {
         document: diagnosticsOmitted(refreshedSnapshot),
         viewport: diagnosticsOmitted(envelope.response),
       };
-      const calculationError = "error" in calculation ? calculation.error : undefined;
-      if ("response" in calculation) {
-        const calculated = responsePayload(calculation.response, "calculation").calculation;
-        upstreamDiagnosticsOmitted.calculation = diagnosticsOmitted(calculation.response.response);
-        const byCoordinate = new Map(
-          calculated.cells
-            .filter((entry) => entry.cell.sheet === sheet)
-            .map((entry) => [coordinateKey(entry.cell.coordinate), entry.value]),
-        );
-        mergedRegion = {
-          ...mergedRegion,
-          cells: mergedRegion.cells.map((cell) => ({
-            ...cell,
-            ...(byCoordinate.has(coordinateKey(cell.coordinate))
-              ? { calculated: byCoordinate.get(coordinateKey(cell.coordinate))! }
-              : {}),
-          })),
-          diagnostics: [...mergedRegion.diagnostics, ...calculated.diagnostics],
-        };
-      }
-      this.#region = mergedRegion;
+      this.#region = region;
       this.renderGrid();
       this.renderDiagnostics(
         [
           ...(this.#snapshot?.diagnostics ?? []),
-          ...mergedRegion.diagnostics,
-          ...errorDiagnostics(calculationError),
+          ...region.diagnostics,
         ],
-        calculationError
-          ? {
-              ...upstreamDiagnosticsOmitted,
-              calculation: diagnosticsOmitted(calculationError),
-            }
-          : upstreamDiagnosticsOmitted,
+        upstreamDiagnosticsOmitted,
       );
-      const incompleteMessage = incompleteViewMessage(this.#snapshot, mergedRegion);
+      const incompleteMessage = incompleteViewMessage(this.#snapshot, region);
       if (incompleteMessage) {
         this.setStatus(incompleteMessage, "error");
         return false;
       }
-      if (calculationError) {
-        const message = calculationError instanceof Error ? calculationError.message : String(calculationError);
-        this.setStatus(`Calculation failed: ${message}`, "error");
-        return false;
+      if (!refreshedSnapshot.editable) {
+        this.setStatus("Workbook is view-only; resolve formula diagnostics before editing", "warning");
+        return true;
       }
       this.setStatus(`Ready at revision ${this.adapter.currentRevision}`, "ok");
       return true;
