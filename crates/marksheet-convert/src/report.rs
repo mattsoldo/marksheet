@@ -430,6 +430,25 @@ pub fn bare_csv_promotion_report() -> ConversionReport {
     report.finish()
 }
 
+/// Reports a semantic-preserving promotion from the aligned-grid source form
+/// to the extended Marksheet profile.
+///
+/// Unlike bare CSV promotion, this operation transcodes JSON cell transport
+/// and discards nonsemantic padding while preserving decoded scalar and
+/// formula spellings.
+#[must_use]
+pub fn aligned_grid_promotion_report() -> ConversionReport {
+    let mut report = ConversionReport::new(
+        FormatDescriptor::marksheet_ir(),
+        FormatDescriptor::marksheet_ir(),
+    );
+    report.exact_event(ConversionEvent::new(
+        "aligned_grid_promotion",
+        "aligned-grid source was promoted to the extended Marksheet profile by transcoding decoded cells to CSV; nonsemantic padding and JSON transport spelling were discarded",
+    ));
+    report.finish()
+}
+
 trait EventLocations {
     fn at_many(self, locations: Vec<ConversionLocation>) -> Self;
 }
@@ -855,6 +874,23 @@ mod tests {
         assert_eq!(report.outcomes().len(), 1);
         assert_eq!(report.outcomes()[0].feature, "bare_csv_promotion");
         assert_eq!(report.outcomes()[0].outcome, FeatureOutcome::Exact);
+    }
+
+    #[test]
+    fn aligned_grid_promotion_report_discloses_the_semantic_transcode() {
+        let report = aligned_grid_promotion_report();
+
+        assert_eq!(report.source(), &FormatDescriptor::marksheet_ir());
+        assert_eq!(report.destination(), &FormatDescriptor::marksheet_ir());
+        assert!(report.is_lossless());
+        assert_eq!(report.outcomes().len(), 1);
+        assert_eq!(report.outcomes()[0].feature, "aligned_grid_promotion");
+        assert!(
+            report.outcomes()[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("padding"))
+        );
     }
 
     #[test]

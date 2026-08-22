@@ -33,6 +33,7 @@ pub(crate) struct ConvertOptions<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SourceFormat {
     Marksheet,
+    AlignedGrid,
     Xlsx,
     Csv,
 }
@@ -127,7 +128,7 @@ const fn supported_conversion_pair(source: SourceFormat, target: ConversionTarge
         ) | (
             SourceFormat::Xlsx | SourceFormat::Csv,
             ConversionTarget::Marksheet
-        )
+        ) | (SourceFormat::AlignedGrid, ConversionTarget::Marksheet)
     )
 }
 
@@ -200,6 +201,20 @@ fn perform_conversion(
                 value,
                 report: imported.report,
             })
+        }
+        (SourceFormat::AlignedGrid, ConversionTarget::Marksheet) => {
+            let document = parse_with_extensions(source);
+            if has_conversion_selection_options(options) {
+                return Err(aligned_grid_promotion_failure(
+                    marksheet_convert::ConvertError::invalid_selection(
+                        "aligned-grid promotion does not accept CSV selection options",
+                    ),
+                ));
+            }
+            if document.parsed.workbook.is_some() && !document.parsed.has_errors() {
+                return promote_aligned_grid(&document.parsed, limits);
+            }
+            Err(invalid_aligned_grid_promotion_failure(&document))
         }
         _ => Err(cli_conversion_failure(
             source_format,
@@ -561,10 +576,34 @@ fn promote_bare_csv(
     // enforces its narrower portable evaluator profile for semantic imports;
     // a source-preserving profile promotion must retain every syntactically
     // valid bare formula, including runtime-handled unknown functions.
-    validate_promoted_bare_csv(&value).map_err(bare_csv_promotion_failure)?;
+    validate_promoted_marksheet(&value).map_err(bare_csv_promotion_failure)?;
     Ok(marksheet_convert::Conversion {
         value,
         report: marksheet_convert::bare_csv_promotion_report(),
+    })
+}
+
+fn promote_aligned_grid(
+    document: &marksheet_syntax::ParsedDocument,
+    limits: marksheet_convert::ConversionLimits,
+) -> marksheet_convert::ConversionResult<Vec<u8>> {
+    let value = marksheet_syntax::promote_aligned_grid(document).map_err(|error| {
+        aligned_grid_promotion_failure(marksheet_convert::ConvertError::invalid_workbook(format!(
+            "aligned-grid promotion failed: {error}"
+        )))
+    })?;
+    if u64::try_from(value.len()).unwrap_or(u64::MAX) > limits.max_output_bytes {
+        return Err(aligned_grid_promotion_failure(
+            marksheet_convert::ConvertError::new(
+                marksheet_convert::ConvertErrorCode::OutputLimit,
+                "promoted Marksheet exceeds the configured output limit",
+            ),
+        ));
+    }
+    validate_promoted_marksheet(&value).map_err(aligned_grid_promotion_failure)?;
+    Ok(marksheet_convert::Conversion {
+        value,
+        report: marksheet_convert::aligned_grid_promotion_report(),
     })
 }
 
@@ -602,7 +641,29 @@ fn invalid_bare_csv_promotion_failure(
     ))
 }
 
-fn validate_promoted_bare_csv(source: &[u8]) -> Result<(), marksheet_convert::ConvertError> {
+fn invalid_aligned_grid_promotion_failure(
+    document: &CliParsedDocument,
+) -> marksheet_convert::ConversionFailure {
+    let codes = document
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .take(8)
+        .map(|diagnostic| diagnostic.code.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let code = if document.parsed.resource_limit_exceeded() {
+        marksheet_convert::ConvertErrorCode::ResourceLimit
+    } else {
+        marksheet_convert::ConvertErrorCode::InvalidWorkbook
+    };
+    aligned_grid_promotion_failure(marksheet_convert::ConvertError::new(
+        code,
+        format!("aligned-grid source is incomplete or invalid ({codes})"),
+    ))
+}
+
+fn validate_promoted_marksheet(source: &[u8]) -> Result<(), marksheet_convert::ConvertError> {
     let document = parse_with_extensions(source);
     if document.parsed.resource_limit_exceeded() {
         return Err(conversion_error(
@@ -646,6 +707,17 @@ fn bare_csv_promotion_failure(
         marksheet_convert::FormatDescriptor::csv(),
         marksheet_convert::FormatDescriptor::marksheet_ir(),
         "bare_csv_promotion",
+    )
+}
+
+fn aligned_grid_promotion_failure(
+    error: marksheet_convert::ConvertError,
+) -> marksheet_convert::ConversionFailure {
+    marksheet_convert::ConversionFailure::new(
+        error,
+        marksheet_convert::FormatDescriptor::marksheet_ir(),
+        marksheet_convert::FormatDescriptor::marksheet_ir(),
+        "aligned_grid_promotion",
     )
 }
 
@@ -734,6 +806,7 @@ impl SourceFormat {
     fn descriptor(self) -> marksheet_convert::FormatDescriptor {
         match self {
             Self::Marksheet => marksheet_convert::FormatDescriptor::marksheet_ir(),
+            Self::AlignedGrid => marksheet_convert::FormatDescriptor::marksheet_ir(),
             Self::Xlsx => marksheet_convert::FormatDescriptor::xlsx(),
             Self::Csv => marksheet_convert::FormatDescriptor::csv(),
         }
@@ -769,8 +842,14 @@ fn source_format(source: &[u8], target: ConversionTarget) -> SourceFormat {
     let document = parse_with_extensions(source);
     let valid_marksheet = document.parsed.workbook.is_some() && !document.parsed.has_errors();
     if valid_marksheet {
-        return if target == ConversionTarget::Marksheet && document.parsed.is_bare_csv() {
-            SourceFormat::Csv
+        return if target == ConversionTarget::Marksheet {
+            if document.parsed.is_bare_csv() {
+                SourceFormat::Csv
+            } else if document.parsed.is_aligned_grid() {
+                SourceFormat::AlignedGrid
+            } else {
+                SourceFormat::Marksheet
+            }
         } else {
             SourceFormat::Marksheet
         };
@@ -778,8 +857,14 @@ fn source_format(source: &[u8], target: ConversionTarget) -> SourceFormat {
     if is_zip_package(source) {
         return SourceFormat::Xlsx;
     }
-    if target == ConversionTarget::Marksheet && document.parsed.is_bare_csv() {
-        SourceFormat::Csv
+    if target == ConversionTarget::Marksheet {
+        if document.parsed.is_bare_csv() {
+            SourceFormat::Csv
+        } else if document.parsed.is_aligned_grid() {
+            SourceFormat::AlignedGrid
+        } else {
+            SourceFormat::Marksheet
+        }
     } else {
         SourceFormat::Marksheet
     }
