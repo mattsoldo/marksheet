@@ -12,6 +12,9 @@ description = "Worker-oriented WebAssembly bindings for Marksheet"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[profile.release]
+codegen-units = 1
+
 [dependencies]
 marksheet-calc = { path = "../../crates/marksheet-calc" }
 marksheet-edit = { path = "../../crates/marksheet-edit" }
