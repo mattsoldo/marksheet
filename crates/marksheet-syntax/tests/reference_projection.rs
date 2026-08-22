@@ -574,6 +574,20 @@ fn fill_target_text(target: &FillTarget) -> String {
 fn decoded_csv_fields(document: &ParsedDocument) -> BTreeMap<ByteSpan, String> {
     let mut fields = BTreeMap::new();
     for node in &document.cst.nodes {
+        if let marksheet_syntax::cst::Node::AlignedGrid(grid) = node {
+            for record in &grid.records {
+                for field in &record.fields {
+                    fields.insert(
+                        ByteSpan {
+                            start: field.token.start as u64,
+                            end: field.token.end as u64,
+                        },
+                        field.decoded.clone(),
+                    );
+                }
+            }
+            continue;
+        }
         let records = match node {
             marksheet_syntax::cst::Node::CsvBlock(block) => &block.records,
             marksheet_syntax::cst::Node::BareCsv(csv) => &csv.records,
@@ -646,7 +660,7 @@ fn csv_item(
     block: &marksheet_model::Block,
 ) -> JsonValue {
     let origin = required_origin(block.origin, kind);
-    let (span, body_span) = if document.is_bare_csv() {
+    let (span, body_span) = if document.is_bare_csv() || document.is_aligned_grid() {
         assert_eq!(kind, "block", "bare CSV cannot lower as a table");
         assert!(id.is_none(), "bare CSV cannot have a table identifier");
         let full_source = ByteSpan {
@@ -655,7 +669,7 @@ fn csv_item(
         };
         assert_eq!(
             origin, full_source,
-            "the implicit bare-CSV block must own the complete source"
+            "the implicit bare/aligned block must own the complete source"
         );
         (full_source, full_source)
     } else {
@@ -813,7 +827,7 @@ fn sheet_projection(
     let span = sheet.origin.map_or_else(
         || {
             assert!(
-                document.is_bare_csv(),
+                document.is_bare_csv() || document.is_aligned_grid(),
                 "a rich sheet must retain its authored @sheet span"
             );
             ByteSpan {
@@ -949,6 +963,13 @@ fn line_content_at(source: &[u8], offset: u64) -> ByteSpan {
 fn diagnostic_span(source: &[u8], document: &ParsedDocument, index: usize) -> ByteSpan {
     let diagnostic = &document.diagnostics[index];
     let primary = diagnostic.primary.span;
+    if document
+        .source_map
+        .aligned_grid()
+        .is_some_and(|grid| grid.payload.contains_span(primary))
+    {
+        return primary;
+    }
     match diagnostic.code.as_str() {
         "MS3101" | "MS3102" => document
             .workbook

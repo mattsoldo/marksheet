@@ -22,7 +22,9 @@ Coffee      │ 1        │ 8.00
 
 Spaces and tabs around the delimiter are padding rather than cells. This form
 has the same implicit `sheet1`/A1 semantics as CSV and requires no Markdown
-header or separator row.
+header or separator row. A delimiter is structural only when it touches an
+ASCII space, tab, or row edge; a whole-cell JSON string can therefore contain
+literal `│` text. Every physical row must have the same positive cell count.
 
 A Marksheet workbook can contain multiple sparse sheets, formulas, named
 ranges, named tables, and basic presentation formatting. It is intended to

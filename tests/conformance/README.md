@@ -11,9 +11,10 @@ Diagnostic contract for this corpus:
 - `MS1001`: version header/version error
 - `MS1101`: malformed, unknown, misplaced directive or property
 - `MS1102`: malformed or unterminated CSV
+- `MS1103`: malformed aligned-grid field syntax
 - `MS1201`: invalid or reserved identifier
 - `MS1202`: invalid coordinate or range
-- `MS1204`: non-rectangular CSV block
+- `MS1204`: non-rectangular CSV or aligned grid
 - `MS1301`: duplicate or conflicting declaration
 - `MS1302`: overlapping block/table footprints
 - `MS2101`: unresolved named-range definition

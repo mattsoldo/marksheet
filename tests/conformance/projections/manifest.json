@@ -2,6 +2,16 @@
   "available_extensions": [],
   "fixtures": [
     {
+      "id": "tests/conformance/invalid/aligned_grid_quote",
+      "projection": "aligned_grid_quote.json",
+      "source": "tests/conformance/invalid/aligned_grid_quote.ms"
+    },
+    {
+      "id": "tests/conformance/invalid/aligned_grid_ragged",
+      "projection": "aligned_grid_ragged.json",
+      "source": "tests/conformance/invalid/aligned_grid_ragged.ms"
+    },
+    {
       "id": "tests/conformance/invalid/bad_context",
       "projection": "bad_context.json",
       "source": "tests/conformance/invalid/bad_context.ms"
@@ -180,6 +190,11 @@
       "id": "tests/conformance/invalid/utf8_bom",
       "projection": "utf8_bom.json",
       "source": "tests/conformance/invalid/utf8_bom.ms"
+    },
+    {
+      "id": "tests/conformance/valid/aligned_grid",
+      "projection": "aligned_grid.json",
+      "source": "tests/conformance/valid/aligned_grid.ms"
     },
     {
       "id": "tests/conformance/valid/all_core",

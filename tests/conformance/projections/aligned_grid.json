@@ -1,0 +1,328 @@
+{
+  "completeness": {
+    "calculation_complete": true,
+    "rendering_complete": true
+  },
+  "diagnostics": [],
+  "schema": "marksheet.conformance-projection@1",
+  "source": {
+    "byte_length": 219,
+    "physical_lines": [
+      {
+        "content_span": [
+          0,
+          67
+        ],
+        "ending": "lf",
+        "span": [
+          0,
+          68
+        ]
+      },
+      {
+        "content_span": [
+          68,
+          144
+        ],
+        "ending": "lf",
+        "span": [
+          68,
+          145
+        ]
+      },
+      {
+        "content_span": [
+          145,
+          218
+        ],
+        "ending": "lf",
+        "span": [
+          145,
+          219
+        ]
+      }
+    ],
+    "sha256": "95d7cd9626357de3d257e1fda745d6e305912386f49cb29a405a8d3073294d92"
+  },
+  "workbook": {
+    "book": null,
+    "capabilities": [],
+    "extensions": [],
+    "names": [],
+    "settings": {
+      "formula_profile": "portable-a1@1",
+      "locale": "en-US",
+      "timezone": "UTC"
+    },
+    "sheets": [
+      {
+        "id": "sheet1",
+        "items": [
+          {
+            "anchor": {
+              "column": 1,
+              "row": 1
+            },
+            "body_span": [
+              0,
+              219
+            ],
+            "kind": "block",
+            "rows": [
+              [
+                {
+                  "source": {
+                    "raw": "Item",
+                    "span": [
+                      0,
+                      4
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Item"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "Quantity",
+                    "span": [
+                      12,
+                      20
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Quantity"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "Active",
+                    "span": [
+                      25,
+                      31
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Active"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "Date",
+                    "span": [
+                      36,
+                      40
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Date"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "Formula",
+                    "span": [
+                      51,
+                      58
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Formula"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "Note",
+                    "span": [
+                      63,
+                      67
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Note"
+                  }
+                }
+              ],
+              [
+                {
+                  "source": {
+                    "raw": "Tea",
+                    "span": [
+                      68,
+                      71
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Tea"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "2",
+                    "span": [
+                      80,
+                      81
+                    ]
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": "2"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "true",
+                    "span": [
+                      93,
+                      97
+                    ]
+                  },
+                  "value": {
+                    "kind": "boolean",
+                    "value": true
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "2026-08-22",
+                    "span": [
+                      104,
+                      114
+                    ]
+                  },
+                  "value": {
+                    "kind": "date",
+                    "value": "2026-08-22"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "=B2*2",
+                    "span": [
+                      119,
+                      124
+                    ]
+                  },
+                  "value": {
+                    "kind": "formula",
+                    "value": "=B2*2"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "\"line\\nbreak\"",
+                    "span": [
+                      131,
+                      144
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "line\nbreak"
+                  }
+                }
+              ],
+              [
+                {
+                  "source": {
+                    "raw": "Coffee",
+                    "span": [
+                      145,
+                      151
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Coffee"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "1",
+                    "span": [
+                      157,
+                      158
+                    ]
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": "1"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "false",
+                    "span": [
+                      170,
+                      175
+                    ]
+                  },
+                  "value": {
+                    "kind": "boolean",
+                    "value": false
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "2026-08-23",
+                    "span": [
+                      181,
+                      191
+                    ]
+                  },
+                  "value": {
+                    "kind": "date",
+                    "value": "2026-08-23"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "=B3*2",
+                    "span": [
+                      196,
+                      201
+                    ]
+                  },
+                  "value": {
+                    "kind": "formula",
+                    "value": "=B3*2"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "\" padded \"",
+                    "span": [
+                      208,
+                      218
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": " padded "
+                  }
+                }
+              ]
+            ],
+            "span": [
+              0,
+              219
+            ]
+          }
+        ],
+        "label": "Sheet 1",
+        "span": [
+          0,
+          219
+        ]
+      }
+    ],
+    "styles": []
+  }
+}
