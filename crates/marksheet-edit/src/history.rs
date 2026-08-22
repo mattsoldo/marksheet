@@ -14,13 +14,16 @@ use std::{fmt, sync::Arc};
 use marksheet_model::{
     Coordinate, Diagnostic, NameId, NameTarget, SheetId, SheetItem, TableId, Value, Workbook,
 };
-use marksheet_syntax::{ParseOptions, ParsedDocument, parse_with_options};
+use marksheet_syntax::{ParseOptions, ParsedDocument, SyntaxLimits, parse_with_options_and_limits};
 
 use crate::{
-    inverse::{InverseEditError, InverseEditErrorKind, InverseEditResult, InverseTransaction},
+    inverse::{
+        InverseEditErrorKind, InverseEditResult, InverseTransaction, LimitedInverseEditError,
+    },
+    resource::{EditParsePhase, EditResourceLimit},
     transaction::{
-        EditError, EditOperation, EditResult, EditTransaction, ParsedBase, SourceFingerprint,
-        execute_parsed,
+        EditError, EditOperation, EditResult, EditTransaction, LimitedEditError, ParsedBase,
+        SourceFingerprint, execute_parsed_with_parse_options_and_limits,
     },
 };
 
@@ -136,6 +139,7 @@ impl EditIntent {
 pub struct EditSession {
     source: Arc<Vec<u8>>,
     parse_options: ParseOptions,
+    parse_limits: SyntaxLimits,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
 }
@@ -143,24 +147,45 @@ pub struct EditSession {
 impl EditSession {
     /// Starts an editor session from exact document bytes. No implicit parse or
     /// rewrite is performed; a transaction validates the document before it
-    /// creates patches.
+    /// creates patches. This legacy constructor fixes
+    /// [`SyntaxLimits::unbounded`] for the session lifetime.
     #[must_use]
     pub fn new(source: impl Into<Vec<u8>>) -> Self {
-        Self::new_with_parse_options(source, &ParseOptions::default())
+        Self::new_with_parse_options_and_limits(
+            source,
+            &ParseOptions::default(),
+            &SyntaxLimits::unbounded(),
+        )
     }
 
     /// Starts an editor session with fixed host extension capabilities.
     ///
     /// Every parse performed while capturing intent, executing, rebasing,
-    /// undoing, or redoing uses this exact option set.
+    /// undoing, or redoing uses this exact option set. This legacy constructor
+    /// fixes [`SyntaxLimits::unbounded`] for the session lifetime.
     #[must_use]
     pub fn new_with_parse_options(
         source: impl Into<Vec<u8>>,
         parse_options: &ParseOptions,
     ) -> Self {
+        Self::new_with_parse_options_and_limits(source, parse_options, &SyntaxLimits::unbounded())
+    }
+
+    /// Starts an editor session with fixed extension capabilities and
+    /// outer-syntax resource limits.
+    ///
+    /// Every parse performed while capturing intent, executing, rebasing,
+    /// undoing, or redoing uses these exact copied limits and cloned options.
+    #[must_use]
+    pub fn new_with_parse_options_and_limits(
+        source: impl Into<Vec<u8>>,
+        parse_options: &ParseOptions,
+        parse_limits: &SyntaxLimits,
+    ) -> Self {
         Self {
             source: Arc::new(source.into()),
             parse_options: parse_options.clone(),
+            parse_limits: *parse_limits,
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -170,6 +195,12 @@ impl EditSession {
     #[must_use]
     pub fn parse_options(&self) -> &ParseOptions {
         &self.parse_options
+    }
+
+    /// Outer-syntax resource limits fixed for this session's lifetime.
+    #[must_use]
+    pub const fn syntax_limits(&self) -> SyntaxLimits {
+        self.parse_limits
     }
 
     /// Returns the current exact document bytes.
@@ -240,8 +271,13 @@ impl EditSession {
         // so `validate_intent` could only re-derive what `capture_intent` just
         // produced. Reuse the parse instead of repeating it.
         let (intent, base) = self.capture_intent(transaction)?;
-        let result = execute_parsed(base, &intent.transaction, &self.parse_options)
-            .map_err(HistoryError::from_edit)?;
+        let result = execute_parsed_with_parse_options_and_limits(
+            base,
+            &intent.transaction,
+            &self.parse_options,
+            &self.parse_limits,
+        )
+        .map_err(HistoryError::from_limited_edit)?;
         Ok(self.record(intent, result))
     }
 
@@ -250,7 +286,8 @@ impl EditSession {
         &self,
         transaction: EditTransaction,
     ) -> Result<(EditIntent, ParsedBase), HistoryError> {
-        let (document, workbook) = parse_document(&self.source, &self.parse_options)?;
+        let (document, workbook) =
+            parse_document(&self.source, &self.parse_options, &self.parse_limits)?;
         let intent = EditIntent {
             source: SourceFingerprint::of(&self.source),
             base_source: Arc::clone(&self.source),
@@ -279,7 +316,8 @@ impl EditSession {
     /// Returns [`HistoryErrorKind::Conflict`] unless the intent's retained
     /// byte snapshot exactly equals the current source.
     pub fn execute_intent(&mut self, intent: EditIntent) -> Result<EditResult, HistoryError> {
-        let (document, workbook) = validate_intent(&intent, &self.parse_options)?;
+        let (document, workbook) =
+            validate_intent(&intent, &self.parse_options, &self.parse_limits)?;
         if intent.base_source != self.source {
             return Err(HistoryError::conflict(
                 "the document changed after this edit intent was created; rebase it explicitly",
@@ -290,8 +328,13 @@ impl EditSession {
             document,
             workbook,
         };
-        let result = execute_parsed(base, &intent.transaction, &self.parse_options)
-            .map_err(HistoryError::from_edit)?;
+        let result = execute_parsed_with_parse_options_and_limits(
+            base,
+            &intent.transaction,
+            &self.parse_options,
+            &self.parse_limits,
+        )
+        .map_err(HistoryError::from_limited_edit)?;
         Ok(self.record(intent, result))
     }
 
@@ -315,14 +358,14 @@ impl EditSession {
         if external_source == self.source.as_slice() && intent.base_source == self.source {
             return self.execute_intent(intent);
         }
-        validate_intent(&intent, &self.parse_options)?;
+        validate_intent(&intent, &self.parse_options, &self.parse_limits)?;
         if intent.transaction.expectations.source.is_some() {
             return Err(HistoryError::conflict(
                 "a source-fingerprint precondition cannot be semantically rebased",
             ));
         }
         let (external_document, external_workbook) =
-            parse_document(external_source, &self.parse_options)?;
+            parse_document(external_source, &self.parse_options, &self.parse_limits)?;
         verify_preconditions(&external_workbook, &intent.preconditions)?;
 
         // The transaction may now be planned on the external formatting and
@@ -347,8 +390,13 @@ impl EditSession {
         // Plan and validate before changing the session. A bad formula or an
         // otherwise invalid result must leave both its current bytes and
         // history untouched, just like any other failed transaction.
-        let result = execute_parsed(base, &rebased.transaction, &self.parse_options)
-            .map_err(HistoryError::from_edit)?;
+        let result = execute_parsed_with_parse_options_and_limits(
+            base,
+            &rebased.transaction,
+            &self.parse_options,
+            &self.parse_limits,
+        )
+        .map_err(HistoryError::from_limited_edit)?;
         self.clear_history();
         Ok(self.record(rebased, result))
     }
@@ -386,10 +434,11 @@ impl EditSession {
             .undo
             .pop()
             .ok_or_else(|| HistoryError::new(HistoryErrorKind::NothingToUndo, "nothing to undo"))?;
-        let restored = match entry
-            .inverse
-            .execute_with_parse_options(&self.source, &self.parse_options)
-        {
+        let restored = match entry.inverse.execute_with_parse_options_and_limits(
+            &self.source,
+            &self.parse_options,
+            &self.parse_limits,
+        ) {
             Ok(restored) => restored,
             Err(error) => {
                 self.undo.push(entry);
@@ -397,6 +446,7 @@ impl EditSession {
                     error,
                     &self.source,
                     &self.parse_options,
+                    &self.parse_limits,
                 ));
             }
         };
@@ -431,10 +481,11 @@ impl EditSession {
             .redo
             .pop()
             .ok_or_else(|| HistoryError::new(HistoryErrorKind::NothingToRedo, "nothing to redo"))?;
-        let reapplied = match entry
-            .forward
-            .execute_with_parse_options(&self.source, &self.parse_options)
-        {
+        let reapplied = match entry.forward.execute_with_parse_options_and_limits(
+            &self.source,
+            &self.parse_options,
+            &self.parse_limits,
+        ) {
             Ok(reapplied) => reapplied,
             Err(error) => {
                 self.redo.push(entry);
@@ -442,6 +493,7 @@ impl EditSession {
                     error,
                     &self.source,
                     &self.parse_options,
+                    &self.parse_limits,
                 ));
             }
         };
@@ -514,6 +566,7 @@ pub struct HistoryError {
 struct HistoryErrorDetails {
     diagnostics: Vec<Diagnostic>,
     edit: Option<Box<EditError>>,
+    resource_limit: Option<EditResourceLimit>,
 }
 
 impl HistoryError {
@@ -536,6 +589,32 @@ impl HistoryError {
             details: Box::new(HistoryErrorDetails {
                 diagnostics: error.diagnostics.clone(),
                 edit: Some(Box::new(error)),
+                resource_limit: None,
+            }),
+        }
+    }
+
+    fn from_limited_edit(error: LimitedEditError) -> Self {
+        match error {
+            LimitedEditError::Edit(error) => Self::from_edit(error),
+            LimitedEditError::ResourceLimit(limit) => {
+                let kind = match limit.phase() {
+                    EditParsePhase::Base => HistoryErrorKind::InvalidSource,
+                    EditParsePhase::Result => HistoryErrorKind::Edit,
+                };
+                Self::from_resource_limit(kind, limit)
+            }
+        }
+    }
+
+    fn from_resource_limit(kind: HistoryErrorKind, limit: EditResourceLimit) -> Self {
+        Self {
+            kind,
+            message: limit.to_string(),
+            details: Box::new(HistoryErrorDetails {
+                diagnostics: limit.diagnostics().to_vec(),
+                edit: None,
+                resource_limit: Some(limit),
             }),
         }
     }
@@ -551,6 +630,13 @@ impl HistoryError {
     pub fn edit(&self) -> Option<&EditError> {
         self.details.edit.as_deref()
     }
+
+    /// Structured parser-limit details, when a fixed session limit rejected a
+    /// base, candidate, or externally changed source.
+    #[must_use]
+    pub fn resource_limit(&self) -> Option<&EditResourceLimit> {
+        self.details.resource_limit.as_ref()
+    }
 }
 
 impl fmt::Display for HistoryError {
@@ -561,8 +647,12 @@ impl fmt::Display for HistoryError {
 
 impl std::error::Error for HistoryError {}
 
-fn parse_workbook(source: &[u8], options: &ParseOptions) -> Result<Workbook, HistoryError> {
-    parse_document(source, options).map(|(_, workbook)| workbook)
+fn parse_workbook(
+    source: &[u8],
+    options: &ParseOptions,
+    limits: &SyntaxLimits,
+) -> Result<Workbook, HistoryError> {
+    parse_document(source, options, limits).map(|(_, workbook)| workbook)
 }
 
 /// Parses a source snapshot and returns both the document and its workbook, so
@@ -571,8 +661,15 @@ fn parse_workbook(source: &[u8], options: &ParseOptions) -> Result<Workbook, His
 fn parse_document(
     source: &[u8],
     options: &ParseOptions,
+    limits: &SyntaxLimits,
 ) -> Result<(ParsedDocument, Workbook), HistoryError> {
-    let document = parse_with_options(source, options);
+    let document = parse_with_options_and_limits(source, options, limits);
+    if document.resource_limit_exceeded() {
+        return Err(HistoryError::from_resource_limit(
+            HistoryErrorKind::InvalidSource,
+            EditResourceLimit::new(EditParsePhase::Base, document.diagnostics),
+        ));
+    }
     if document.has_non_formula_errors() {
         return Err(HistoryError {
             kind: HistoryErrorKind::InvalidSource,
@@ -580,6 +677,7 @@ fn parse_document(
             details: Box::new(HistoryErrorDetails {
                 diagnostics: document.diagnostics,
                 edit: None,
+                resource_limit: None,
             }),
         });
     }
@@ -590,6 +688,7 @@ fn parse_document(
             details: Box::new(HistoryErrorDetails {
                 diagnostics: document.diagnostics,
                 edit: None,
+                resource_limit: None,
             }),
         });
     };
@@ -604,13 +703,14 @@ fn parse_document(
 fn validate_intent(
     intent: &EditIntent,
     options: &ParseOptions,
+    limits: &SyntaxLimits,
 ) -> Result<(ParsedDocument, Workbook), HistoryError> {
     if intent.source != SourceFingerprint::of(&intent.base_source) {
         return Err(HistoryError::conflict(
             "the edit intent fingerprint does not match its retained source snapshot",
         ));
     }
-    let (document, workbook) = parse_document(&intent.base_source, options)?;
+    let (document, workbook) = parse_document(&intent.base_source, options, limits)?;
     let expected = intent
         .transaction
         .operations
@@ -821,10 +921,17 @@ fn name_identifier_available(workbook: &Workbook, new: &NameId) -> bool {
 /// so a malformed external replacement cannot conceal its diagnostics or
 /// alter undo/redo state.
 fn history_inverse_error(
-    error: InverseEditError,
+    error: LimitedInverseEditError,
     current_source: &[u8],
     options: &ParseOptions,
+    limits: &SyntaxLimits,
 ) -> HistoryError {
+    let error = match error {
+        LimitedInverseEditError::Inverse(error) => error,
+        LimitedInverseEditError::ResourceLimit(limit) => {
+            return HistoryError::from_resource_limit(HistoryErrorKind::Edit, limit);
+        }
+    };
     let kind = match error.kind {
         InverseEditErrorKind::PatchPrecondition => HistoryErrorKind::PatchPrecondition,
         InverseEditErrorKind::Patch | InverseEditErrorKind::InvalidResult => HistoryErrorKind::Edit,
@@ -836,12 +943,13 @@ fn history_inverse_error(
         details: Box::new(HistoryErrorDetails {
             diagnostics,
             edit: None,
+            resource_limit: None,
         }),
     };
     if error.kind != InverseEditErrorKind::PatchPrecondition {
         return result;
     }
-    if let Err(validation) = parse_workbook(current_source, options) {
+    if let Err(validation) = parse_workbook(current_source, options, limits) {
         result.message = format!(
             "{}; changed source also failed validation: {}",
             result.message, validation.message

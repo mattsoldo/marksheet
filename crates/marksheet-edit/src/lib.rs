@@ -11,4 +11,5 @@ pub mod diff;
 pub mod history;
 pub mod inverse;
 pub mod patch;
+pub mod resource;
 pub mod transaction;

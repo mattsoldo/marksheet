@@ -232,9 +232,14 @@ bounded max-plus-one-byte prefix before this gateway, so oversized inputs
 produce the same structured parser diagnostic without retaining the full
 source. The Wasm worker derives the same parser policy from its existing
 session bounds, returning structured parser-limit outcomes as worker `limit`
-errors without extending its public session or wire contracts. Reusable
-edit-transaction parse limits remain follow-on work. The legacy syntax-library
-wrappers remain unbounded as documented above.
+errors without extending its public session or wire contracts. The edit crate
+also exposes additive bounded transaction and inverse APIs plus
+`EditSession::new_with_parse_options_and_limits`; their fixed parser policy
+rejects a limited base or candidate atomically with an explicit parse phase and
+diagnostics. Existing edit APIs deliberately delegate with unbounded limits for
+compatibility, and `HistoryError` retains bounded-session limit details without
+adding a new history error kind. The legacy syntax-library wrappers remain
+unbounded as documented above.
 
 ## 6. Workbook intermediate representation
 

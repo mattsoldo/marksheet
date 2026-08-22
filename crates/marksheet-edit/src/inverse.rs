@@ -9,9 +9,12 @@ use std::{fmt, sync::Arc};
 
 use marksheet_calc::prepare::{CompileLimits, PrepareLimits, PreparedWorkbook, compile_formulas};
 use marksheet_model::{Diagnostic, Workbook};
-use marksheet_syntax::{ParseOptions, parse_with_options};
+use marksheet_syntax::{ParseOptions, SyntaxLimits, parse_with_options_and_limits};
 
-use crate::patch::{PatchError, PatchSet, SourcePatch};
+use crate::{
+    patch::{PatchError, PatchSet, SourcePatch},
+    resource::{EditParsePhase, EditResourceLimit},
+};
 
 /// An exact-source-bound transaction used for undo or redo.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -62,26 +65,49 @@ impl InverseTransaction {
     /// Returns [`InverseEditErrorKind::PatchPrecondition`] when `source` is
     /// not the exact snapshot bound to these patches. Returns
     /// [`InverseEditErrorKind::InvalidResult`] without exposing a result when
-    /// the patched bytes do not parse, prepare, or compile cleanly.
+    /// the patched bytes do not parse, prepare, or compile cleanly. This
+    /// legacy entry point always uses [`SyntaxLimits::unbounded`].
     pub fn execute(&self, source: &[u8]) -> Result<InverseEditResult, InverseEditError> {
-        self.execute_with_parse_options(source, &ParseOptions::default())
+        let limits = SyntaxLimits::unbounded();
+        self.execute_with_parse_options_and_limits(source, &ParseOptions::default(), &limits)
+            .map_err(LimitedInverseEditError::into_legacy_error)
     }
 
     /// Applies and validates this inverse with host extension capabilities.
     ///
     /// # Errors
     ///
-    /// Returns the same atomic failures as [`Self::execute`].
+    /// Returns the same atomic failures as [`Self::execute`]. This legacy
+    /// entry point always uses [`SyntaxLimits::unbounded`].
     pub fn execute_with_parse_options(
         &self,
         source: &[u8],
         options: &ParseOptions,
     ) -> Result<InverseEditResult, InverseEditError> {
+        let limits = SyntaxLimits::unbounded();
+        self.execute_with_parse_options_and_limits(source, options, &limits)
+            .map_err(LimitedInverseEditError::into_legacy_error)
+    }
+
+    /// Applies and validates this inverse with fixed host parser capabilities
+    /// and outer-syntax resource limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LimitedInverseEditError::ResourceLimit`] when the patched
+    /// candidate source exceeds a configured parser limit, without exposing a
+    /// partial result.
+    pub fn execute_with_parse_options_and_limits(
+        &self,
+        source: &[u8],
+        options: &ParseOptions,
+        limits: &SyntaxLimits,
+    ) -> Result<InverseEditResult, LimitedInverseEditError> {
         let (edited, reverse) = self
             .patches
             .apply_with_inverse(source)
             .map_err(|error| InverseEditError::from_patch(&error))?;
-        let (workbook, diagnostics) = validate_result(&edited, options)?;
+        let (workbook, diagnostics) = validate_result(&edited, options, limits)?;
         Ok(InverseEditResult {
             patches: self.patches.patches().to_vec(),
             source: edited,
@@ -165,16 +191,94 @@ impl fmt::Display for InverseEditError {
 
 impl std::error::Error for InverseEditError {}
 
+/// A failure from an inverse API that opts into parser resource limits.
+///
+/// Existing [`InverseEditErrorKind`] variants intentionally remain stable.
+/// Callers using a bounded API receive a separate resource outcome instead of
+/// inferring one from ordinary parser diagnostics.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LimitedInverseEditError {
+    /// The inverse failed for an existing inverse-edit reason.
+    Inverse(InverseEditError),
+    /// The patched candidate source exceeded a configured parser limit.
+    ResourceLimit(EditResourceLimit),
+}
+
+impl LimitedInverseEditError {
+    /// The underlying ordinary inverse error, when a resource limit was not
+    /// hit.
+    #[must_use]
+    pub fn inverse(&self) -> Option<&InverseEditError> {
+        match self {
+            Self::Inverse(error) => Some(error),
+            Self::ResourceLimit(_) => None,
+        }
+    }
+
+    /// Structured parser-limit details, when a configured limit was hit.
+    #[must_use]
+    pub fn resource_limit(&self) -> Option<&EditResourceLimit> {
+        match self {
+            Self::Inverse(_) => None,
+            Self::ResourceLimit(limit) => Some(limit),
+        }
+    }
+
+    fn into_legacy_error(self) -> InverseEditError {
+        match self {
+            Self::Inverse(error) => error,
+            Self::ResourceLimit(limit) => {
+                debug_assert!(
+                    false,
+                    "an unbounded legacy inverse unexpectedly reported a parser limit"
+                );
+                InverseEditError::invalid_result(limit.to_string(), limit.diagnostics().to_vec())
+            }
+        }
+    }
+}
+
+impl From<InverseEditError> for LimitedInverseEditError {
+    fn from(error: InverseEditError) -> Self {
+        Self::Inverse(error)
+    }
+}
+
+impl fmt::Display for LimitedInverseEditError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inverse(error) => error.fmt(formatter),
+            Self::ResourceLimit(limit) => limit.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for LimitedInverseEditError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Inverse(error) => Some(error),
+            Self::ResourceLimit(_) => None,
+        }
+    }
+}
+
 fn validate_result(
     source: &[u8],
     options: &ParseOptions,
-) -> Result<(Workbook, Vec<Diagnostic>), InverseEditError> {
-    let document = parse_with_options(source, options);
+    limits: &SyntaxLimits,
+) -> Result<(Workbook, Vec<Diagnostic>), LimitedInverseEditError> {
+    let document = parse_with_options_and_limits(source, options, limits);
+    if document.resource_limit_exceeded() {
+        return Err(LimitedInverseEditError::ResourceLimit(
+            EditResourceLimit::new(EditParsePhase::Result, document.diagnostics),
+        ));
+    }
     if document.has_non_formula_errors() {
         return Err(InverseEditError::invalid_result(
             "inverse transaction result is not a valid Marksheet document",
             document.diagnostics,
-        ));
+        )
+        .into());
     }
     let workbook = document.workbook.clone().ok_or_else(|| {
         InverseEditError::invalid_result(
@@ -211,7 +315,8 @@ fn validate_result(
         return Err(InverseEditError::invalid_result(
             "inverse transaction result contains invalid or unresolved formulas",
             diagnostics,
-        ));
+        )
+        .into());
     }
     Ok((workbook, document.diagnostics))
 }

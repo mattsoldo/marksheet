@@ -17,13 +17,16 @@ use marksheet_model::{
     Style, StyleId, StyleProperties, Table, TableId, TableRegion, Value, VerticalAlignment,
     Workbook, is_iso_4217_currency_code,
 };
-use marksheet_syntax::{ParseOptions, ParsedDocument, SourceMap, parse_with_options};
+use marksheet_syntax::{
+    ParseOptions, ParsedDocument, SourceMap, SyntaxLimits, parse_with_options_and_limits,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     csv::{EncodeError, FieldContext, encode_field},
     inverse::InverseTransaction,
     patch::{PatchError, PatchSet, SourcePatch},
+    resource::{EditParsePhase, EditResourceLimit},
 };
 
 /// A deterministic, inexpensive identity for one exact source snapshot.
@@ -186,8 +189,11 @@ impl EditTransaction {
     ///
     /// Returns a structured error and no patches when a precondition, semantic
     /// target, source-location requirement, or final validation fails.
+    /// This legacy entry point always uses [`SyntaxLimits::unbounded`].
     pub fn execute(&self, source: &[u8]) -> Result<EditResult, EditError> {
-        self.execute_with_parse_options(source, &ParseOptions::default())
+        let limits = SyntaxLimits::unbounded();
+        self.execute_with_parse_options_and_limits(source, &ParseOptions::default(), &limits)
+            .map_err(LimitedEditError::into_legacy_error)
     }
 
     /// Executes with the exact host extension capabilities used for both the
@@ -195,13 +201,32 @@ impl EditTransaction {
     ///
     /// # Errors
     ///
-    /// Returns the same structured, atomic failures as [`Self::execute`].
+    /// Returns the same structured, atomic failures as [`Self::execute`]. This
+    /// legacy entry point always uses [`SyntaxLimits::unbounded`].
     pub fn execute_with_parse_options(
         &self,
         source: &[u8],
         options: &ParseOptions,
     ) -> Result<EditResult, EditError> {
-        execute_with_parse_options(source, self, options)
+        let limits = SyntaxLimits::unbounded();
+        self.execute_with_parse_options_and_limits(source, options, &limits)
+            .map_err(LimitedEditError::into_legacy_error)
+    }
+
+    /// Executes with fixed parser capabilities and outer-syntax resource
+    /// limits for both the base document and edited result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LimitedEditError::ResourceLimit`] when either parse exceeds a
+    /// configured limit, without exposing a partial patch plan or result.
+    pub fn execute_with_parse_options_and_limits(
+        &self,
+        source: &[u8],
+        options: &ParseOptions,
+        limits: &SyntaxLimits,
+    ) -> Result<EditResult, LimitedEditError> {
+        execute_with_parse_options_and_limits(source, self, options, limits)
     }
 }
 
@@ -340,6 +365,80 @@ impl fmt::Display for EditError {
 
 impl std::error::Error for EditError {}
 
+/// A failure from an edit API that opts into parser resource limits.
+///
+/// Existing [`EditError`] variants intentionally remain stable. Callers using
+/// a bounded API receive a separate resource outcome instead of inferring it
+/// from ordinary parser diagnostics such as `MS1101` or `MS1102`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LimitedEditError {
+    /// The transaction failed for an existing edit reason.
+    Edit(EditError),
+    /// A base or candidate parse exceeded a configured parser limit.
+    ResourceLimit(EditResourceLimit),
+}
+
+impl LimitedEditError {
+    /// The underlying ordinary edit error, when a resource limit was not hit.
+    #[must_use]
+    pub fn edit(&self) -> Option<&EditError> {
+        match self {
+            Self::Edit(error) => Some(error),
+            Self::ResourceLimit(_) => None,
+        }
+    }
+
+    /// Structured parser-limit details, when a configured limit was hit.
+    #[must_use]
+    pub fn resource_limit(&self) -> Option<&EditResourceLimit> {
+        match self {
+            Self::Edit(_) => None,
+            Self::ResourceLimit(limit) => Some(limit),
+        }
+    }
+
+    fn into_legacy_error(self) -> EditError {
+        match self {
+            Self::Edit(error) => error,
+            Self::ResourceLimit(limit) => {
+                debug_assert!(
+                    false,
+                    "an unbounded legacy edit unexpectedly reported a parser limit"
+                );
+                let kind = match limit.phase() {
+                    EditParsePhase::Base => EditErrorKind::InvalidBase,
+                    EditParsePhase::Result => EditErrorKind::InvalidResult,
+                };
+                EditError::invalid_document(kind, limit.to_string(), limit.diagnostics().to_vec())
+            }
+        }
+    }
+}
+
+impl From<EditError> for LimitedEditError {
+    fn from(error: EditError) -> Self {
+        Self::Edit(error)
+    }
+}
+
+impl fmt::Display for LimitedEditError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Edit(error) => error.fmt(formatter),
+            Self::ResourceLimit(limit) => limit.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for LimitedEditError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Edit(error) => Some(error),
+            Self::ResourceLimit(_) => None,
+        }
+    }
+}
+
 /// Executes a transaction against an exact source snapshot.
 ///
 /// This free-function form is useful for callers that deserialize transaction
@@ -348,9 +447,12 @@ impl std::error::Error for EditError {}
 /// # Errors
 ///
 /// Returns [`EditError`] without a partial patch plan if a source precondition,
-/// operation precondition, patch invariant, or final validation fails.
+/// operation precondition, patch invariant, or final validation fails. This
+/// legacy entry point always uses [`SyntaxLimits::unbounded`].
 pub fn execute(source: &[u8], transaction: &EditTransaction) -> Result<EditResult, EditError> {
-    execute_with_parse_options(source, transaction, &ParseOptions::default())
+    let limits = SyntaxLimits::unbounded();
+    execute_with_parse_options_and_limits(source, transaction, &ParseOptions::default(), &limits)
+        .map_err(LimitedEditError::into_legacy_error)
 }
 
 /// Executes a transaction with host-controlled parser capabilities.
@@ -361,14 +463,43 @@ pub fn execute(source: &[u8], transaction: &EditTransaction) -> Result<EditResul
 /// # Errors
 ///
 /// Returns [`EditError`] without a partial patch plan under the same
-/// conditions as [`execute`].
+/// conditions as [`execute`]. This legacy entry point always uses
+/// [`SyntaxLimits::unbounded`].
 pub fn execute_with_parse_options(
     source: &[u8],
     transaction: &EditTransaction,
     options: &ParseOptions,
 ) -> Result<EditResult, EditError> {
+    let limits = SyntaxLimits::unbounded();
+    execute_with_parse_options_and_limits(source, transaction, options, &limits)
+        .map_err(LimitedEditError::into_legacy_error)
+}
+
+/// Executes a transaction with host-controlled parser capabilities and fixed
+/// outer-syntax resource limits.
+///
+/// The same `options` and `limits` values validate the initial snapshot and
+/// the patched result, so host capability and resource policy cannot change
+/// inside the atomic edit.
+///
+/// # Errors
+///
+/// Returns [`LimitedEditError::ResourceLimit`] for a limited base or result
+/// parse, and [`LimitedEditError::Edit`] for ordinary transaction failures.
+pub fn execute_with_parse_options_and_limits(
+    source: &[u8],
+    transaction: &EditTransaction,
+    options: &ParseOptions,
+    limits: &SyntaxLimits,
+) -> Result<EditResult, LimitedEditError> {
     let before = check_transaction(source, transaction)?;
-    let document = parse_with_options(source, options);
+    let document = parse_with_options_and_limits(source, options, limits);
+    if document.resource_limit_exceeded() {
+        return Err(LimitedEditError::ResourceLimit(EditResourceLimit::new(
+            EditParsePhase::Base,
+            document.diagnostics,
+        )));
+    }
     let workbook = base_workbook(&document, EditErrorKind::InvalidBase)?;
     plan_and_apply(
         ParsedBase {
@@ -379,6 +510,7 @@ pub fn execute_with_parse_options(
         transaction,
         before,
         options,
+        limits,
     )
 }
 
@@ -393,23 +525,22 @@ pub(crate) struct ParsedBase {
     pub(crate) workbook: Workbook,
 }
 
-/// Executes a transaction against a base the caller already parsed.
-///
-/// The caller must have produced `base` with the same `options` that validate
-/// the patched result here, so extension availability cannot change inside the
-/// atomic edit.
-///
-/// # Errors
-///
-/// Returns the same errors as [`execute`], except that a base parse failure is
-/// reported by the caller that performed the parse.
-pub(crate) fn execute_parsed(
+/// Executes a transaction against a base parsed under the given fixed parser
+/// policy.
+pub(crate) fn execute_parsed_with_parse_options_and_limits(
     base: ParsedBase,
     transaction: &EditTransaction,
     options: &ParseOptions,
-) -> Result<EditResult, EditError> {
+    limits: &SyntaxLimits,
+) -> Result<EditResult, LimitedEditError> {
+    if base.document.resource_limit_exceeded() {
+        return Err(LimitedEditError::ResourceLimit(EditResourceLimit::new(
+            EditParsePhase::Base,
+            base.document.diagnostics,
+        )));
+    }
     let before = check_transaction(&base.source, transaction)?;
-    plan_and_apply(base, transaction, before, options)
+    plan_and_apply(base, transaction, before, options, limits)
 }
 
 /// Checks the preconditions that do not need a parsed base, and returns the
@@ -448,7 +579,8 @@ fn plan_and_apply(
     transaction: &EditTransaction,
     before: SourceFingerprint,
     options: &ParseOptions,
-) -> Result<EditResult, EditError> {
+    limits: &SyntaxLimits,
+) -> Result<EditResult, LimitedEditError> {
     let ParsedBase {
         source,
         document,
@@ -476,7 +608,7 @@ fn plan_and_apply(
     let (edited, inverse) = patch_set
         .apply_with_inverse(&source)
         .map_err(|error| patch_error(&error))?;
-    let validated = ValidDocument::parse(&edited, EditErrorKind::InvalidResult, options)?;
+    let validated = ValidDocument::parse(&edited, EditErrorKind::InvalidResult, options, limits)?;
     let inverse_transaction = InverseTransaction::from_patch_set(inverse);
     // The deprecated `inverse` field is derived from the validated transaction
     // rather than captured separately, so the two cannot describe different
@@ -511,10 +643,17 @@ impl ValidDocument {
         source: &[u8],
         error_kind: EditErrorKind,
         options: &ParseOptions,
-    ) -> Result<Self, EditError> {
-        let document = parse_with_options(source, options);
+        limits: &SyntaxLimits,
+    ) -> Result<Self, LimitedEditError> {
+        let document = parse_with_options_and_limits(source, options, limits);
+        if document.resource_limit_exceeded() {
+            return Err(LimitedEditError::ResourceLimit(EditResourceLimit::new(
+                EditParsePhase::Result,
+                document.diagnostics,
+            )));
+        }
         let workbook = base_workbook(&document, error_kind)?;
-        Self::validate(document, workbook, error_kind)
+        Self::validate(document, workbook, error_kind).map_err(LimitedEditError::from)
     }
 
     /// Prepares and compiles an already-parsed document and its workbook.
