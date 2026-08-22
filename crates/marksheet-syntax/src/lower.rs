@@ -1,6 +1,6 @@
 //! Semantic lowering and validation from the lossless CST.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use marksheet_calc::{formula::ParseLimits, prepare::PORTABLE_A1_V1};
 use marksheet_model::{
@@ -45,7 +45,7 @@ pub(crate) fn lower(
         style_ids: HashMap::new(),
         value_ids: HashMap::new(),
         table_headers: HashMap::new(),
-        reservations: HashMap::new(),
+        reservations: FootprintReservations::default(),
         pending_names: Vec::new(),
     };
     lowerer.workbook.origin = Some(origin(Span::new(0, source.len())));
@@ -82,6 +82,114 @@ pub(crate) fn lower(
     Some(lowerer.workbook)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ReservationStripe {
+    end: u64,
+    reservation: usize,
+}
+
+type ReservationLines = BTreeMap<u64, BTreeMap<u64, ReservationStripe>>;
+
+/// A deterministic online index for the non-overlapping footprints on the
+/// current sheet.
+///
+/// Each rectangle is striped along its shorter axis. A wide rectangle stores
+/// one column interval per row; a tall rectangle stores one row interval per
+/// column. The work and retained stripes are therefore bounded by the dense
+/// CSV cells the scanner has already accepted, without depending on the
+/// magnitude of either coordinate.
+#[derive(Debug, Default)]
+struct FootprintReservations {
+    spans: Vec<Span>,
+    horizontal: ReservationLines,
+    vertical: ReservationLines,
+}
+
+impl FootprintReservations {
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    fn first_overlap(&self, range: Range) -> Option<Span> {
+        let horizontal = first_overlapping_reservation(
+            &self.horizontal,
+            range.start.row,
+            range.end.row,
+            range.start.column,
+            range.end.column,
+        );
+        if horizontal == Some(0) {
+            return self.spans.first().copied();
+        }
+        let vertical = first_overlapping_reservation(
+            &self.vertical,
+            range.start.column,
+            range.end.column,
+            range.start.row,
+            range.end.row,
+        );
+        horizontal
+            .into_iter()
+            .chain(vertical)
+            .min()
+            .and_then(|reservation| self.spans.get(reservation).copied())
+    }
+
+    fn insert(&mut self, range: Range, span: Span) {
+        let reservation = self.spans.len();
+        self.spans.push(span);
+        let row_extent = range.end.row - range.start.row;
+        let column_extent = range.end.column - range.start.column;
+        if row_extent <= column_extent {
+            for row in range.start.row..=range.end.row {
+                let previous = self.horizontal.entry(row).or_default().insert(
+                    range.start.column,
+                    ReservationStripe {
+                        end: range.end.column,
+                        reservation,
+                    },
+                );
+                debug_assert!(previous.is_none(), "accepted footprints cannot overlap");
+            }
+        } else {
+            for column in range.start.column..=range.end.column {
+                let previous = self.vertical.entry(column).or_default().insert(
+                    range.start.row,
+                    ReservationStripe {
+                        end: range.end.row,
+                        reservation,
+                    },
+                );
+                debug_assert!(previous.is_none(), "accepted footprints cannot overlap");
+            }
+        }
+    }
+}
+
+fn first_overlapping_reservation(
+    lines: &ReservationLines,
+    line_start: u64,
+    line_end: u64,
+    interval_start: u64,
+    interval_end: u64,
+) -> Option<usize> {
+    let mut first = None;
+    for (_, intervals) in lines.range(line_start..=line_end) {
+        for (_, stripe) in intervals.range(..=interval_end).rev() {
+            if stripe.end < interval_start {
+                break;
+            }
+            first = Some(first.map_or(stripe.reservation, |current: usize| {
+                current.min(stripe.reservation)
+            }));
+            if first == Some(0) {
+                return first;
+            }
+        }
+    }
+    first
+}
+
 struct Lowerer<'source, 'diagnostics> {
     source: &'source str,
     options: &'source ParseOptions,
@@ -100,7 +208,7 @@ struct Lowerer<'source, 'diagnostics> {
     /// Shared namespace for names and tables.
     value_ids: HashMap<String, Span>,
     table_headers: HashMap<String, Vec<String>>,
-    reservations: HashMap<String, Vec<(marksheet_model::Footprint, Span)>>,
+    reservations: FootprintReservations,
     pending_names: Vec<(NameId, String, Span)>,
 }
 
@@ -248,6 +356,7 @@ impl Lowerer<'_, '_> {
         if let Some(sheet) = self.current_sheet.take() {
             self.workbook.sheets.push(sheet);
         }
+        self.reservations = FootprintReservations::default();
     }
 
     // Keeping the validation steps linear yields stable source-order
@@ -343,7 +452,10 @@ impl Lowerer<'_, '_> {
             return;
         };
         block.origin = Some(origin(csv.span));
-        let Ok(footprint) = block.footprint() else {
+        let Ok(footprint) = block
+            .footprint()
+            .and_then(marksheet_model::Footprint::range)
+        else {
             self.diagnostics.push(error(
                 "MS1202",
                 "block footprint exceeds coordinate limits",
@@ -452,23 +564,19 @@ impl Lowerer<'_, '_> {
         }
     }
 
-    fn reserve(&mut self, footprint: marksheet_model::Footprint, span: Span) -> bool {
-        let Some(sheet) = self.current_sheet.as_ref() else {
+    fn reserve(&mut self, footprint: Range, span: Span) -> bool {
+        let Some(_) = self.current_sheet.as_ref() else {
             self.invalid(span, "blocks and tables are sheet-scoped");
             return false;
         };
-        let reservations = self.reservations.entry(sheet.id.to_string()).or_default();
-        for (existing, existing_span) in reservations.iter() {
-            if footprint.overlaps(*existing).unwrap_or(true) {
-                let first = *existing_span;
-                self.duplicate_with_code("MS1302", span, first, "block footprints overlap");
-                return false;
-            }
+        if let Some(first) = self.reservations.first_overlap(footprint) {
+            self.duplicate_with_code("MS1302", span, first, "block footprints overlap");
+            return false;
         }
         if self
             .limits
             .max_reservations_per_sheet
-            .is_some_and(|maximum| reservations.len() >= maximum)
+            .is_some_and(|maximum| self.reservations.len() >= maximum)
         {
             let maximum = self
                 .limits
@@ -481,7 +589,7 @@ impl Lowerer<'_, '_> {
             );
             return false;
         }
-        reservations.push((footprint, span));
+        self.reservations.insert(footprint, span);
         true
     }
 
@@ -1521,4 +1629,211 @@ fn span_from_origin(value: Option<Origin>, fallback: Span) -> Span {
             ))
         })
         .unwrap_or(fallback)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use super::*;
+
+    fn range(column_start: u64, row_start: u64, column_end: u64, row_end: u64) -> Range {
+        Range {
+            start: Coordinate::new(column_start, row_start).unwrap(),
+            end: Coordinate::new(column_end, row_end).unwrap(),
+        }
+    }
+
+    fn next_random(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state
+    }
+
+    #[test]
+    fn footprint_index_matches_source_order_linear_oracle() {
+        let mut index = FootprintReservations::default();
+        let mut oracle = Vec::new();
+        let mut state = 0x6d61_726b_7368_6565;
+
+        for attempt in 0..10_000 {
+            let column = next_random(&mut state) % 512 + 1;
+            let row = next_random(&mut state) % 512 + 1;
+            let width = next_random(&mut state) % 12 + 1;
+            let height = next_random(&mut state) % 12 + 1;
+            let candidate = range(column, row, column + width - 1, row + height - 1);
+            let expected = oracle
+                .iter()
+                .find_map(|(existing, span)| candidate.overlaps(*existing).then_some(*span));
+
+            assert_eq!(index.first_overlap(candidate), expected);
+            if expected.is_none() {
+                let span = Span::new(attempt * 2, attempt * 2 + 1);
+                oracle.push((candidate, span));
+                index.insert(candidate, span);
+            }
+        }
+    }
+
+    #[test]
+    fn footprint_index_preserves_source_order_across_orientations() {
+        let mut index = FootprintReservations::default();
+        let first = Span::new(10, 20);
+        let second = Span::new(30, 40);
+        index.insert(range(100, 1, 100, 100), first);
+        index.insert(range(1, 50, 50, 50), second);
+
+        assert_eq!(index.first_overlap(range(1, 50, 100, 50)), Some(first));
+        assert_eq!(index.first_overlap(range(51, 50, 99, 50)), None);
+    }
+
+    #[test]
+    fn footprint_index_handles_inclusive_edges_and_u64_boundaries() {
+        let mut index = FootprintReservations::default();
+        let first = Span::new(1, 2);
+        index.insert(range(1, 1, 10, 10), first);
+        assert_eq!(index.first_overlap(range(10, 10, 20, 20)), Some(first));
+        assert_eq!(index.first_overlap(range(11, 1, 20, 10)), None);
+        assert_eq!(index.first_overlap(range(1, 11, 10, 20)), None);
+
+        let mut distant = FootprintReservations::default();
+        let final_span = Span::new(3, 4);
+        distant.insert(
+            range(u64::MAX - 10, u64::MAX, u64::MAX, u64::MAX),
+            final_span,
+        );
+        assert_eq!(
+            distant.first_overlap(range(u64::MAX, u64::MAX, u64::MAX, u64::MAX)),
+            Some(final_span)
+        );
+        assert_eq!(
+            distant.first_overlap(range(u64::MAX - 11, u64::MAX, u64::MAX - 11, u64::MAX,)),
+            None
+        );
+    }
+
+    #[test]
+    fn wide_rejected_query_returns_earliest_of_many_reservations() {
+        let mut index = FootprintReservations::default();
+        for position in 0..100_000_usize {
+            let column = u64::try_from(position).unwrap() * 2 + 1;
+            index.insert(
+                range(column, 1, column, 1),
+                Span::new(position, position + 1),
+            );
+        }
+
+        assert_eq!(index.len(), 100_000);
+        assert_eq!(
+            index.first_overlap(range(1, 1, 199_999, 1)),
+            Some(Span::new(0, 1))
+        );
+    }
+
+    #[test]
+    fn lowering_reports_the_earliest_source_order_overlap() {
+        let source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\nfirst\n@end\n@block C1 csv\nsecond\n@end\n@block A1 csv\na,b,c\n@end\n";
+        let document = crate::parse(source);
+
+        let overlap = document
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code.as_str() == "MS1302")
+            .unwrap();
+        assert_eq!(overlap.related.len(), 1);
+        let first = source
+            .windows(b"@block A1 csv".len())
+            .position(|window| window == b"@block A1 csv")
+            .unwrap();
+        let current = source
+            .windows(b"@block A1 csv".len())
+            .rposition(|window| window == b"@block A1 csv")
+            .unwrap();
+        assert_eq!(
+            usize::try_from(overlap.primary.span.start).unwrap(),
+            current
+        );
+        assert_eq!(
+            usize::try_from(overlap.related[0].span.span.start).unwrap(),
+            first
+        );
+        assert_eq!(overlap.related[0].message, "first declared here");
+    }
+
+    #[test]
+    fn rejected_table_still_reserves_before_identifier_validation() {
+        let source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@table \"bad\" A1 csv\nHeader\n@end\n@block A1 csv\noverlap\n@end\n";
+        let document = crate::parse(source);
+
+        assert_eq!(
+            document
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code.as_str())
+                .collect::<Vec<_>>(),
+            ["MS1201", "MS1302"]
+        );
+        let table_start = source
+            .windows(b"@table".len())
+            .position(|window| window == b"@table")
+            .unwrap();
+        assert_eq!(
+            usize::try_from(document.diagnostics[1].related[0].span.span.start).unwrap(),
+            table_start
+        );
+    }
+
+    #[test]
+    fn table_reservation_includes_header_and_body_cells() {
+        let source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@table values B2 csv\nFirst,Second\n1,2\n@end\n@block C3 csv\noverlap\n@end\n";
+        let document = crate::parse(source);
+
+        assert_eq!(
+            document
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code.as_str())
+                .collect::<Vec<_>>(),
+            ["MS1302"]
+        );
+        let table_start = source
+            .windows(b"@table".len())
+            .position(|window| window == b"@table")
+            .unwrap();
+        assert_eq!(
+            usize::try_from(document.diagnostics[0].related[0].span.span.start).unwrap(),
+            table_start
+        );
+    }
+
+    #[test]
+    fn reservation_index_resets_at_sheet_boundaries() {
+        let source = b"#!marksheet 0.1\n@sheet first \"First\"\n@block A1 csv\none\n@end\n@sheet second \"Second\"\n@block A1 csv\ntwo\n@end\n";
+        let document = crate::parse(source);
+
+        assert!(!document.has_errors(), "{:?}", document.diagnostics);
+        assert_eq!(document.workbook.unwrap().sheets.len(), 2);
+    }
+
+    #[test]
+    #[ignore = "corpus-scale reservation regression"]
+    fn parses_one_hundred_thousand_reservations_with_explicit_limit() {
+        let mut source = String::from("#!marksheet 0.1\n@sheet s \"Large\"\n");
+        for column in 1..=100_000 {
+            let coordinate = Coordinate::new(column, 1).unwrap();
+            writeln!(source, "@block {coordinate} csv\nx\n@end").unwrap();
+        }
+        let document = crate::parse_with_options_and_limits(
+            source.as_bytes(),
+            &ParseOptions::default(),
+            &SyntaxLimits {
+                max_reservations_per_sheet: Some(100_000),
+                ..SyntaxLimits::unbounded()
+            },
+        );
+
+        assert!(!document.has_errors(), "{:?}", document.diagnostics);
+        assert_eq!(document.workbook.unwrap().sheets[0].items.len(), 100_000);
+    }
 }

@@ -276,11 +276,30 @@ fn add_block(
 ) -> Result<(), PrepareError> {
     validate_block_shape(block, &prepared.id)?;
     let range = block.footprint()?.range()?;
-    if let Some(existing) = prepared
-        .footprints
-        .iter()
-        .find(|existing| existing.range.overlaps(range))
-    {
+    let mut first_overlap = None;
+    for (row_offset, row) in block.cells.iter().enumerate() {
+        let row_offset =
+            u64::try_from(row_offset).map_err(|_| PrepareError::SourceOrderOverflow)?;
+        for column_offset in 0..row.len() {
+            let column_offset =
+                u64::try_from(column_offset).map_err(|_| PrepareError::SourceOrderOverflow)?;
+            let coordinate = block.anchor.offset(column_offset, row_offset)?;
+            if let Some(existing) = prepared.authored_cells.get(&coordinate) {
+                first_overlap = Some(
+                    first_overlap.map_or(existing.footprint_order, |current: u64| {
+                        current.min(existing.footprint_order)
+                    }),
+                );
+            }
+        }
+    }
+    if let Some(first_overlap) = first_overlap {
+        let position =
+            usize::try_from(first_overlap).map_err(|_| PrepareError::SourceOrderOverflow)?;
+        let existing = prepared
+            .footprints
+            .get(position)
+            .ok_or(PrepareError::SourceOrderOverflow)?;
         return Err(PrepareError::OverlappingFootprints {
             sheet: prepared.id.clone(),
             first_origin: existing.origin,
@@ -497,8 +516,8 @@ fn validate_name(
 #[cfg(test)]
 mod tests {
     use marksheet_model::{
-        Block, Cell, Coordinate, Fill, FillTarget, FormulaSource, Name, NameId, NameTarget, Sheet,
-        SheetId, SheetItem, SheetRange, Table, TableId, Value, Workbook,
+        Block, ByteSpan, Cell, Coordinate, Fill, FillTarget, FormulaSource, Name, NameId,
+        NameTarget, Origin, Sheet, SheetId, SheetItem, SheetRange, Table, TableId, Value, Workbook,
     };
 
     use super::*;
@@ -538,6 +557,15 @@ mod tests {
         }
     }
 
+    fn source_origin(start: u64) -> Origin {
+        Origin {
+            span: ByteSpan {
+                start,
+                end: start + 1,
+            },
+        }
+    }
+
     #[test]
     fn keeps_authored_blanks_distinct_from_absent_cells() {
         let prepared = PreparedWorkbook::build(
@@ -569,6 +597,64 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, PrepareError::MalformedBlock { .. }));
+    }
+
+    #[test]
+    fn overlap_error_keeps_the_earliest_source_footprint_origin() {
+        let first_origin = source_origin(10);
+        let second_origin = source_origin(20);
+        let candidate_origin = source_origin(30);
+        let mut first = block("C1", &[&[Value::Blank]]);
+        first.origin = Some(first_origin);
+        let mut second = block("A1", &[&[Value::Blank]]);
+        second.origin = Some(second_origin);
+        let mut candidate = block("A1", &[&[Value::Blank, Value::Blank, Value::Blank]]);
+        candidate.origin = Some(candidate_origin);
+
+        let error = PreparedWorkbook::build(
+            &workbook(vec![
+                SheetItem::Block(first),
+                SheetItem::Block(second),
+                SheetItem::Block(candidate),
+            ]),
+            PrepareLimits::default(),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            PrepareError::OverlappingFootprints {
+                sheet: id("main"),
+                first_origin: Some(first_origin),
+                second_origin: Some(candidate_origin),
+            }
+        );
+    }
+
+    #[test]
+    fn authored_cell_overlap_check_handles_final_u64_coordinate() {
+        let final_coordinate = Coordinate::new(u64::MAX, u64::MAX).unwrap();
+        let first_origin = source_origin(40);
+        let second_origin = source_origin(50);
+        let mut first = Block::new(final_coordinate, vec![vec![Cell::new(Value::Blank)]]).unwrap();
+        first.origin = Some(first_origin);
+        let mut second = Block::new(final_coordinate, vec![vec![Cell::new(Value::Blank)]]).unwrap();
+        second.origin = Some(second_origin);
+
+        let error = PreparedWorkbook::build(
+            &workbook(vec![SheetItem::Block(first), SheetItem::Block(second)]),
+            PrepareLimits::default(),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            PrepareError::OverlappingFootprints {
+                sheet: id("main"),
+                first_origin: Some(first_origin),
+                second_origin: Some(second_origin),
+            }
+        );
     }
 
     #[test]

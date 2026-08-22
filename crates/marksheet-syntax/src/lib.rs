@@ -48,7 +48,8 @@ pub struct SyntaxLimits {
     /// marker cannot itself be hidden.
     pub max_diagnostics: Option<usize>,
     /// Maximum non-overlapping block and table footprints accepted on one
-    /// sheet. This bounds the current pairwise overlap validation.
+    /// sheet. Together with [`Self::max_csv_cells`], this bounds the retained
+    /// footprint index and its overlap-validation work.
     pub max_reservations_per_sheet: Option<usize>,
 }
 
