@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use marksheet_model::{ByteSpan, Coordinate, NameId, SheetId, StyleId, TableId};
 
-use crate::cst::{BareCsv, Cst, CsvBlock, CsvKind, Directive, ExtensionBlock, Line, Node, Span};
+use crate::cst::{
+    AlignedGrid, BareCsv, Cst, CsvBlock, CsvKind, Directive, ExtensionBlock, Line, Node, Span,
+};
 use crate::{BARE_CSV_BLOCK_ANCHOR, BARE_CSV_SHEET_ID};
 
 /// A directive's exact outer-language source spelling.
@@ -27,8 +29,19 @@ pub struct DirectiveLocation {
 /// The exact CSV field that authored a cell.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CellLocation {
-    /// Field spelling, including CSV quotes when present.
+    /// Field spelling, including CSV quotes when present, or the trimmed token
+    /// of an aligned-grid cell.
     pub field: ByteSpan,
+    /// Semantic token spelling. This is equal to [`Self::field`] for CSV and
+    /// excludes nonsemantic edge padding for aligned-grid cells.
+    pub token: ByteSpan,
+    /// Complete authored cell segment. This equals [`Self::field`] for CSV
+    /// and includes edge padding for aligned-grid cells.
+    pub segment: ByteSpan,
+    /// Nonsemantic ASCII space/tab padding before [`Self::token`].
+    pub leading_padding: ByteSpan,
+    /// Nonsemantic ASCII space/tab padding after [`Self::token`].
+    pub trailing_padding: ByteSpan,
     /// Record spelling, excluding its record-ending newline.
     pub record: ByteSpan,
     /// The enclosing `@block` or `@table` construct, or the complete bare CSV
@@ -66,6 +79,13 @@ pub struct CsvBlockLocation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BareCsvLocation {
     /// The complete bare CSV payload.
+    pub payload: ByteSpan,
+}
+
+/// Exact source location for a markerless aligned-grid payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AlignedGridLocation {
+    /// The complete aligned-grid payload.
     pub payload: ByteSpan,
 }
 
@@ -180,6 +200,7 @@ pub struct SourceMap {
     directives: Vec<DirectiveLocation>,
     csv_blocks: Vec<CsvBlockLocation>,
     bare_csv: Option<BareCsvLocation>,
+    aligned_grid: Option<AlignedGridLocation>,
     sheets: Vec<SheetLocation>,
     names: Vec<NameLocation>,
     styles: Vec<StyleLocation>,
@@ -224,6 +245,12 @@ impl SourceMap {
         self.bare_csv
     }
 
+    /// The exact aligned-grid payload, when the CST selected that profile.
+    #[must_use]
+    pub const fn aligned_grid(&self) -> Option<AlignedGridLocation> {
+        self.aligned_grid
+    }
+
     /// Every recognized sheet declaration in source order.
     #[must_use]
     pub fn sheets(&self) -> &[SheetLocation] {
@@ -266,7 +293,7 @@ impl SourceMap {
         &self.trivia
     }
 
-    /// Looks up an unambiguous authored CSV cell.
+    /// Looks up an unambiguous authored grid cell.
     #[must_use]
     pub fn cell(&self, sheet: &SheetId, coordinate: Coordinate) -> Option<CellLocation> {
         self.cells
@@ -349,6 +376,7 @@ impl<'a> Builder<'a> {
                 Node::Directive(directive) => self.visit_directive(index, directive),
                 Node::CsvBlock(block) => self.visit_csv_block(block),
                 Node::BareCsv(csv) => self.visit_bare_csv(csv),
+                Node::AlignedGrid(grid) => self.visit_aligned_grid(grid),
                 Node::Extension(extension) => self.visit_extension(extension),
                 Node::Comment(line) => self.visit_trivia(TriviaKind::Comment, *line),
                 Node::Blank(line) => self.visit_trivia(TriviaKind::Blank, *line),
@@ -544,6 +572,10 @@ impl<'a> Builder<'a> {
                     },
                     CellLocation {
                         field: byte_span(field.span),
+                        token: byte_span(field.span),
+                        segment: byte_span(field.span),
+                        leading_padding: ByteSpan::empty(field.span.start as u64),
+                        trailing_padding: ByteSpan::empty(field.span.end as u64),
                         record: byte_span(record.span),
                         container: byte_span(block.span),
                     },
@@ -582,8 +614,54 @@ impl<'a> Builder<'a> {
                     },
                     CellLocation {
                         field: byte_span(field.span),
+                        token: byte_span(field.span),
+                        segment: byte_span(field.span),
+                        leading_padding: ByteSpan::empty(field.span.start as u64),
+                        trailing_padding: ByteSpan::empty(field.span.end as u64),
                         record: byte_span(record.span),
                         container: byte_span(csv.span),
+                    },
+                );
+            }
+        }
+    }
+
+    fn visit_aligned_grid(&mut self, grid: &AlignedGrid) {
+        // The aligned form carries the same implicit sheet and A1 anchor as
+        // bare CSV, but each cell additionally retains its padded segment.
+        let sheet = SheetId::parse(BARE_CSV_SHEET_ID)
+            .expect("the implicit aligned-grid sheet identifier is valid");
+        let anchor = Coordinate::parse(BARE_CSV_BLOCK_ANCHOR)
+            .expect("the implicit aligned-grid block anchor is valid");
+        self.map.aligned_grid = Some(AlignedGridLocation {
+            payload: byte_span(grid.body),
+        });
+        for (row_offset, record) in grid.records.iter().enumerate() {
+            let Some(row_offset) = u64::try_from(row_offset).ok() else {
+                break;
+            };
+            for (column_offset, field) in record.fields.iter().enumerate() {
+                let Some(column_offset) = u64::try_from(column_offset).ok() else {
+                    break;
+                };
+                let Ok(coordinate) = anchor.offset(column_offset, row_offset) else {
+                    continue;
+                };
+                insert_unambiguous(
+                    &mut self.map.cells,
+                    &mut self.ambiguous_cells,
+                    CellKey {
+                        sheet: sheet.clone(),
+                        coordinate,
+                    },
+                    CellLocation {
+                        field: byte_span(field.token),
+                        token: byte_span(field.token),
+                        segment: byte_span(field.segment),
+                        leading_padding: byte_span(field.leading_padding),
+                        trailing_padding: byte_span(field.trailing_padding),
+                        record: byte_span(record.span),
+                        container: byte_span(grid.span),
                     },
                 );
             }

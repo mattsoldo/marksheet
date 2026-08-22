@@ -16,14 +16,14 @@ pub mod cst;
 
 use marksheet_model::{Diagnostic, Severity, Workbook};
 
-pub use cst::{BareCsv, Cst};
+pub use cst::{AlignedField, AlignedGrid, AlignedRecord, BareCsv, Cst};
 pub use format::canonicalize;
 pub use lower::ParseOptions;
 pub use serialize::serialize_workbook;
 pub use source_map::{
-    ApplyLocation, BareCsvLocation, CellLocation, CsvBlockLocation, DirectiveLocation,
-    ExtensionLocation, FillLocation, NameLocation, SheetLocation, SourceMap, StyleLocation,
-    TriviaKind, TriviaLocation,
+    AlignedGridLocation, ApplyLocation, BareCsvLocation, CellLocation, CsvBlockLocation,
+    DirectiveLocation, ExtensionLocation, FillLocation, NameLocation, SheetLocation, SourceMap,
+    StyleLocation, TriviaKind, TriviaLocation,
 };
 
 /// Stable ID of the single implicit sheet in a bare CSV document.
@@ -38,6 +38,9 @@ pub const BARE_CSV_BLOCK_ANCHOR: &str = "A1";
 pub enum SourceForm {
     /// A version-marker-prefixed Marksheet document using the rich grammar.
     Extended,
+    /// A markerless, whitespace-qualified aligned grid with implicit workbook
+    /// semantics.
+    AlignedGrid,
     /// A plain RFC 4180-style CSV payload with implicit Marksheet semantics.
     BareCsv,
 }
@@ -63,6 +66,33 @@ impl std::fmt::Display for PromoteBareCsvError {
 
 impl std::error::Error for PromoteBareCsvError {}
 
+/// Why an aligned-grid document cannot be promoted to rich Marksheet source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromoteAlignedGridError {
+    /// The parsed input was not selected as aligned-grid source.
+    NotAlignedGrid,
+    /// The aligned-grid source has diagnostics, so transcoding it would give a
+    /// malformed document a misleading new representation.
+    InvalidDocument,
+    /// A decoded carriage return cannot be represented in Marksheet CSV,
+    /// where every bare CR is forbidden even inside a quoted field.
+    CarriageReturnInCell,
+}
+
+impl std::fmt::Display for PromoteAlignedGridError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAlignedGrid => formatter.write_str("document is not an aligned grid"),
+            Self::InvalidDocument => formatter.write_str("aligned-grid document is invalid"),
+            Self::CarriageReturnInCell => {
+                formatter.write_str("aligned-grid cell contains an unrepresentable carriage return")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PromoteAlignedGridError {}
+
 /// Configurable resource limits for the outer syntax parser.
 ///
 /// Each `Some` value is an enforced inclusive maximum. `None` disables that
@@ -75,10 +105,11 @@ pub struct SyntaxLimits {
     pub max_input_bytes: Option<usize>,
     /// Maximum physical lines accepted before syntax classification begins.
     pub max_physical_lines: Option<usize>,
-    /// Maximum raw bytes in one CSV field, including CSV quotes and embedded
-    /// newlines but excluding its following delimiter or record newline.
+    /// Maximum raw bytes in one grid field. For CSV this includes CSV quotes
+    /// and embedded newlines; for aligned-grid source it includes the complete
+    /// padded segment. It excludes the following delimiter or record newline.
     pub max_csv_field_bytes: Option<usize>,
-    /// Maximum CSV fields decoded across the complete document.
+    /// Maximum grid fields decoded across the complete document.
     pub max_csv_cells: Option<usize>,
     /// Maximum retained diagnostics. A finite value reserves its final slot
     /// for a visible resource-limit marker; zero is treated as one so the
@@ -249,6 +280,13 @@ impl ParsedDocument {
         matches!(self.source_form, SourceForm::BareCsv)
     }
 
+    /// Reports whether content sniffing selected the markerless aligned-grid
+    /// profile.
+    #[must_use]
+    pub const fn is_aligned_grid(&self) -> bool {
+        matches!(self.source_form, SourceForm::AlignedGrid)
+    }
+
     #[must_use]
     pub fn has_errors(&self) -> bool {
         self.diagnostics
@@ -328,11 +366,7 @@ pub fn parse_with_options_and_limits(
     ParsedDocument {
         source: source.to_vec(),
         resource_limit_exceeded,
-        source_form: if scanned.bare_csv {
-            SourceForm::BareCsv
-        } else {
-            SourceForm::Extended
-        },
+        source_form: scanned.source_form,
         cst: scanned.cst,
         source_map,
         workbook,
@@ -408,6 +442,75 @@ fn promotion_payload(source: &[u8], csv: &BareCsv) -> Vec<u8> {
     }
     payload.extend_from_slice(&source[cursor..]);
     payload
+}
+
+/// Promotes valid aligned-grid source to the rich Marksheet profile.
+///
+/// The decoded cell spellings are transcoded to RFC 4180 CSV in the standard
+/// implicit A1 block. Nonsemantic alignment padding and JSON transport syntax
+/// are intentionally not preserved; workbook semantics and scalar/formula
+/// source spellings are.
+///
+/// # Errors
+///
+/// Returns an error for another source form, an invalid document, or a decoded
+/// carriage return that has no legal Marksheet CSV representation.
+pub fn promote_aligned_grid(document: &ParsedDocument) -> Result<Vec<u8>, PromoteAlignedGridError> {
+    if !document.is_aligned_grid() {
+        return Err(PromoteAlignedGridError::NotAlignedGrid);
+    }
+    if document.has_errors() {
+        return Err(PromoteAlignedGridError::InvalidDocument);
+    }
+    let [cst::Node::AlignedGrid(grid)] = document.cst.nodes.as_slice() else {
+        return Err(PromoteAlignedGridError::InvalidDocument);
+    };
+
+    let mut payload = Vec::new();
+    for record in &grid.records {
+        for (index, field) in record.fields.iter().enumerate() {
+            if index != 0 {
+                payload.push(b',');
+            }
+            if field.decoded.contains('\r') {
+                return Err(PromoteAlignedGridError::CarriageReturnInCell);
+            }
+            let protect_end = record.fields.len() == 1 && field.decoded == "@end";
+            push_promotion_csv_field(&mut payload, &field.decoded, protect_end);
+        }
+        payload.push(b'\n');
+    }
+
+    let mut output = Vec::with_capacity(payload.len() + 80);
+    output.extend_from_slice(b"#!marksheet 0.1\n@sheet ");
+    output.extend_from_slice(BARE_CSV_SHEET_ID.as_bytes());
+    output.extend_from_slice(b" \"");
+    output.extend_from_slice(BARE_CSV_SHEET_LABEL.as_bytes());
+    output.extend_from_slice(b"\"\n@block ");
+    output.extend_from_slice(BARE_CSV_BLOCK_ANCHOR.as_bytes());
+    output.extend_from_slice(b" csv\n");
+    output.extend_from_slice(&payload);
+    output.extend_from_slice(b"@end\n");
+    Ok(output)
+}
+
+fn push_promotion_csv_field(output: &mut Vec<u8>, value: &str, force: bool) {
+    let quote = force
+        || value
+            .bytes()
+            .any(|byte| matches!(byte, b',' | b'"' | b'\n' | b'\r'));
+    if !quote {
+        output.extend_from_slice(value.as_bytes());
+        return;
+    }
+    output.push(b'"');
+    for byte in value.bytes() {
+        output.push(byte);
+        if byte == b'"' {
+            output.push(byte);
+        }
+    }
+    output.push(b'"');
 }
 
 #[cfg(test)]

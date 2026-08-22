@@ -7,7 +7,7 @@ use marksheet_calc::{
 use marksheet_model::{Coordinate, Range, Value, canonical_number};
 
 use crate::ParsedDocument;
-use crate::cst::{CsvBlock, CsvRecord, Directive, ExtensionBlock, Node};
+use crate::cst::{AlignedGrid, CsvBlock, CsvRecord, Directive, ExtensionBlock, Node};
 use crate::diagnostic::Diagnostic;
 use crate::tokens::{split_target_and_rest, split_tokens};
 
@@ -53,6 +53,9 @@ pub fn canonicalize(document: &ParsedDocument) -> Result<Vec<u8>, Vec<Diagnostic
                     canonicalize_formulas,
                 );
             }
+            Node::AlignedGrid(grid) => {
+                format_aligned_grid(&mut output, grid, canonicalize_formulas);
+            }
             Node::Extension(extension) => {
                 format_extension(&mut output, source, extension, canonicalize_formulas);
             }
@@ -63,7 +66,7 @@ pub fn canonicalize(document: &ParsedDocument) -> Result<Vec<u8>, Vec<Diagnostic
     // deliberately represented by the CSV parser.  `format_csv_records`
     // always writes the canonical terminating newline for a non-empty bare
     // document, so preserve that complete record sequence as-is.
-    if document.is_bare_csv() {
+    if document.is_bare_csv() || document.is_aligned_grid() {
         return Ok(output);
     }
     while output.last() == Some(&b'\n') {
@@ -71,6 +74,29 @@ pub fn canonicalize(document: &ParsedDocument) -> Result<Vec<u8>, Vec<Diagnostic
     }
     output.push(b'\n');
     Ok(output)
+}
+
+fn format_aligned_grid(output: &mut Vec<u8>, grid: &AlignedGrid, canonicalize_formulas: bool) {
+    for (row_index, record) in grid.records.iter().enumerate() {
+        for (column_index, field) in record.fields.iter().enumerate() {
+            if column_index != 0 {
+                output.extend_from_slice(b" \xe2\x94\x82 ");
+            }
+            let scalar = canonical_scalar(
+                &Value::from_csv_field(&field.decoded),
+                canonicalize_formulas,
+            );
+            let protect_source_form = row_index == 0
+                && column_index == 0
+                && (scalar.starts_with("#!marksheet") || scalar.starts_with('\u{feff}'));
+            output.extend_from_slice(
+                aligned_quote(&scalar, protect_source_form)
+                    .expect("validated UTF-8 scalar values always JSON-encode")
+                    .as_bytes(),
+            );
+        }
+        output.push(b'\n');
+    }
 }
 
 fn ensure_one_blank_line(output: &mut Vec<u8>) {
@@ -372,6 +398,22 @@ fn csv_quote(value: &str, force: bool) -> String {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
         value.to_owned()
+    }
+}
+
+/// JSON-encodes an aligned token precisely when its bare spelling could lose
+/// semantic whitespace, become a delimiter, or violate the one-line cell
+/// grammar.  Quoting carries scalar spelling rather than a forced Text type.
+fn aligned_quote(value: &str, force: bool) -> Result<String, serde_json::Error> {
+    let needs_quote = force
+        || matches!(value.chars().next(), Some(' ' | '\t' | '"'))
+        || matches!(value.chars().next_back(), Some(' ' | '\t'))
+        || value.contains('│')
+        || value.chars().any(char::is_control);
+    if needs_quote {
+        serde_json::to_string(value)
+    } else {
+        Ok(value.to_owned())
     }
 }
 

@@ -1,16 +1,16 @@
 //! Bytewise scanner for outer Marksheet syntax and embedded CSV.
 
 use crate::cst::{
-    BareCsv, Cst, CsvBlock, CsvField, CsvKind, CsvRecord, Directive, ExtensionBlock, Line, Node,
-    Span,
+    AlignedField, AlignedGrid, AlignedRecord, BareCsv, Cst, CsvBlock, CsvField, CsvKind, CsvRecord,
+    Directive, ExtensionBlock, Line, Node, Span,
 };
 use crate::diagnostic::error;
-use crate::{DiagnosticCollector, SyntaxLimits};
+use crate::{DiagnosticCollector, SourceForm, SyntaxLimits};
 use marksheet_model::{Coordinate, TableId};
 
 pub(crate) struct ScanResult {
     pub cst: Cst,
-    pub bare_csv: bool,
+    pub source_form: SourceForm,
 }
 
 pub(crate) fn scan(
@@ -18,7 +18,7 @@ pub(crate) fn scan(
     limits: &SyntaxLimits,
     diagnostics: &mut DiagnosticCollector,
 ) -> ScanResult {
-    let extended = is_extended_document(source);
+    let source_form = detect_source_form(source);
     if limits
         .max_input_bytes
         .is_some_and(|maximum| source.len() > maximum)
@@ -29,7 +29,7 @@ pub(crate) fn scan(
             format!("syntax input exceeds the limit of {maximum} bytes"),
             Span::new(maximum.min(source.len()), source.len()),
         );
-        return empty_scan(source, !extended);
+        return empty_scan(source, source_form);
     }
     if let Some(maximum) = limits.max_physical_lines {
         if let Some(excess) = first_excess_physical_line(source, maximum) {
@@ -38,7 +38,7 @@ pub(crate) fn scan(
                 format!("syntax input exceeds the limit of {maximum} physical lines"),
                 excess,
             );
-            return empty_scan(source, !extended);
+            return empty_scan(source, source_form);
         }
     }
 
@@ -73,17 +73,17 @@ pub(crate) fn scan(
         ));
     }
 
-    if extended {
-        scanner.run();
-    } else {
-        scanner.scan_bare_csv();
+    match source_form {
+        SourceForm::Extended => scanner.run(),
+        SourceForm::AlignedGrid => scanner.scan_aligned_grid(),
+        SourceForm::BareCsv => scanner.scan_bare_csv(),
     }
     ScanResult {
         cst: Cst {
             nodes: scanner.nodes,
             span: Span::new(0, source.len()),
         },
-        bare_csv: !extended,
+        source_form,
     }
 }
 
@@ -97,13 +97,35 @@ fn is_extended_document(source: &[u8]) -> bool {
         .starts_with(b"#!marksheet")
 }
 
-fn empty_scan(source: &[u8], bare_csv: bool) -> ScanResult {
+/// Selects the content-defined source form.  This precedence is observable:
+/// a malformed rich header never falls through to aligned or CSV, and the
+/// markerless aligned signature is considered only after rich selection.
+fn detect_source_form(source: &[u8]) -> SourceForm {
+    if is_extended_document(source) {
+        SourceForm::Extended
+    } else if is_aligned_grid_document(source) {
+        SourceForm::AlignedGrid
+    } else {
+        SourceForm::BareCsv
+    }
+}
+
+fn is_aligned_grid_document(source: &[u8]) -> bool {
+    let start = usize::from(source.starts_with(&[0xef, 0xbb, 0xbf])) * 3;
+    if start >= source.len() {
+        return false;
+    }
+    let line = physical_line(source, start);
+    !aligned_delimiters(source, line.content).is_empty()
+}
+
+fn empty_scan(source: &[u8], source_form: SourceForm) -> ScanResult {
     ScanResult {
         cst: Cst {
             nodes: Vec::new(),
             span: Span::new(0, source.len()),
         },
-        bare_csv,
+        source_form,
     }
 }
 
@@ -194,6 +216,29 @@ impl Scanner<'_, '_> {
             parse_csv(self.source, body, self.diagnostics).0
         };
         self.nodes.push(Node::BareCsv(BareCsv {
+            body,
+            records,
+            span: body,
+        }));
+        self.offset = self.source.len();
+    }
+
+    fn scan_aligned_grid(&mut self) {
+        let body = Span::new(0, self.source.len());
+        let records = if self.diagnostics.resource_limit_exceeded() {
+            Vec::new()
+        } else if self.limits.max_csv_field_bytes.is_none() && self.limits.max_csv_cells.is_none() {
+            parse_aligned_grid(self.source, body, self.diagnostics)
+        } else if let Err(limit) =
+            check_aligned_grid_limits(self.source, body, self.limits, &mut self.csv_cells)
+        {
+            self.diagnostics
+                .resource_limit("MS1102", limit.message, limit.span);
+            Vec::new()
+        } else {
+            parse_aligned_grid(self.source, body, self.diagnostics)
+        };
+        self.nodes.push(Node::AlignedGrid(AlignedGrid {
             body,
             records,
             span: body,
@@ -470,6 +515,104 @@ fn csv_header_requires_recovery(source: &[u8], directive: &Directive, kind: CsvK
             .is_none()
 }
 
+const ALIGNED_DELIMITER: &[u8; 3] = &[0xe2, 0x94, 0x82];
+
+/// Finds every structural aligned-grid delimiter in one physical row.
+///
+/// A valid JSON string shields an otherwise qualified bar only when that
+/// string is the complete trimmed cell.  If the string is malformed, this
+/// deliberately falls back to ordinary delimiter scanning so an invalid quote
+/// cannot hide the signature that selected the aligned form.
+fn aligned_delimiters(source: &[u8], content: Span) -> Vec<usize> {
+    let mut delimiters = Vec::new();
+    let mut segment_start = content.start;
+    while let Some(delimiter) = next_aligned_delimiter(source, segment_start, content) {
+        delimiters.push(delimiter);
+        segment_start = delimiter + ALIGNED_DELIMITER.len();
+    }
+    delimiters
+}
+
+fn next_aligned_delimiter(source: &[u8], segment_start: usize, content: Span) -> Option<usize> {
+    if let Some(cell_end) = valid_aligned_json_cell(source, segment_start, content.end) {
+        return match cell_end {
+            AlignedJsonCellEnd::RowEdge => None,
+            AlignedJsonCellEnd::Delimiter(delimiter) => Some(delimiter),
+        };
+    }
+    first_qualified_aligned_delimiter(source, segment_start, content)
+}
+
+enum AlignedJsonCellEnd {
+    RowEdge,
+    Delimiter(usize),
+}
+
+/// Returns the first delimiter after a valid whole-cell JSON string, if the
+/// current segment begins with one.  `None` means this segment is unquoted or
+/// malformed and its qualified delimiters are structural.
+fn valid_aligned_json_cell(
+    source: &[u8],
+    segment_start: usize,
+    line_end: usize,
+) -> Option<AlignedJsonCellEnd> {
+    let mut token_start = segment_start;
+    while token_start < line_end && is_ascii_horizontal_whitespace(source[token_start]) {
+        token_start += 1;
+    }
+    if source.get(token_start) != Some(&b'"') {
+        return None;
+    }
+    let token_end = json_string_end(source, token_start, line_end)?;
+    serde_json::from_slice::<String>(&source[token_start..token_end]).ok()?;
+
+    let mut after = token_end;
+    while after < line_end && is_ascii_horizontal_whitespace(source[after]) {
+        after += 1;
+    }
+    if after == line_end {
+        return Some(AlignedJsonCellEnd::RowEdge);
+    }
+    qualified_aligned_delimiter(source, after, Span::new(segment_start, line_end))
+        .then_some(AlignedJsonCellEnd::Delimiter(after))
+}
+
+/// Locates an unescaped closing quote without treating malformed JSON as
+/// valid. Full JSON validation remains with `serde_json` above.
+fn json_string_end(source: &[u8], start: usize, end: usize) -> Option<usize> {
+    let mut cursor = start + 1;
+    while cursor < end {
+        match source[cursor] {
+            b'\\' => cursor = cursor.checked_add(2)?,
+            b'"' => return Some(cursor + 1),
+            _ => cursor += 1,
+        }
+    }
+    None
+}
+
+fn first_qualified_aligned_delimiter(source: &[u8], start: usize, content: Span) -> Option<usize> {
+    let mut cursor = start;
+    while cursor + ALIGNED_DELIMITER.len() <= content.end {
+        if qualified_aligned_delimiter(source, cursor, content) {
+            return Some(cursor);
+        }
+        cursor += 1;
+    }
+    None
+}
+
+fn qualified_aligned_delimiter(source: &[u8], position: usize, content: Span) -> bool {
+    source.get(position..position + ALIGNED_DELIMITER.len()) == Some(ALIGNED_DELIMITER)
+        && (position == content.start || is_ascii_horizontal_whitespace(source[position - 1]))
+        && (position + ALIGNED_DELIMITER.len() == content.end
+            || is_ascii_horizontal_whitespace(source[position + ALIGNED_DELIMITER.len()]))
+}
+
+const fn is_ascii_horizontal_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t')
+}
+
 // One state machine owns quote transitions and exact spans; splitting it into
 // passes would risk disagreement at malformed recovery boundaries.
 struct CsvLimit {
@@ -560,6 +703,35 @@ fn check_csv_limits(
     Ok(())
 }
 
+fn check_aligned_grid_limits(
+    source: &[u8],
+    body: Span,
+    limits: &SyntaxLimits,
+    total_cells: &mut usize,
+) -> Result<(), CsvLimit> {
+    let mut cursor = body.start;
+    while cursor < body.end {
+        let line = physical_line(source, cursor);
+        let mut segment_start = line.content.start;
+        loop {
+            let delimiter = next_aligned_delimiter(source, segment_start, line.content);
+            let segment_end = delimiter.unwrap_or(line.content.end);
+            check_csv_field_bytes(segment_start, segment_end, limits.max_csv_field_bytes)?;
+            accept_csv_cell(
+                Span::new(segment_start, segment_end),
+                total_cells,
+                limits.max_csv_cells,
+            )?;
+            let Some(delimiter) = delimiter else {
+                break;
+            };
+            segment_start = delimiter + ALIGNED_DELIMITER.len();
+        }
+        cursor = line.span.end;
+    }
+    Ok(())
+}
+
 fn check_csv_field_bytes(
     field_start: usize,
     field_end: usize,
@@ -568,7 +740,7 @@ fn check_csv_field_bytes(
     if maximum.is_some_and(|maximum| field_end - field_start > maximum) {
         let maximum = maximum.expect("checked above");
         return Err(CsvLimit {
-            message: format!("CSV field exceeds the limit of {maximum} raw bytes"),
+            message: format!("grid field exceeds the limit of {maximum} raw bytes"),
             span: Span::new(field_start, field_end),
         });
     }
@@ -581,13 +753,13 @@ fn accept_csv_cell(
     maximum: Option<usize>,
 ) -> Result<(), CsvLimit> {
     let next = total_cells.checked_add(1).ok_or_else(|| CsvLimit {
-        message: "CSV cell count exceeds addressable resource limits".to_owned(),
+        message: "grid cell count exceeds addressable resource limits".to_owned(),
         span,
     })?;
     if maximum.is_some_and(|maximum| next > maximum) {
         let maximum = maximum.expect("checked above");
         return Err(CsvLimit {
-            message: format!("CSV cell count exceeds the limit of {maximum}"),
+            message: format!("grid cell count exceeds the limit of {maximum}"),
             span,
         });
     }
@@ -777,6 +949,102 @@ fn parse_csv(
     }
 
     (records, malformed)
+}
+
+/// Parses the aligned form one physical row at a time.  It intentionally does
+/// not reuse RFC 4180 decoding: aligned quotes are JSON strings, and the
+/// retained segment/padding spans make a local edit possible without
+/// reformatting a whole row.
+fn parse_aligned_grid(
+    source: &[u8],
+    body: Span,
+    diagnostics: &mut DiagnosticCollector,
+) -> Vec<AlignedRecord> {
+    let mut records = Vec::new();
+    let mut cursor = body.start;
+    while cursor < body.end {
+        let line = physical_line(source, cursor);
+        if &source[line.newline.range()] == b"\r" {
+            diagnostics.push(error(
+                "MS1004",
+                "bare carriage return is not a valid line ending",
+                line.newline,
+            ));
+            if diagnostics.resource_limit_exceeded() {
+                return Vec::new();
+            }
+        }
+
+        let delimiters = aligned_delimiters(source, line.content);
+        let mut fields = Vec::with_capacity(delimiters.len() + 1);
+        let mut segment_start = line.content.start;
+        for delimiter in delimiters
+            .into_iter()
+            .chain(std::iter::once(line.content.end))
+        {
+            fields.push(parse_aligned_field(
+                source,
+                Span::new(segment_start, delimiter),
+                diagnostics,
+            ));
+            if diagnostics.resource_limit_exceeded() {
+                return Vec::new();
+            }
+            segment_start = delimiter.saturating_add(ALIGNED_DELIMITER.len());
+        }
+        records.push(AlignedRecord {
+            span: line.content,
+            fields,
+            newline: line.newline,
+        });
+        cursor = line.span.end;
+    }
+    records
+}
+
+fn parse_aligned_field(
+    source: &[u8],
+    segment: Span,
+    diagnostics: &mut DiagnosticCollector,
+) -> AlignedField {
+    let mut token_start = segment.start;
+    while token_start < segment.end && is_ascii_horizontal_whitespace(source[token_start]) {
+        token_start += 1;
+    }
+    let mut token_end = segment.end;
+    while token_end > token_start && is_ascii_horizontal_whitespace(source[token_end - 1]) {
+        token_end -= 1;
+    }
+    let token = Span::new(token_start, token_end);
+    let (decoded, quoted) = if source.get(token.start) == Some(&b'"') {
+        match serde_json::from_slice::<String>(&source[token.range()]) {
+            Ok(decoded) => (decoded, true),
+            Err(_) => {
+                diagnostics.push(error(
+                    "MS1103",
+                    "aligned quoted cell must be exactly one valid JSON string",
+                    token,
+                ));
+                (
+                    String::from_utf8_lossy(&source[token.range()]).into_owned(),
+                    false,
+                )
+            }
+        }
+    } else {
+        (
+            String::from_utf8_lossy(&source[token.range()]).into_owned(),
+            false,
+        )
+    };
+    AlignedField {
+        segment,
+        token,
+        leading_padding: Span::new(segment.start, token.start),
+        trailing_padding: Span::new(token.end, segment.end),
+        decoded,
+        quoted,
+    }
 }
 
 #[cfg(test)]

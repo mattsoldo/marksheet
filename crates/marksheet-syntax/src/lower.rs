@@ -11,7 +11,10 @@ use marksheet_model::{
     Value, VerticalAlignment, Workbook, is_iso_4217_currency_code,
 };
 
-use crate::cst::{BareCsv, CsvBlock, CsvKind, CsvRecord, Directive, ExtensionBlock, Node, Span};
+use crate::cst::{
+    AlignedGrid, BareCsv, CsvBlock, CsvField, CsvKind, CsvRecord, Directive, ExtensionBlock, Node,
+    Span,
+};
 use crate::diagnostic::{error, formula_error, warning};
 use crate::tokens::{split_target_and_rest, split_tokens};
 use crate::{
@@ -40,6 +43,12 @@ pub(crate) fn lower(
         _ => None,
     }) {
         return lower_bare_csv(source, text, csv, options, limits, diagnostics);
+    }
+    if let Some(grid) = nodes.iter().find_map(|node| match node {
+        Node::AlignedGrid(grid) => Some(grid),
+        _ => None,
+    }) {
+        return lower_aligned_grid(source, text, grid, options, limits, diagnostics);
     }
     let mut lowerer = Lowerer {
         source: text,
@@ -127,6 +136,49 @@ fn lower_bare_csv(
         origin: None,
     });
     lowerer.lower_bare_csv(csv);
+    if lowerer.diagnostics.resource_limit_exceeded() {
+        return None;
+    }
+    lowerer.finish_sheet();
+    Some(lowerer.workbook)
+}
+
+fn lower_aligned_grid(
+    source: &[u8],
+    text: &str,
+    grid: &AlignedGrid,
+    options: &ParseOptions,
+    limits: &SyntaxLimits,
+    diagnostics: &mut DiagnosticCollector,
+) -> Option<Workbook> {
+    let mut lowerer = Lowerer {
+        source: text,
+        options,
+        limits,
+        workbook: Workbook::default(),
+        current_sheet: None,
+        diagnostics,
+        book_span: None,
+        saw_sheet_boundary: true,
+        sheet_ids: HashMap::new(),
+        style_ids: HashMap::new(),
+        value_ids: HashMap::new(),
+        table_headers: HashMap::new(),
+        reservations: FootprintReservations::default(),
+        pending_names: Vec::new(),
+    };
+    lowerer.workbook.origin = Some(origin(Span::new(0, source.len())));
+    let sheet = SheetId::parse(BARE_CSV_SHEET_ID)
+        .expect("the implicit aligned-grid sheet identifier is valid");
+    lowerer.sheet_ids.insert(sheet.to_string(), grid.span);
+    lowerer.current_sheet = Some(Sheet {
+        id: sheet,
+        label: BARE_CSV_SHEET_LABEL.to_owned(),
+        items: Vec::new(),
+        // There is no authored @sheet directive in aligned-grid source.
+        origin: None,
+    });
+    lowerer.lower_aligned_grid(grid);
     if lowerer.diagnostics.resource_limit_exceeded() {
         return None;
     }
@@ -291,6 +343,7 @@ impl Lowerer<'_, '_> {
             // constructed, so it cannot appear in this path.
             Node::Extension(extension) => self.lower_extension(extension),
             Node::BareCsv(_)
+            | Node::AlignedGrid(_)
             | Node::Header(_)
             | Node::Comment(_)
             | Node::Blank(_)
@@ -473,8 +526,11 @@ impl Lowerer<'_, '_> {
                 .iter()
                 .any(|record| record.fields.len() != width)
         {
-            self.diagnostics
-                .push(error("MS1204", "CSV records must be rectangular", csv.body));
+            self.diagnostics.push(error(
+                "MS1204",
+                "grid records must be rectangular",
+                csv.body,
+            ));
             return;
         }
         let mut cells = Vec::with_capacity(csv.records.len());
@@ -580,32 +636,59 @@ impl Lowerer<'_, '_> {
     }
 
     fn lower_bare_csv(&mut self, csv: &BareCsv) {
-        // An empty byte stream has no CSV record.  Treating it as a blank cell
-        // would make it indistinguishable from an authored empty record, so
-        // bare CSV requires at least one record.
-        if csv.records.is_empty() {
-            self.invalid(csv.body, "bare CSV requires at least one record");
+        self.lower_implicit_grid_records(&csv.records, csv.body, csv.span, "bare CSV");
+    }
+
+    fn lower_aligned_grid(&mut self, grid: &AlignedGrid) {
+        // Keep the lowering path shared with bare CSV. The aligned CST owns
+        // layout spans, while this short-lived view supplies the same decoded
+        // scalar/formula inputs that explicit CSV blocks use.
+        let records = grid
+            .records
+            .iter()
+            .map(|record| CsvRecord {
+                span: record.span,
+                fields: record
+                    .fields
+                    .iter()
+                    .map(|field| CsvField {
+                        span: field.token,
+                        decoded: field.decoded.clone(),
+                        quoted: field.quoted,
+                    })
+                    .collect(),
+                newline: record.newline,
+            })
+            .collect::<Vec<_>>();
+        self.lower_implicit_grid_records(&records, grid.body, grid.span, "aligned grid");
+    }
+
+    fn lower_implicit_grid_records(
+        &mut self,
+        records: &[CsvRecord],
+        body: Span,
+        span: Span,
+        source_name: &str,
+    ) {
+        // An empty byte stream has no record. Treating it as a blank cell
+        // would make it indistinguishable from an authored empty record.
+        if records.is_empty() {
+            self.invalid(body, format!("{source_name} requires at least one record"));
             return;
         }
         let anchor = Coordinate::parse(BARE_CSV_BLOCK_ANCHOR)
-            .expect("the implicit bare-CSV block anchor is valid");
-        self.validate_csv_formulas(&csv.records, Some(anchor));
-        let width = csv.records[0].fields.len();
-        if width == 0
-            || csv
-                .records
-                .iter()
-                .any(|record| record.fields.len() != width)
-        {
+            .expect("the implicit-grid block anchor is valid");
+        self.validate_csv_formulas(records, Some(anchor));
+        let width = records[0].fields.len();
+        if width == 0 || records.iter().any(|record| record.fields.len() != width) {
             self.diagnostics
-                .push(error("MS1204", "CSV records must be rectangular", csv.body));
+                .push(error("MS1204", "grid records must be rectangular", body));
             return;
         }
-        let Some(block) = self.block_from_csv_records(&csv.records, anchor, csv.body, csv.span)
-        else {
+        let Some(block) = self.block_from_csv_records(records, anchor, body, span) else {
             return;
         };
-        self.push_sheet_item(SheetItem::Block(block), csv.body);
+        self.push_sheet_item(SheetItem::Block(block), body);
     }
 
     fn block_from_csv_records(

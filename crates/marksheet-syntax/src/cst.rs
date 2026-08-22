@@ -100,6 +100,47 @@ pub struct BareCsv {
     pub span: Span,
 }
 
+/// A complete markerless aligned-grid document.
+///
+/// The aligned form has its own CST rather than borrowing CSV nodes: its
+/// padding is source-significant for lossless editing even though it has no
+/// workbook meaning.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AlignedGrid {
+    /// The complete aligned-grid payload.
+    pub body: Span,
+    pub records: Vec<AlignedRecord>,
+    pub span: Span,
+}
+
+/// One physical aligned-grid row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AlignedRecord {
+    /// Covers every cell segment and structural delimiter, but not its
+    /// record-ending newline.
+    pub span: Span,
+    pub fields: Vec<AlignedField>,
+    /// Exact CRLF, LF, bare CR, or empty span at EOF.
+    pub newline: Span,
+}
+
+/// One aligned-grid cell, retaining both semantic token and authored layout.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AlignedField {
+    /// Entire source segment between structural delimiters.
+    pub segment: Span,
+    /// The segment after nonsemantic ASCII space/tab edge padding is removed.
+    pub token: Span,
+    /// ASCII horizontal padding before [`Self::token`].
+    pub leading_padding: Span,
+    /// ASCII horizontal padding after [`Self::token`].
+    pub trailing_padding: Span,
+    /// Decoded JSON text for a valid quoted token, or literal token spelling.
+    pub decoded: String,
+    /// Whether `token` was exactly one valid JSON string.
+    pub quoted: bool,
+}
+
 /// A complete opaque extension instance.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExtensionBlock {
@@ -120,6 +161,7 @@ pub enum Node {
     Directive(Directive),
     CsvBlock(CsvBlock),
     BareCsv(BareCsv),
+    AlignedGrid(AlignedGrid),
     Extension(ExtensionBlock),
     /// Bytes that could not be classified as a valid outer construct.
     Recovery(Line),
@@ -135,6 +177,7 @@ impl Node {
             Self::Directive(directive) => directive.line.span,
             Self::CsvBlock(block) => block.span,
             Self::BareCsv(csv) => csv.span,
+            Self::AlignedGrid(grid) => grid.span,
             Self::Extension(extension) => extension.span,
         }
     }
@@ -152,5 +195,11 @@ impl Cst {
     #[must_use]
     pub fn is_bare_csv(&self) -> bool {
         matches!(self.nodes.as_slice(), [Node::BareCsv(_)])
+    }
+
+    /// Reports whether this CST consists of a single aligned-grid payload.
+    #[must_use]
+    pub fn is_aligned_grid(&self) -> bool {
+        matches!(self.nodes.as_slice(), [Node::AlignedGrid(_)])
     }
 }
