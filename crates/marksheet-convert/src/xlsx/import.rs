@@ -2095,17 +2095,18 @@ fn apply_number_format(
             if matches!(
                 style.number,
                 Some(NumberFormat::Decimal | NumberFormat::Percent | NumberFormat::Currency)
-            ) && let Some((_, fraction)) = significant.split_once('.')
-            {
-                let declared = fraction
-                    .chars()
-                    .take_while(|character| *character == '0')
-                    .count();
-                if declared > MAX_STYLE_DECIMALS {
-                    *clamped_decimals = true;
+            ) {
+                if let Some((_, fraction)) = significant.split_once('.') {
+                    let declared = fraction
+                        .chars()
+                        .take_while(|character| *character == '0')
+                        .count();
+                    if declared > MAX_STYLE_DECIMALS {
+                        *clamped_decimals = true;
+                    }
+                    style.decimals =
+                        Some(u8::try_from(declared.min(MAX_STYLE_DECIMALS)).unwrap_or(u8::MAX));
                 }
-                style.decimals =
-                    Some(u8::try_from(declared.min(MAX_STYLE_DECIMALS)).unwrap_or(u8::MAX));
             }
         }
     }
