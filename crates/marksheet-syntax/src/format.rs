@@ -233,9 +233,7 @@ fn canonical_property_value(value: &str) -> String {
         return canonical_json_string(value);
     }
     if let Ok(number) = value.parse::<f64>() {
-        if number.is_finite() {
-            return number.to_string();
-        }
+        return canonical_number(number).unwrap_or_else(|_| value.to_owned());
     }
     value.to_owned()
 }
@@ -314,7 +312,7 @@ fn text(source: &[u8], span: crate::cst::Span) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::canonicalize;
+    use super::{canonical_property_value, canonicalize};
     use crate::parse;
 
     fn canonical(source: &[u8]) -> Vec<u8> {
@@ -397,6 +395,41 @@ mod tests {
         let twice = canonical(&once);
 
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn directive_numeric_properties_use_model_canonical_spelling() {
+        let source = b"#!marksheet 0.1\n@style tiny font-size=0.0000001\n@sheet s \"Sheet\"\n@column a width=0.0000001\n@row 1 height=100000000000000000000\n";
+
+        let once = canonical(source);
+        assert_eq!(
+            once,
+            b"#!marksheet 0.1\n@style tiny font-size=1e-7\n\n@sheet s \"Sheet\"\n@column A width=1e-7\n@row 1 height=1e20\n"
+        );
+
+        let reparsed = parse(&once);
+        assert!(
+            !reparsed.has_errors(),
+            "canonical directive properties must remain valid: {:?}",
+            reparsed.diagnostics
+        );
+        assert_eq!(canonicalize(&reparsed).unwrap(), once);
+    }
+
+    #[test]
+    fn invalid_numeric_properties_are_not_canonicalized() {
+        let source = b"#!marksheet 0.1\n@style invalid font-size=.5\n@sheet s \"Sheet\"\n";
+        let document = parse(source);
+
+        assert!(document.has_errors());
+        assert!(canonicalize(&document).is_err());
+        assert_eq!(document.source_bytes(), source);
+    }
+
+    #[test]
+    fn non_finite_property_values_keep_their_raw_spelling() {
+        assert_eq!(canonical_property_value("NaN"), "NaN");
+        assert_eq!(canonical_property_value("not-a-number"), "not-a-number");
     }
 
     #[test]
