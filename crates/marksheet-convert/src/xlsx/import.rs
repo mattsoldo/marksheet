@@ -29,7 +29,7 @@ use crate::{
 };
 
 use super::{
-    package::{Package, relationships_part},
+    package::Package,
     xml::{
         attribute, invalid, is_xml_character, local_name, required_attribute, resource,
         xlsx_location,
@@ -157,13 +157,19 @@ fn import_xlsx_inner(
     limits: ConversionLimits,
 ) -> Result<Conversion<Workbook>, ConvertError> {
     let package = Package::open(bytes, limits)?;
-    let mut workbook_info = parse_workbook(package.xml_part("xl/workbook.xml", limits)?, limits)?;
+    let workbook_part = package.workbook_part().to_owned();
+    let workbook_relationships_part = package.relationship_part_name(&workbook_part);
+    let mut workbook_info = parse_workbook(
+        package.xml_part(&workbook_part, limits)?,
+        &workbook_part,
+        limits,
+    )?;
     if workbook_info.sheets.is_empty() {
-        return Err(invalid("xl/workbook.xml", "workbook contains no sheets"));
+        return Err(invalid(&workbook_part, "workbook contains no sheets"));
     }
     if workbook_info.sheets.len() > limits.max_sheets {
         return Err(resource(
-            "xl/workbook.xml",
+            &workbook_part,
             "sheet count exceeds the configured limit",
         ));
     }
@@ -172,19 +178,19 @@ fn import_xlsx_inner(
             .sheets
             .iter()
             .map(|sheet| sheet.label.as_str()),
-        "xl/workbook.xml",
+        &workbook_part,
         "sheet label",
     )?;
 
     let mut consumed_parts = BTreeSet::from([
         "[Content_Types].xml".to_owned(),
         "_rels/.rels".to_owned(),
-        "xl/workbook.xml".to_owned(),
-        "xl/_rels/workbook.xml.rels".to_owned(),
+        workbook_part.clone(),
+        workbook_relationships_part.clone(),
     ]);
 
     let workbook_relationships =
-        package.relationships("xl/_rels/workbook.xml.rels", "xl/workbook.xml", limits)?;
+        package.required_relationships(&workbook_relationships_part, &workbook_part, limits)?;
     let relationship_map: BTreeMap<_, _> = workbook_relationships
         .iter()
         .map(|relationship| (relationship.id.as_str(), relationship))
@@ -200,7 +206,7 @@ fn import_xlsx_inner(
     let mut report =
         ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
     record_consumed_part_omissions(
-        "xl/workbook.xml",
+        &workbook_part,
         std::mem::take(&mut workbook_info.omitted_features),
         &mut report,
     );
@@ -246,6 +252,13 @@ fn import_xlsx_inner(
     // identifiers would shift by one on every export/re-import and the same
     // workbook would never reach a byte-stable round trip.
     let style_index_offset = usize::from(!default_format_is_significant);
+    let mut style_interner = ImportedStyleInterner::new(
+        style_definitions
+            .iter()
+            .skip(style_index_offset)
+            .cloned()
+            .collect(),
+    );
     if default_format_is_significant {
         report.approximate(
             ConversionEvent::new(
@@ -265,7 +278,7 @@ fn import_xlsx_inner(
         Vec::new()
     };
 
-    let sheet_ids = derive_sheet_ids(&workbook_info.sheets, &mut report);
+    let sheet_ids = derive_sheet_ids(&workbook_info.sheets, &workbook_part, &mut report);
     // Only worksheets are resolvable by label. A chart or dialog sheet is
     // omitted below, so leaving it here would let a formula translate against
     // a sheet that never reaches the destination: the report would claim the
@@ -302,11 +315,16 @@ fn import_xlsx_inner(
     let mut total_cells = 0_u64;
     let mut total_formulas = 0_u64;
     let mut total_tables = 0_usize;
+    let worksheet_parts: BTreeSet<String> = workbook_relationships
+        .iter()
+        .filter(|relationship| relationship.kind.ends_with("/worksheet"))
+        .map(|relationship| relationship.target.clone())
+        .collect();
 
     for (sheet_index, source_sheet) in workbook_info.sheets.iter().enumerate() {
         let relationship = relationship_map
             .get(source_sheet.relationship.as_str())
-            .ok_or_else(|| invalid("xl/workbook.xml", "sheet relationship is unresolved"))?;
+            .ok_or_else(|| invalid(&workbook_part, "sheet relationship is unresolved"))?;
         // A workbook may hold chart sheets and dialog sheets alongside its
         // worksheets. They carry no cells, so there is nothing for Marksheet to
         // represent; the sheet is omitted and the rest of the workbook imports.
@@ -319,7 +337,7 @@ fn import_xlsx_inner(
                         source_sheet.label
                     ),
                 )
-                .at(xlsx_location("xl/workbook.xml", Some(&source_sheet.label))),
+                .at(xlsx_location(&workbook_part, Some(&source_sheet.label))),
             );
             skipped_sheets.insert(sheet_ids[sheet_index].clone());
             continue;
@@ -368,9 +386,9 @@ fn import_xlsx_inner(
         let sheet_relationships = if worksheet.table_relationships.is_empty() {
             Vec::new()
         } else {
-            let rels_part = relationships_part(sheet_part);
+            let rels_part = package.relationship_part_name(sheet_part);
             consumed_parts.insert(rels_part.clone());
-            package.relationships(&rels_part, sheet_part, limits)?
+            package.required_relationships(&rels_part, sheet_part, limits)?
         };
         let sheet_relationship_map: BTreeMap<_, _> = sheet_relationships
             .iter()
@@ -644,21 +662,27 @@ fn import_xlsx_inner(
         }
         for (coordinate, imported) in &worksheet.cells {
             if imported.style > 0 || default_format_is_significant {
-                let style_id = style_id(imported.style - style_index_offset)?;
+                if let Some(style_id) =
+                    style_interner.intern(imported.style - style_index_offset, styles_part_name)?
+                {
+                    items.push(SheetItem::Apply(Apply {
+                        target: ApplyTarget::Range(Range::single(*coordinate)),
+                        styles: vec![style_id],
+                        origin: None,
+                    }));
+                }
+            }
+        }
+        for (coordinate, style) in &worksheet.style_only {
+            if let Some(style_id) =
+                style_interner.intern(*style - style_index_offset, styles_part_name)?
+            {
                 items.push(SheetItem::Apply(Apply {
                     target: ApplyTarget::Range(Range::single(*coordinate)),
                     styles: vec![style_id],
                     origin: None,
                 }));
             }
-        }
-        for (coordinate, style) in &worksheet.style_only {
-            let style_id = style_id(*style - style_index_offset)?;
-            items.push(SheetItem::Apply(Apply {
-                target: ApplyTarget::Range(Range::single(*coordinate)),
-                styles: vec![style_id],
-                origin: None,
-            }));
         }
         items.extend(worksheet.columns.drain(..).map(SheetItem::ColumnGeometry));
         items.extend(worksheet.rows.drain(..).map(SheetItem::RowGeometry));
@@ -684,21 +708,24 @@ fn import_xlsx_inner(
             ConvertErrorCode::UnsupportedPackage,
             "workbook contains no worksheet that Marksheet can represent",
         )
-        .at(xlsx_location("xl/workbook.xml", None)));
+        .at(xlsx_location(&workbook_part, None)));
     }
 
-    let styles = style_definitions
-        .into_iter()
-        .skip(style_index_offset)
-        .enumerate()
-        .map(|(index, properties)| {
-            Ok(Style {
-                id: style_id(index)?,
-                properties,
-                origin: None,
-            })
-        })
-        .collect::<Result<Vec<_>, ConvertError>>()?;
+    let (styles, style_ids) = style_interner.finish(styles_part_name)?;
+    for sheet in &mut sheets {
+        for item in &mut sheet.items {
+            if let SheetItem::Apply(apply) = item {
+                for style in &mut apply.styles {
+                    *style = style_ids.get(style).cloned().ok_or_else(|| {
+                        ConvertError::new(
+                            ConvertErrorCode::Internal,
+                            "interned XLSX style is missing from its canonical mapping",
+                        )
+                    })?;
+                }
+            }
+        }
+    }
     let ImportedNames { names, omitted } = import_names(
         &workbook_info.names,
         &name_ids,
@@ -707,6 +734,7 @@ fn import_xlsx_inner(
         &table_name_map,
         &table_headers,
         &skipped_sheets,
+        &workbook_part,
         &mut report,
     )?;
     if !omitted.is_empty() {
@@ -767,15 +795,25 @@ fn import_xlsx_inner(
             "column widths and row heights were imported",
         ));
     }
-    record_unconsumed_package_content(&package, &consumed_parts, limits, &mut report)?;
+    record_unconsumed_package_content(
+        &package,
+        &consumed_parts,
+        &workbook_part,
+        &worksheet_parts,
+        limits,
+        &mut report,
+    )?;
     Ok(Conversion {
         value: workbook,
         report: report.finish(),
     })
 }
 
-fn parse_workbook(bytes: &[u8], limits: ConversionLimits) -> Result<WorkbookInfo, ConvertError> {
-    let part = "xl/workbook.xml";
+fn parse_workbook(
+    bytes: &[u8],
+    part: &str,
+    limits: ConversionLimits,
+) -> Result<WorkbookInfo, ConvertError> {
     let prepared = prepare_consumed_part(bytes, part)?;
     let bytes = prepared.bytes.as_ref();
     validate_consumed_part_namespaces(bytes, part)?;
@@ -1408,6 +1446,81 @@ struct ParsedStyles {
     /// What a record formatted with the workbook default font and nothing
     /// else looks like: the properties `fonts[0]` alone implies.
     default_font: StyleProperties,
+}
+
+/// Interns the styles actually applied by an imported workbook. OOXML may
+/// contain duplicate or unused `cellXfs` records, while the XLSX exporter
+/// emits only unique resolved non-default styles. Delaying IDs until every
+/// applied source format is known lets this import use that same canonical
+/// subset and order.
+struct ImportedStyleInterner {
+    source: Vec<StyleProperties>,
+    used: BTreeSet<usize>,
+}
+
+impl ImportedStyleInterner {
+    fn new(source: Vec<StyleProperties>) -> Self {
+        Self {
+            source,
+            used: BTreeSet::new(),
+        }
+    }
+
+    fn intern(&mut self, index: usize, part: &str) -> Result<Option<StyleId>, ConvertError> {
+        let style = self
+            .source
+            .get(index)
+            .ok_or_else(|| invalid(part, "cell format index is out of bounds"))?;
+        if *style == StyleProperties::default() {
+            return Ok(None);
+        }
+        self.used.insert(index);
+        Ok(Some(style_id(index)?))
+    }
+
+    fn finish(self, part: &str) -> Result<(Vec<Style>, BTreeMap<StyleId, StyleId>), ConvertError> {
+        let mut definitions = Vec::<StyleProperties>::new();
+        for index in &self.used {
+            let properties = &self.source[*index];
+            if !definitions.iter().any(|candidate| candidate == properties) {
+                definitions.push(properties.clone());
+            }
+        }
+        let mut keyed_definitions = definitions
+            .into_iter()
+            .map(|properties| {
+                super::export::style_sort_key(&properties)
+                    .map(|key| (key, properties))
+                    .map_err(|error| invalid(part, &error.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        keyed_definitions.sort_by(|left, right| left.0.cmp(&right.0));
+        let definitions = keyed_definitions
+            .into_iter()
+            .map(|(_, properties)| properties)
+            .collect::<Vec<_>>();
+
+        let mut identifiers = BTreeMap::new();
+        for source_index in self.used {
+            let canonical_index = definitions
+                .iter()
+                .position(|candidate| candidate == &self.source[source_index])
+                .expect("used source style was retained in the canonical set");
+            identifiers.insert(style_id(source_index)?, style_id(canonical_index)?);
+        }
+        let styles = definitions
+            .into_iter()
+            .enumerate()
+            .map(|(index, properties)| {
+                Ok(Style {
+                    id: style_id(index)?,
+                    properties,
+                    origin: None,
+                })
+            })
+            .collect::<Result<Vec<_>, ConvertError>>()?;
+        Ok((styles, identifiers))
+    }
 }
 
 fn parse_styles(
@@ -2923,6 +3036,7 @@ fn import_names(
     tables: &BTreeMap<String, TableId>,
     table_headers: &BTreeMap<TableId, BTreeSet<String>>,
     skipped_sheets: &BTreeSet<SheetId>,
+    workbook_part: &str,
     report: &mut ConversionReport,
 ) -> Result<ImportedNames, ConvertError> {
     let table_ids: BTreeSet<_> = tables.values().map(|id| id.as_str().to_owned()).collect();
@@ -2935,20 +3049,20 @@ fn import_names(
                     ConversionFeature::Name,
                     "global built-in XLSX defined name is not represented in Marksheet",
                 )
-                .at(xlsx_location("xl/workbook.xml", Some(&source.name))),
+                .at(xlsx_location(workbook_part, Some(&source.name))),
             );
             continue;
         }
         let folded = source.name.to_lowercase();
         if !source_names.insert(folded.clone()) {
             return Err(invalid(
-                "xl/workbook.xml",
+                workbook_part,
                 "duplicate case-insensitive defined name",
             ));
         }
         if tables.contains_key(&folded) {
             return Err(invalid(
-                "xl/workbook.xml",
+                workbook_part,
                 "defined names and table display names share a case-insensitive namespace",
             ));
         }
@@ -2971,7 +3085,7 @@ fn import_names(
         // rewritten to spell that identifier.
         if table_ids.contains(id.as_str()) {
             return Err(invalid(
-                "xl/workbook.xml",
+                workbook_part,
                 "defined name and table IDs collide after identifier normalization",
             ));
         }
@@ -2990,7 +3104,7 @@ fn import_names(
                         ConversionFeature::Name,
                         format!("defined name {:?} was not imported: {reason}", source.name),
                     )
-                    .at(xlsx_location("xl/workbook.xml", Some(&source.name))),
+                    .at(xlsx_location(workbook_part, Some(&source.name))),
                 );
                 // Keyed by the assigned identifier, not the XLSX spelling:
                 // that is what a translated formula body now says.
@@ -3001,7 +3115,7 @@ fn import_names(
         if id.as_str() == source.name {
             report.exact_event(
                 ConversionEvent::new(ConversionFeature::Name, "defined name target was imported")
-                    .at(xlsx_location("xl/workbook.xml", Some(&source.name))),
+                    .at(xlsx_location(workbook_part, Some(&source.name))),
             );
         } else {
             report.approximate(
@@ -3012,7 +3126,7 @@ fn import_names(
                         source.name
                     ),
                 )
-                .at(xlsx_location("xl/workbook.xml", Some(&source.name))),
+                .at(xlsx_location(workbook_part, Some(&source.name))),
             );
         }
         result.names.push(Name {
@@ -3322,7 +3436,11 @@ fn reject_case_insensitive_duplicates<'a>(
     Ok(())
 }
 
-fn derive_sheet_ids(sheets: &[WorkbookSheet], report: &mut ConversionReport) -> Vec<SheetId> {
+fn derive_sheet_ids(
+    sheets: &[WorkbookSheet],
+    workbook_part: &str,
+    report: &mut ConversionReport,
+) -> Vec<SheetId> {
     let mut used = BTreeSet::new();
     sheets
         .iter()
@@ -3335,7 +3453,7 @@ fn derive_sheet_ids(sheets: &[WorkbookSheet], report: &mut ConversionReport) -> 
                         ConversionFeature::Sheet,
                         format!("sheet label {:?} was assigned stable ID {id}", sheet.label),
                     )
-                    .at(xlsx_location("xl/workbook.xml", Some(&sheet.label))),
+                    .at(xlsx_location(workbook_part, Some(&sheet.label))),
                 );
             }
             id
@@ -4589,6 +4707,8 @@ fn check_excel_coordinate(coordinate: Coordinate, part: &str) -> Result<(), Conv
 fn record_unconsumed_package_content(
     package: &Package,
     consumed_parts: &BTreeSet<String>,
+    workbook_part: &str,
+    worksheet_parts: &BTreeSet<String>,
     limits: ConversionLimits,
     report: &mut ConversionReport,
 ) -> Result<(), ConvertError> {
@@ -4598,7 +4718,7 @@ fn record_unconsumed_package_content(
                 ConversionFeature::Macro,
                 "macro-enabled workbook content type was imported without VBA semantics",
             )
-            .at(ConversionLocation::source("xl/workbook.xml")),
+            .at(ConversionLocation::source(workbook_part)),
         );
     }
 
@@ -4650,13 +4770,10 @@ fn record_unconsumed_package_content(
 
     for record in package.relationship_inventory(limits)? {
         let relationship = &record.relationship;
-        let source_is_workbook = record.source.eq_ignore_ascii_case("xl/workbook.xml");
-        let source_is_worksheet = record
-            .source
-            .to_ascii_lowercase()
-            .starts_with("xl/worksheets/");
+        let source_is_workbook = record.source.eq_ignore_ascii_case(workbook_part);
+        let source_is_worksheet = worksheet_parts.contains(&record.source);
         let consumed = if relationship.kind.ends_with("/officeDocument") {
-            record.source.is_empty() && relationship.target == "xl/workbook.xml"
+            record.source.is_empty() && relationship.target == workbook_part
         } else if relationship.kind.ends_with("/worksheet")
             || relationship.kind.ends_with("/styles")
             || relationship.kind.ends_with("/sharedStrings")
@@ -4689,6 +4806,7 @@ fn record_unconsumed_package_content(
 mod tests {
     use super::*;
     use crate::export_xlsx;
+    use crate::xlsx::package::relationships_part;
     use marksheet_model::{Block, Cell, Fill, FormulaSource, Sheet, Table};
     use std::io::{Cursor, Read, Write};
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -4724,12 +4842,94 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
+    fn rename_package_part(bytes: &[u8], source: &str, destination: &str) -> Vec<u8> {
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::DEFAULT.compression_method(CompressionMethod::Stored);
+        let mut renamed = false;
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let mut content = Vec::new();
+            entry.read_to_end(&mut content).unwrap();
+            let name = if entry.name() == source {
+                renamed = true;
+                destination
+            } else {
+                entry.name()
+            };
+            writer.start_file(name, options).unwrap();
+            writer.write_all(&content).unwrap();
+        }
+        assert!(renamed, "package part to rename was not found");
+        writer.finish().unwrap().into_inner()
+    }
+
     fn package_text(bytes: &[u8], name: &str) -> String {
         let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
         let mut entry = archive.by_name(name).unwrap();
         let mut content = String::new();
         entry.read_to_string(&mut content).unwrap();
         content
+    }
+
+    fn set_cell_style(mut worksheet: String, coordinate: &str, style: usize) -> String {
+        let cell_start = worksheet
+            .find(&format!("<c r=\"{coordinate}\""))
+            .expect("worksheet contains the styled cell");
+        let cell_end = worksheet[cell_start..]
+            .find('>')
+            .map(|offset| cell_start + offset)
+            .expect("cell start tag closes");
+        let style_start = worksheet[cell_start..cell_end]
+            .find(" s=\"")
+            .map(|offset| cell_start + offset + 4)
+            .expect("cell has a style index");
+        let style_end = worksheet[style_start..cell_end]
+            .find('"')
+            .map(|offset| style_start + offset)
+            .expect("style index closes");
+        worksheet.replace_range(style_start..style_end, &style.to_string());
+        worksheet
+    }
+
+    #[test]
+    fn workbook_part_is_discovered_from_the_root_relationship() {
+        let bytes = include_bytes!("../../../../test-corpus/real-world/xlsx/xlnt/2_minimal.xlsx");
+        let imported = import_xlsx(bytes, ConversionLimits::default()).unwrap();
+
+        assert_eq!(imported.value.sheets.len(), 1);
+        assert_eq!(imported.value.sheets[0].id.as_str(), "x_1");
+        assert_eq!(imported.value.sheets[0].label, "1");
+        assert!(imported.value.sheets[0].items.is_empty());
+        assert!(imported.report.outcomes().iter().all(|outcome| {
+            !matches!(
+                outcome.feature.as_str(),
+                "ooxml_part" | "ooxml_relationship"
+            )
+        }));
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.locations.iter().any(|location| {
+                matches!(
+                    location,
+                    ConversionLocation::Xlsx { part, .. } if part == "workbook.xml"
+                )
+            })
+        }));
+    }
+
+    #[test]
+    fn case_aliased_workbook_relationship_part_is_consumed() {
+        let bytes = include_bytes!("../../../../test-corpus/real-world/xlsx/xlnt/2_minimal.xlsx");
+        let renamed =
+            rename_package_part(bytes, "_rels/workbook.xml.rels", "_rels/Workbook.xml.rels");
+        let imported = import_xlsx(&renamed, ConversionLimits::default()).unwrap();
+
+        assert!(imported.report.outcomes().iter().all(|outcome| {
+            !matches!(
+                outcome.feature.as_str(),
+                "ooxml_part" | "ooxml_relationship"
+            )
+        }));
     }
 
     /// A workbook with no sheet labels or defined names to rewrite.
@@ -4762,6 +4962,7 @@ mod tests {
             tables,
             table_headers,
             skipped_sheets,
+            "xl/workbook.xml",
             report,
         )
     }
@@ -5196,6 +5397,182 @@ mod tests {
     }
 
     #[test]
+    fn imported_style_ids_deduplicate_and_use_the_export_order() {
+        let bold = StyleProperties {
+            bold: Some(true),
+            ..StyleProperties::default()
+        };
+        let italic = StyleProperties {
+            italic: Some(true),
+            ..StyleProperties::default()
+        };
+        // The raw cellXfs sequence deliberately puts the style first used at
+        // a cell last and repeats it. OOXML permits both arrangements; they
+        // must not leak into Marksheet's public style identifiers.
+        let mut interner =
+            ImportedStyleInterner::new(vec![italic.clone(), bold.clone(), bold.clone()]);
+        assert_eq!(
+            interner.intern(2, "xl/styles.xml").unwrap(),
+            Some(style_id(2).unwrap())
+        );
+        assert_eq!(
+            interner.intern(0, "xl/styles.xml").unwrap(),
+            Some(style_id(0).unwrap())
+        );
+        assert_eq!(
+            interner.intern(1, "xl/styles.xml").unwrap(),
+            Some(style_id(1).unwrap())
+        );
+
+        let (styles, identifiers) = interner.finish("xl/styles.xml").unwrap();
+        let mut expected = vec![bold, italic];
+        expected.sort_by_cached_key(|style| super::super::export::style_sort_key(style).unwrap());
+        assert_eq!(
+            styles
+                .iter()
+                .map(|style| style.properties.clone())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(styles.len(), 2);
+        assert_eq!(
+            identifiers[&style_id(1).unwrap()],
+            identifiers[&style_id(2).unwrap()]
+        );
+        assert_ne!(
+            identifiers[&style_id(0).unwrap()],
+            identifiers[&style_id(1).unwrap()]
+        );
+    }
+
+    #[test]
+    fn duplicate_out_of_order_cell_xfs_round_trip_with_canonical_style_ids() {
+        let bold = StyleId::parse("bold").unwrap();
+        let italic = StyleId::parse("italic").unwrap();
+        let source = Workbook {
+            styles: vec![
+                Style {
+                    id: bold.clone(),
+                    properties: StyleProperties {
+                        bold: Some(true),
+                        ..StyleProperties::default()
+                    },
+                    origin: None,
+                },
+                Style {
+                    id: italic.clone(),
+                    properties: StyleProperties {
+                        italic: Some(true),
+                        ..StyleProperties::default()
+                    },
+                    origin: None,
+                },
+            ],
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![vec![
+                                Cell::new(Value::Number(1.0)),
+                                Cell::new(Value::Number(2.0)),
+                            ]],
+                        )
+                        .unwrap(),
+                    ),
+                    SheetItem::Apply(Apply {
+                        target: ApplyTarget::Range(Range::parse("A1").unwrap()),
+                        styles: vec![italic],
+                        origin: None,
+                    }),
+                    SheetItem::Apply(Apply {
+                        target: ApplyTarget::Range(Range::parse("B1").unwrap()),
+                        styles: vec![bold],
+                        origin: None,
+                    }),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let styles = package_text(&exported.value, "xl/styles.xml");
+        let xfs_start = styles.find("<cellXfs ").unwrap();
+        let xfs_end = styles[xfs_start..]
+            .find("</cellXfs>")
+            .map(|offset| xfs_start + offset + "</cellXfs>".len())
+            .unwrap();
+        let xfs = &styles[xfs_start..xfs_end];
+        let mut records = Vec::new();
+        let mut remaining = xfs;
+        while let Some(start) = remaining.find("<xf") {
+            let end = remaining[start..]
+                .find("/>")
+                .map(|offset| start + offset + 2)
+                .expect("the exported test cell formats are self-closing");
+            records.push(remaining[start..end].to_owned());
+            remaining = &remaining[end..];
+        }
+        assert_eq!(records.len(), 3);
+        // The raw sequence is default + A + B + duplicate A, while the first
+        // cell uses B and the next uses duplicate A. This is valid OOXML but
+        // must not determine the public Marksheet IDs.
+        let replacement = format!(
+            "<cellXfs count=\"4\">{}{}</cellXfs>",
+            records[0],
+            [
+                records[1].as_str(),
+                records[2].as_str(),
+                records[1].as_str()
+            ]
+            .concat()
+        );
+        let styles = format!(
+            "{}{}{}",
+            &styles[..xfs_start],
+            replacement,
+            &styles[xfs_end..]
+        );
+        let worksheet = set_cell_style(
+            set_cell_style(
+                package_text(&exported.value, "xl/worksheets/sheet1.xml"),
+                "A1",
+                2,
+            ),
+            "B1",
+            3,
+        );
+        let bytes = rewrite_package(
+            &exported.value,
+            &[
+                ("xl/styles.xml", &styles),
+                ("xl/worksheets/sheet1.xml", &worksheet),
+            ],
+            &[],
+        );
+
+        let first = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+        assert_eq!(first.value.styles.len(), 2);
+        assert_eq!(
+            first
+                .value
+                .styles
+                .iter()
+                .map(|style| style.id.clone())
+                .collect::<Vec<_>>(),
+            vec![style_id(0).unwrap(), style_id(1).unwrap()]
+        );
+        let reexported = export_xlsx(&first.value, ConversionLimits::default()).unwrap();
+        let second = import_xlsx(&reexported.value, ConversionLimits::default()).unwrap();
+        assert_eq!(
+            marksheet_syntax::serialize_workbook(&first.value).unwrap(),
+            marksheet_syntax::serialize_workbook(&second.value).unwrap()
+        );
+    }
+
+    #[test]
     fn a_plain_default_font_is_reported_once_not_applied_per_cell() {
         // Every mainstream writer emits cellXfs[0] restating the default font
         // (Calibri 11). That is the document's base appearance, not per-record
@@ -5581,6 +5958,7 @@ mod tests {
         assert!(
             parse_workbook(
                 b"<workbook><workbookPr date1904=\"1\"/></workbook>",
+                "xl/workbook.xml",
                 ConversionLimits::default(),
             )
             .unwrap()
@@ -6088,6 +6466,7 @@ mod tests {
     fn noncanonical_consumed_values_are_reported_and_namespace_spoofs_are_rejected() {
         let workbook = parse_workbook(
             b"<workbook><calcPr calcId=\"7\" fullCalcOnLoad=\"0\" forceFullCalc=\"1\"/></workbook>",
+            "xl/workbook.xml",
             ConversionLimits::default(),
         )
         .unwrap();
@@ -6139,10 +6518,24 @@ mod tests {
         assert!(table.omitted_features.contains("table_filter_range"));
 
         let foreign_element = "<workbook xmlns:e=\"urn:evil\"><e:sheet name=\"Data\" sheetId=\"1\" id=\"rId1\"/></workbook>";
-        assert!(parse_workbook(foreign_element.as_bytes(), ConversionLimits::default()).is_err());
+        assert!(
+            parse_workbook(
+                foreign_element.as_bytes(),
+                "xl/workbook.xml",
+                ConversionLimits::default()
+            )
+            .is_err()
+        );
         let foreign_attribute =
             b"<workbook xmlns:e=\"urn:evil\"><sheet name=\"Data\" sheetId=\"1\" e:id=\"rId1\"/></workbook>";
-        assert!(parse_workbook(foreign_attribute, ConversionLimits::default()).is_err());
+        assert!(
+            parse_workbook(
+                foreign_attribute,
+                "xl/workbook.xml",
+                ConversionLimits::default()
+            )
+            .is_err()
+        );
         let reserved_attribute_spoof = format!(
             "<workbook xmlns:xml=\"{}\"><sheet xml:name=\"Data\" sheetId=\"1\" id=\"rId1\"/></workbook>",
             std::str::from_utf8(XML_NS).unwrap()
@@ -6150,6 +6543,7 @@ mod tests {
         assert!(
             parse_workbook(
                 reserved_attribute_spoof.as_bytes(),
+                "xl/workbook.xml",
                 ConversionLimits::default()
             )
             .is_err()
@@ -6172,10 +6566,14 @@ mod tests {
             std::str::from_utf8(SPREADSHEETML_NS).unwrap()
         );
         assert!(
-            parse_workbook(prefixed_main.as_bytes(), ConversionLimits::default())
-                .unwrap()
-                .omitted_features
-                .is_empty()
+            parse_workbook(
+                prefixed_main.as_bytes(),
+                "xl/workbook.xml",
+                ConversionLimits::default()
+            )
+            .unwrap()
+            .omitted_features
+            .is_empty()
         );
     }
 

@@ -531,7 +531,6 @@ fn collect_styles(
     limits: ConversionLimits,
 ) -> Result<ExportStyles, ConvertError> {
     let mut definitions = vec![StyleProperties::default()];
-    let mut by_cell = BTreeMap::new();
     for sheet in &workbook.sheets {
         let mut coordinates: BTreeSet<Coordinate> = sheet.styles.keys().copied().collect();
         coordinates.extend(sheet.cells.keys().copied());
@@ -548,18 +547,40 @@ fn collect_styles(
                     "style font size must be finite and positive",
                 ));
             }
-            let index = definitions
-                .iter()
-                .position(|candidate| candidate == &style)
-                .unwrap_or_else(|| {
-                    definitions.push(style);
-                    definitions.len() - 1
-                });
+            if !definitions.iter().any(|candidate| candidate == &style) {
+                definitions.push(style);
+            }
             if definitions.len() > limits.max_styles {
                 return Err(resource(
                     "resolved XLSX style count exceeds the configured limit",
                 ));
             }
+        }
+    }
+    let mut keyed_definitions = definitions
+        .drain(1..)
+        .map(|style| {
+            style_sort_key(&style)
+                .map(|key| (key, style))
+                .map_err(|error| invalid_workbook(error.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    keyed_definitions.sort_by(|left, right| left.0.cmp(&right.0));
+    definitions.extend(keyed_definitions.into_iter().map(|(_, style)| style));
+
+    let mut by_cell = BTreeMap::new();
+    for sheet in &workbook.sheets {
+        let mut coordinates: BTreeSet<Coordinate> = sheet.styles.keys().copied().collect();
+        coordinates.extend(sheet.cells.keys().copied());
+        for coordinate in coordinates {
+            let style = sheet.styles.get(&coordinate).cloned().unwrap_or_default();
+            if style == StyleProperties::default() {
+                continue;
+            }
+            let index = definitions
+                .iter()
+                .position(|candidate| candidate == &style)
+                .expect("every resolved style was collected before indexing");
             by_cell.insert((sheet.id.to_string(), coordinate), index);
         }
     }
@@ -567,6 +588,77 @@ fn collect_styles(
         definitions,
         by_cell,
     })
+}
+
+/// Produces the shared deterministic order for styles that Marksheet can
+/// represent. Import uses this key after dropping duplicate OOXML `cellXfs`;
+/// export uses the same order after resolving styles at cells. Keeping the
+/// order independent of an XLSX style-table ordinal or cell traversal makes
+/// `xlsx_style_N` identifiers stable across a round trip.
+pub(super) fn style_sort_key(
+    style: &StyleProperties,
+) -> Result<String, marksheet_model::CanonicalNumberError> {
+    fn option_bool(value: Option<bool>) -> char {
+        match value {
+            None => '0',
+            Some(false) => '1',
+            Some(true) => '2',
+        }
+    }
+    fn option_string(value: Option<&str>, output: &mut String) {
+        match value {
+            None => output.push('N'),
+            Some(value) => {
+                output.push('S');
+                output.push_str(&value.len().to_string());
+                output.push(':');
+                output.push_str(value);
+            }
+        }
+    }
+    let mut key = String::new();
+    key.push(option_bool(style.bold));
+    key.push(option_bool(style.italic));
+    key.push(option_bool(style.wrap));
+    option_string(style.text_color.as_ref().map(Color::as_str), &mut key);
+    option_string(style.fill.as_ref().map(Color::as_str), &mut key);
+    option_string(
+        style
+            .font_size
+            .map(canonical_number)
+            .transpose()?
+            .as_deref(),
+        &mut key,
+    );
+    key.push(match style.align {
+        None => '0',
+        Some(HorizontalAlignment::Left) => '1',
+        Some(HorizontalAlignment::Center) => '2',
+        Some(HorizontalAlignment::Right) => '3',
+        Some(HorizontalAlignment::General) => '4',
+    });
+    key.push(match style.valign {
+        None => '0',
+        Some(VerticalAlignment::Top) => '1',
+        Some(VerticalAlignment::Middle) => '2',
+        Some(VerticalAlignment::Bottom) => '3',
+    });
+    key.push(match style.number {
+        None => '0',
+        Some(NumberFormat::General) => '1',
+        Some(NumberFormat::Integer) => '2',
+        Some(NumberFormat::Decimal) => '3',
+        Some(NumberFormat::Percent) => '4',
+        Some(NumberFormat::Currency) => '5',
+        Some(NumberFormat::Date) => '6',
+        Some(NumberFormat::DateTime) => '7',
+    });
+    option_string(
+        style.decimals.map(|value| value.to_string()).as_deref(),
+        &mut key,
+    );
+    option_string(style.currency.as_deref(), &mut key);
+    Ok(key)
 }
 
 fn styles_xml(styles: &[StyleProperties]) -> Vec<u8> {

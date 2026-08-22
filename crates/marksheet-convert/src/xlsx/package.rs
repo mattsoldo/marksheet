@@ -17,6 +17,7 @@ use super::xml::{attribute, invalid, local_name, required_attribute, resource, v
 pub(super) struct Package {
     parts: BTreeMap<String, Vec<u8>>,
     hardened: BTreeSet<String>,
+    workbook_part: String,
     macro_enabled: bool,
 }
 
@@ -153,7 +154,7 @@ impl Package {
                 hardened.insert(name.clone());
             }
         }
-        for required in ["[Content_Types].xml", "_rels/.rels", "xl/workbook.xml"] {
+        for required in ["[Content_Types].xml", "_rels/.rels"] {
             if !parts.contains_key(required) {
                 return Err(invalid(required, "required OOXML part is missing"));
             }
@@ -162,9 +163,37 @@ impl Package {
         let mut package = Self {
             parts,
             hardened,
+            workbook_part: String::new(),
             macro_enabled: false,
         };
         let content_types = ContentTypes::parse(package.part("[Content_Types].xml")?, limits)?;
+        let root = package.required_relationships("_rels/.rels", "", limits)?;
+        let mut office_documents = root
+            .iter()
+            .filter(|relationship| relationship.kind.ends_with("/officeDocument"));
+        let office = office_documents
+            .next()
+            .ok_or_else(|| invalid("_rels/.rels", "root officeDocument relationship is missing"))?;
+        if office_documents.next().is_some() {
+            return Err(invalid(
+                "_rels/.rels",
+                "root contains multiple officeDocument relationships",
+            ));
+        }
+        content_types.validate_relationship(office, "_rels/.rels")?;
+        package.part(&office.target)?;
+        package.workbook_part.clone_from(&office.target);
+        package.macro_enabled =
+            content_types
+                .content_type(&office.target)
+                .is_some_and(|content_type| {
+                    content_type.eq_ignore_ascii_case(
+                        "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+                    ) || content_type.eq_ignore_ascii_case(
+                        "application/vnd.ms-excel.template.macroEnabled.main+xml",
+                    )
+                });
+
         let mut total_relationships = 0_usize;
         for rels_part in package.parts.keys().filter(|name| {
             name.as_str() == "_rels/.rels"
@@ -172,7 +201,7 @@ impl Package {
                     .extension()
                     .is_some_and(|value| value.eq_ignore_ascii_case("rels"))
         }) {
-            let source_part = source_part_for_relationships(rels_part)?;
+            let source_part = package.relationship_source_part(rels_part)?;
             let relationships = package.relationships(rels_part, &source_part, limits)?;
             total_relationships = total_relationships
                 .checked_add(relationships.len())
@@ -187,28 +216,21 @@ impl Package {
                 content_types.validate_relationship(&relationship, rels_part)?;
             }
         }
-        let root = package.relationships("_rels/.rels", "", limits)?;
-        let office = root
-            .iter()
-            .find(|relationship| relationship.kind.ends_with("/officeDocument"))
-            .ok_or_else(|| invalid("_rels/.rels", "root officeDocument relationship is missing"))?;
-        if office.target != "xl/workbook.xml" {
-            return Err(invalid(
-                "_rels/.rels",
-                "root officeDocument relationship must target xl/workbook.xml",
-            ));
-        }
-        package.macro_enabled =
-            content_types
-                .content_type(&office.target)
-                .is_some_and(|content_type| {
-                    content_type.eq_ignore_ascii_case(
-                        "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
-                    ) || content_type.eq_ignore_ascii_case(
-                        "application/vnd.ms-excel.template.macroEnabled.main+xml",
-                    )
-                });
         Ok(package)
+    }
+
+    pub(super) fn workbook_part(&self) -> &str {
+        &self.workbook_part
+    }
+
+    /// Returns the relationship part for `source_part` using the spelling of
+    /// the physical ZIP entry when it exists. OPC part names compare
+    /// case-insensitively, while fidelity reporting inventories the actual ZIP
+    /// names, so callers must retain this resolved spelling as consumed.
+    pub(super) fn relationship_part_name(&self, source_part: &str) -> String {
+        let logical_name = relationships_part(source_part);
+        self.resolve_part_name(&logical_name)
+            .unwrap_or(logical_name)
     }
 
     pub(super) fn part(&self, name: &str) -> Result<&[u8], ConvertError> {
@@ -277,7 +299,7 @@ impl Package {
                     .extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("rels"))
         }) {
-            let source = source_part_for_relationships(rels_part)?;
+            let source = self.relationship_source_part(rels_part)?;
             for relationship in self.relationships(rels_part, &source, limits)? {
                 if inventory.len() >= limits.max_relationships {
                     return Err(resource(
@@ -295,11 +317,48 @@ impl Package {
         Ok(inventory)
     }
 
+    fn relationship_source_part(&self, rels_part: &str) -> Result<String, ConvertError> {
+        let logical_name = source_part_for_relationships(rels_part)?;
+        Ok(self
+            .resolve_part_name(&logical_name)
+            .unwrap_or(logical_name))
+    }
+
     pub(super) fn relationships(
         &self,
         rels_part: &str,
         source_part: &str,
         limits: ConversionLimits,
+    ) -> Result<Vec<Relationship>, ConvertError> {
+        self.parse_relationships(
+            rels_part,
+            source_part,
+            limits,
+            !is_consumed_part(source_part)
+                && !source_part.eq_ignore_ascii_case(&self.workbook_part),
+        )
+    }
+
+    /// Reads relationships belonging to a part the importer will consume.
+    /// Missing required attributes are fatal, as are missing target parts for
+    /// relationship kinds the importer follows, regardless of where the package
+    /// author placed the source part. Unconsumed kinds such as `calcChain` may
+    /// still point at absent regenerable content.
+    pub(super) fn required_relationships(
+        &self,
+        rels_part: &str,
+        source_part: &str,
+        limits: ConversionLimits,
+    ) -> Result<Vec<Relationship>, ConvertError> {
+        self.parse_relationships(rels_part, source_part, limits, false)
+    }
+
+    fn parse_relationships(
+        &self,
+        rels_part: &str,
+        source_part: &str,
+        limits: ConversionLimits,
+        tolerate_malformed: bool,
     ) -> Result<Vec<Relationship>, ConvertError> {
         let bytes = self.xml_part(rels_part, limits)?;
         let mut reader = Reader::from_reader(bytes);
@@ -320,7 +379,6 @@ impl Package {
                     // owning part is one this converter never opens, the entry
                     // is skipped instead of failing the package; a malformed
                     // relationship on a part we do read is still an error.
-                    let tolerate_malformed = !is_consumed_part(source_part);
                     let Some(id) = attribute(&reader, &element, b"Id", rels_part)? else {
                         if tolerate_malformed {
                             continue;
@@ -345,6 +403,7 @@ impl Package {
                             "element Relationship is missing attribute Target",
                         ));
                     };
+                    let kind = required_attribute(&reader, &element, b"Type", rels_part)?;
                     // External targets are arbitrary URIs, not package-relative paths: they
                     // cannot be resolved against source_part or checked for existence in the
                     // package. Per-feature handling downstream omits whatever consumed them
@@ -362,7 +421,11 @@ impl Package {
                             // `calcChain` calculation cache, say) is dropped by
                             // a spreadsheet GUI too, and is reported as an
                             // unconsumed relationship rather than refused.
-                            None if !is_consumed_part(&resolved) => resolved,
+                            None if tolerate_malformed
+                                || !is_required_relationship_target(&kind) =>
+                            {
+                                resolved
+                            }
                             None => {
                                 return Err(invalid(
                                     rels_part,
@@ -371,11 +434,7 @@ impl Package {
                             }
                         }
                     };
-                    relationships.push(Relationship {
-                        id,
-                        kind: required_attribute(&reader, &element, b"Type", rels_part)?,
-                        target,
-                    });
+                    relationships.push(Relationship { id, kind, target });
                 }
                 Ok(Event::Eof) => break,
                 Ok(_) => {}
@@ -576,6 +635,14 @@ fn is_consumed_part(name: &str) -> bool {
         || folded.starts_with("xl/tables/")
 }
 
+fn is_required_relationship_target(kind: &str) -> bool {
+    kind.ends_with("/officeDocument")
+        || kind.ends_with("/worksheet")
+        || kind.ends_with("/styles")
+        || kind.ends_with("/sharedStrings")
+        || kind.ends_with("/table")
+}
+
 fn starts_with_utf16_bom(content: &[u8]) -> bool {
     matches!(
         content.first_chunk::<2>(),
@@ -656,6 +723,15 @@ fn source_part_for_relationships(rels_part: &str) -> Result<String, ConvertError
     if rels_part == "_rels/.rels" {
         return Ok(String::new());
     }
+    if let Some(file) = rels_part
+        .strip_prefix("_rels/")
+        .filter(|file| !file.contains('/'))
+    {
+        let source_file = file
+            .strip_suffix(".rels")
+            .ok_or_else(|| invalid(rels_part, "relationship part has an invalid suffix"))?;
+        return Ok(source_file.to_owned());
+    }
     let (directory, file) = rels_part
         .rsplit_once("/_rels/")
         .ok_or_else(|| invalid(rels_part, "relationship part is not in an _rels directory"))?;
@@ -690,6 +766,48 @@ mod tests {
             ("_rels/.rels", ROOT_RELS),
             ("xl/workbook.xml", "<workbook/>"),
         ]
+    }
+
+    #[test]
+    fn discovers_a_root_level_workbook_and_its_relationship_part() {
+        let content_types = "<Types><Override PartName=\"/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/></Types>";
+        let root_relationships = "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"workbook.xml\"/></Relationships>";
+        let bytes = package(&[
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", root_relationships),
+            ("workbook.xml", "<workbook/>"),
+            ("_rels/Workbook.xml.rels", "<Relationships/>"),
+        ]);
+
+        let package = Package::open(&bytes, ConversionLimits::default()).unwrap();
+        assert_eq!(package.workbook_part(), "workbook.xml");
+        assert_eq!(
+            package.relationship_part_name(package.workbook_part()),
+            "_rels/Workbook.xml.rels"
+        );
+        assert_eq!(
+            source_part_for_relationships("_rels/workbook.xml.rels").unwrap(),
+            "workbook.xml"
+        );
+        assert_eq!(
+            source_part_for_relationships("_rels/nested/_rels/item.xml.rels").unwrap(),
+            "_rels/nested/item.xml"
+        );
+    }
+
+    #[test]
+    fn missing_consumed_kind_target_on_an_unconsumed_part_remains_tolerated() {
+        let content_types = "<Types><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/custom/missing.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>";
+        let custom_relationships = "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"missing.xml\"/></Relationships>";
+        let bytes = package(&[
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", ROOT_RELS),
+            ("xl/workbook.xml", "<workbook/>"),
+            ("custom/metadata.xml", "<metadata/>"),
+            ("custom/_rels/metadata.xml.rels", custom_relationships),
+        ]);
+
+        Package::open(&bytes, ConversionLimits::default()).unwrap();
     }
 
     #[test]

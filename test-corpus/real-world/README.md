@@ -101,8 +101,8 @@ re-verifying the files against their pinned sources.
 
 ## Verification results
 
-Run `../verify.sh`. **130 of 137 import cleanly.** Six of the seven that do
-not are *supposed* to fail; the seventh is a recorded gap:
+Run `../verify.sh`. **131 of 137 import cleanly.** The six that do not are
+deliberately defective inputs that are *supposed* to fail:
 
 | File | Result |
 | --- | --- |
@@ -112,7 +112,6 @@ not are *supposed* to fail; the seventh is a recorded gap:
 | `poi/xlsx-corrupted.xlsx` | correctly refused: no root `officeDocument` relationship |
 | `excelize/BadWorkbook.xlsx` | correctly refused: declares `<sheets></sheets>` |
 | `poi/duplicate-filename-case-insensitive.xlsx` | correctly refused: two entries whose names differ only by case |
-| `xlnt/2_minimal.xlsx` | **known gap** — see below |
 
 **Performance.** The 81-sheet ONS workbook converts in **17.9 s** in a release
 build, producing 975k lines of Marksheet. In a debug build it exceeds four
@@ -122,7 +121,7 @@ corpus.
 
 ## Bugs this corpus found
 
-Fourteen defects so far, every one from a file some real tool actually wrote.
+Sixteen defects so far, every one from a file some real tool actually wrote.
 Regression tests accompany each fix.
 
 ### Found by the first 22 files
@@ -196,19 +195,12 @@ Regression tests accompany each fix.
     21-decimal format, so the count is now clamped. This was the last thing
     standing between the corpus and a 2.1 MB, 81-sheet real government
     workbook importing end to end.
-
-### Recorded, not fixed
-
-12. **`xlnt/2_minimal.xlsx` — the workbook part at the package root.** OOXML
-    locates parts through the relationship graph; it does not mandate
-    `xl/workbook.xml`. The importer hardcodes that path in several places, so a
-    conforming package laid out differently is refused. Fixing it properly means
-    making part discovery fully relationship-driven, which is a real refactor
-    rather than a patch, so the fixture is kept and the gap recorded. Every
-    mainstream writer uses the conventional layout, so the practical impact is
-    low.
-13. **Style identifier ordering is not stable across an XLSX round-trip** — see
-    below. No data is lost and it converges after one pass.
+16. **`xlnt/2_minimal.xlsx` stores the workbook at the package root.** OOXML
+    locates the workbook and its relationship part through the package
+    relationship graph; it does not mandate `xl/workbook.xml`. Workbook-part
+    discovery, downstream diagnostics, and consumed-relationship reporting
+    now follow that graph, so this conforming alternate layout imports and
+    reaches a byte-stable Marksheet round trip.
 
 ## Round-trip stability
 
@@ -225,23 +217,15 @@ than failed, since several are deliberately defective.
 The authoritative per-file records live in `../expectations.json`, and
 `../gate.py` holds every file to them in CI -- strictly in both directions, so
 a regression fails and a silent improvement fails too, with a message saying
-which record to promote. Current records over all 137 real-world files: **45
-byte-stable, 83 converge after one extra pass, 2 diverge, 6 correctly
-refused, 1 known-gap refusal** -- with no export or re-import failures at all.
-The convergent class is the style-identifier churn described below; the two
-divergent files (both Google Sheets dashboards) oscillate through the
-style-deduplication ordering and never settle, which the dedup fix described
-below would close.
+which record to promote. Current records over all 137 real-world files: **107
+byte-stable, 24 converge after one extra pass, 0 diverge, 6 correctly
+refused, 0 known-gap refusals** -- with no export or re-import failures at all.
 
-**Style records are not deduplicated on import.** The first import can emit
-several identical style records where one would do; exporting and re-importing
-collapses them. On `gsheets/gantt_chart.xlsx` the count goes 105 → 60 → 60:
-different identifiers, identical cell values, and a fixed point after one pass.
-Nothing is lost — the same formatting resolves for every cell — but the `.ms` a
-workbook produces depends on how it arrived, which is not ideal for a
-Git-friendly format that promises canonical output. Deduplicating equal style
-property sets as they are interned during import would close it.
-
-It is recorded rather than fixed, per the same call as before: it costs no
-data, and the fix belongs with a deliberate decision about canonical style
-ordering in the exporter.
+**Style identifiers are canonical on import and export.** Equal supported
+`cellXfs` properties are interned during import, unused and default-equivalent
+records are discarded, and both directions sort the resulting properties by
+the same canonical key. On `gsheets/gantt_chart.xlsx` this makes the first
+import use 60 styles rather than emitting the former 105-record intermediate,
+so it is byte-stable immediately. The former divergent Google Sheets dashboard
+now converges after one pass; its remaining difference is a separate lossy
+currency-number-format projection, not an oscillation in style identifiers.
