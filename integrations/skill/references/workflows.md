@@ -70,8 +70,11 @@ marksheet convert budget.ms --to csv --sheet summary --range A1:B4 \
 ```
 
 `lossless` means every reported feature is exact. `lossy` means at least one
-approximation/omission. `unsupported` writes no successful artifact. Preserve
-the report with the artifact when fidelity matters.
+approximation/omission. `unsupported` writes no successful artifact. For a
+lossless-only workflow, pass `options.strict: true` through `marksheet-tools@1`
+or use `marksheet convert --strict`; this refuses `lossy` and `unsupported`
+reports and writes no artifact while still returning the structured report.
+Preserve the report with the artifact when fidelity matters.
 
 ## External changes and conflicts
 

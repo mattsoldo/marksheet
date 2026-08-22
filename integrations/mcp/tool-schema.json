@@ -178,7 +178,8 @@
                 "label": { "type": "string", "minLength": 1 },
                 "range": { "type": "string", "minLength": 1 },
                 "table": { "type": "string", "minLength": 1 },
-                "anchor": { "type": "string", "minLength": 1 }
+                "anchor": { "type": "string", "minLength": 1 },
+                "strict": { "type": "boolean", "default": false }
               }
             }
           }

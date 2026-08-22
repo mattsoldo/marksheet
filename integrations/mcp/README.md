@@ -45,7 +45,12 @@ returned cells. Subprocess stdout and stderr are streamed into one hard 32 MiB
 in-memory cap with a 30-second deadline before JSON decoding. `set` and
 `append_table_row` return the exact source patches produced by the Rust edit
 engine. A mutating `format` returns its one exact whole-source replacement;
-conversion returns the converter's fidelity report.
+conversion returns the converter's fidelity report. Conversion accepts an
+optional `options.strict` boolean. When true, the adapter forwards `--strict`
+to the CLI: any conversion whose report is `lossy` or `unsupported` is
+rejected, and no output artifact is written. The rejection still includes the
+structured `marksheet-conversion@1` report, so callers can inspect the loss
+before deciding whether to retry without strict mode.
 
 Run the integration tests after building the CLI:
 

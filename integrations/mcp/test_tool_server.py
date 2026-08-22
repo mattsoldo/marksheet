@@ -324,6 +324,80 @@ Utilities,200
             self.assertEqual(response["result"]["diagnostics"][0]["code"], "MS3201")
             self.assertEqual(workbook.read_text().count("Transport,50"), 1)
 
+    def test_strict_conversion_refuses_lossy_report_without_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            source = workspace / "advanced.ms"
+            source.write_bytes((ROOT / "tests/conversion/sources/advanced.ms").read_bytes())
+            output = workspace / "advanced.xlsx"
+            request = {
+                "id": "strict-convert",
+                "tool": "convert",
+                "arguments": {
+                    "path": "advanced.ms",
+                    "target_format": "xlsx",
+                    "options": {"output": "advanced.xlsx", "strict": True},
+                },
+            }
+            completed = subprocess.run(
+                [
+                    "python3",
+                    str(SERVER),
+                    "--workspace",
+                    str(workspace),
+                    "--marksheet",
+                    MARKSHEET,
+                ],
+                input=json.dumps(request) + "\n",
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+            response = json.loads(completed.stdout)
+            self.assertEqual(response["id"], "strict-convert")
+            self.assertFalse(response["ok"])
+            self.assertEqual(response["status"], "rejected")
+            self.assertEqual(response["exit_code"], 1)
+            report = response["result"]
+            self.assertEqual(report["schema"], "marksheet-conversion@1")
+            self.assertEqual(report["fidelity"], "lossy")
+            self.assertFalse(output.exists())
+
+    def test_strict_conversion_option_requires_boolean(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            source = workspace / "advanced.ms"
+            source.write_bytes((ROOT / "tests/conversion/sources/advanced.ms").read_bytes())
+            request = {
+                "id": "invalid-strict",
+                "tool": "convert",
+                "arguments": {
+                    "path": "advanced.ms",
+                    "target_format": "xlsx",
+                    "options": {"strict": "true"},
+                },
+            }
+            completed = subprocess.run(
+                [
+                    "python3",
+                    str(SERVER),
+                    "--workspace",
+                    str(workspace),
+                    "--marksheet",
+                    MARKSHEET,
+                ],
+                input=json.dumps(request) + "\n",
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+            response = json.loads(completed.stdout)
+            self.assertEqual(response["id"], "invalid-strict")
+            self.assertEqual(response["error"]["kind"], "invalid_arguments")
+            self.assertIn("options.strict must be boolean", response["error"]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

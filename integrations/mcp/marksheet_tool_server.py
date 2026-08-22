@@ -184,7 +184,7 @@ class ToolServer:
             self._expect_keys(
                 options,
                 set(),
-                {"output", "sheet", "label", "range", "table", "anchor"},
+                {"output", "sheet", "label", "range", "table", "anchor", "strict"},
             )
             command = ["convert", "--to", target_format]
             for name in ("output", "sheet", "label", "range", "table", "anchor"):
@@ -196,6 +196,11 @@ class ToolServer:
                 if name == "output":
                     value = os.fspath(self._resolved_path(value, must_exist=False))
                 command.extend([f"--{name}", value])
+            strict = options.get("strict", False)
+            if not isinstance(strict, bool):
+                raise ToolError("invalid_arguments", "options.strict must be boolean")
+            if strict:
+                command.append("--strict")
             command.append(os.fspath(path))
             return self._invoke(command)
         if tool == "semantic_diff":
