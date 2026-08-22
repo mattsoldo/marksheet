@@ -23,6 +23,7 @@ use marksheet_syntax::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    aligned::encode_field as encode_aligned_field,
     csv::{EncodeError, FieldContext, encode_field},
     inverse::InverseTransaction,
     patch::{PatchError, PatchSet, SourcePatch},
@@ -608,7 +609,15 @@ fn plan_and_apply(
     let (edited, inverse) = patch_set
         .apply_with_inverse(&source)
         .map_err(|error| patch_error(&error))?;
+    let source_form = base.document.source_form();
     let validated = ValidDocument::parse(&edited, EditErrorKind::InvalidResult, options, limits)?;
+    if validated.document.source_form() != source_form {
+        return Err(LimitedEditError::Edit(EditError::new(
+            EditErrorKind::InvalidResult,
+            None,
+            "edit changed the document source form",
+        )));
+    }
     let inverse_transaction = InverseTransaction::from_patch_set(inverse);
     // The deprecated `inverse` field is derived from the validated transaction
     // rather than captured separately, so the two cannot describe different
@@ -889,9 +898,31 @@ fn plan_set_cell(
             operation_error(
                 index,
                 EditErrorKind::UnlocatableSource,
-                "authored cell does not have one unambiguous CSV field",
+                "authored cell does not have one unambiguous source field",
             )
         })?;
+    if base.document.is_aligned_grid() {
+        let protect_source_form =
+            coordinate == Coordinate::parse(marksheet_syntax::BARE_CSV_BLOCK_ANCHOR).unwrap();
+        let encoded = encode_aligned_field(value, protect_source_form)
+            .map_err(|error| encode_error(index, error))?;
+        if location.token.is_empty() {
+            let has_left_delimiter = location.segment.start > location.record.start;
+            let has_right_delimiter = location.segment.end < location.record.end;
+            let mut replacement = Vec::with_capacity(
+                encoded.len() + usize::from(has_left_delimiter) + usize::from(has_right_delimiter),
+            );
+            if has_left_delimiter {
+                replacement.push(b' ');
+            }
+            replacement.extend_from_slice(&encoded);
+            if has_right_delimiter {
+                replacement.push(b' ');
+            }
+            return push_patch(source, patches, location.segment, replacement, index);
+        }
+        return push_patch(source, patches, location.token, encoded, index);
+    }
     let context = if base.document.is_bare_csv()
         && coordinate == Coordinate::parse(marksheet_syntax::BARE_CSV_BLOCK_ANCHOR).unwrap()
     {
@@ -3329,6 +3360,53 @@ mod tests {
         );
         assert_eq!(end.source, b"value\n@end\n");
         assert!(marksheet_syntax::parse(&end.source).is_bare_csv());
+    }
+
+    #[test]
+    fn aligned_grid_set_cell_is_local_and_preserves_the_selected_source_form() {
+        let source = "Name    │ Value │ Note\nalpha   │       │ keep\n".as_bytes();
+        let value = execute_one(
+            source,
+            EditOperation::SetCell {
+                sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+                coordinate: coordinate("B2"),
+                value: Value::Text("a │ b".to_owned()),
+            },
+        );
+        assert_eq!(
+            value.source,
+            "Name    │ Value │ Note\nalpha   │ \"a │ b\" │ keep\n".as_bytes()
+        );
+        assert!(marksheet_syntax::parse(&value.source).is_aligned_grid());
+
+        let marker = execute_one(
+            source,
+            EditOperation::SetCell {
+                sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+                coordinate: coordinate("A1"),
+                value: Value::Text("#!marksheet 0.1".to_owned()),
+            },
+        );
+        assert_eq!(
+            marker.source,
+            "\"#!marksheet 0.1\"    │ Value │ Note\nalpha   │       │ keep\n".as_bytes()
+        );
+        assert!(marksheet_syntax::parse(&marker.source).is_aligned_grid());
+    }
+
+    #[test]
+    fn aligned_grid_edge_blank_edit_keeps_the_separator_qualified() {
+        let source = " │ B\nx │ y\n".as_bytes();
+        let result = execute_one(
+            source,
+            EditOperation::SetCell {
+                sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+                coordinate: coordinate("A1"),
+                value: Value::Text("X".to_owned()),
+            },
+        );
+        assert_eq!(result.source, "X │ B\nx │ y\n".as_bytes());
+        assert!(marksheet_syntax::parse(&result.source).is_aligned_grid());
     }
 
     #[test]

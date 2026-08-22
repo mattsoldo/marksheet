@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aligned;
 pub mod csv;
 pub mod diff;
 pub mod history;

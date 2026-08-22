@@ -129,7 +129,7 @@ pub fn encode_scalar(value: &Value) -> Result<String, EncodeError> {
     }
 }
 
-fn encode_text(text: &str) -> String {
+pub(crate) fn encode_text(text: &str) -> String {
     // A raw text spelling is safe only if the strict scalar parser produces the
     // exact same text.  `parse_strict` matters for ISO-looking invalid dates:
     // they are text in tolerant parsing but are validation errors in source.
