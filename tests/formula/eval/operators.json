@@ -29,6 +29,8 @@
     { "id": "eval.operator.range-requires-consumer", "cells": { "A1": { "kind": "number", "value": 1 }, "A2": { "kind": "number", "value": 2 } }, "formula": "=A1:A2", "expect": { "value": { "kind": "error", "value": "#VALUE!" } } },
     { "id": "eval.operator.one-cell-range-remains-range", "cells": { "A1": { "kind": "number", "value": 7 } }, "formula": "=A1:A1", "expect": { "value": { "kind": "error", "value": "#VALUE!" } } },
     { "id": "eval.operator.unknown-function", "formula": "=MISSING(1)", "expect": { "value": { "kind": "error", "value": "#NAME?" } } },
+    { "id": "eval.operator.unknown-a1-shaped-function-leading-zero", "formula": "=A01()", "expect": { "value": { "kind": "error", "value": "#NAME?" } } },
+    { "id": "eval.operator.unknown-a1-shaped-function-zero-row", "formula": "=A0()", "expect": { "value": { "kind": "error", "value": "#NAME?" } } },
     { "id": "eval.operator.unknown-name", "formula": "=missing_name", "expect": { "value": { "kind": "error", "value": "#NAME?" } } }
   ]
 }

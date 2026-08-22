@@ -8,6 +8,11 @@
       "expect": { "ast": "(cell - A1)" }
     },
     {
+      "id": "parser.reference.invalid-row-name",
+      "formula": "=a01",
+      "expect": { "ast": "(name a01)" }
+    },
+    {
       "id": "parser.reference.absolute-cell",
       "formula": "=$a$1",
       "expect": { "ast": "(cell - $A$1)" }

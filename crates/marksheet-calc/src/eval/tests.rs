@@ -157,6 +157,17 @@ mod operators {
     }
 
     #[test]
+    fn invalid_a1_shaped_calls_are_unknown_functions() {
+        for formula in ["=A01()", "=A0()"] {
+            assert_eq!(
+                value(formula, &empty()),
+                CalcValue::Error(CellError::Name),
+                "{formula} should remain a syntactically valid unknown call"
+            );
+        }
+    }
+
+    #[test]
     fn one_cell_range_syntax_remains_a_range() {
         let context = TestContext::default().with("A1", CalcValue::Number(4.0));
         assert_eq!(

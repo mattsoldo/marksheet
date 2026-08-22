@@ -17,6 +17,8 @@
     { "id": "parser.invalid.leading-comma", "formula": "=SUM(,1)", "expect": { "diagnostic": "MS2202" } },
     { "id": "parser.invalid.percent-operator", "formula": "=10%", "expect": { "diagnostic": "MS2202" } },
     { "id": "parser.invalid.row-zero", "formula": "=A0", "expect": { "diagnostic": "MS2202" } },
+    { "id": "parser.invalid.absolute-row-zero", "formula": "=$A0", "expect": { "diagnostic": "MS2202" } },
+    { "id": "parser.invalid.mixed-row-zero", "formula": "=A$0", "expect": { "diagnostic": "MS2202" } },
     { "id": "parser.invalid.bad-exponent", "formula": "=1e", "expect": { "diagnostic": "MS2202" } },
     { "id": "parser.invalid.multiple-colons", "formula": "=A1:B2:C3", "expect": { "diagnostic": "MS2202" } },
     { "id": "parser.invalid.non-ascii-space", "formula": "=1 +2", "expect": { "diagnostic": "MS2202" } }

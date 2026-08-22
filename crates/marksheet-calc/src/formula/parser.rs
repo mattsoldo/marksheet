@@ -816,6 +816,16 @@ mod tests {
     }
 
     #[test]
+    fn invalid_a1_row_shapes_can_be_lowercase_workbook_names() {
+        assert!(matches!(
+            parsed("=a01").expression.kind,
+            ExprKind::Reference {
+                reference: Reference::Name { ref name }
+            } if name.as_str() == "a01"
+        ));
+    }
+
+    #[test]
     fn rejects_chained_comparison() {
         let error = parse("=1<2<3", &ParseLimits::default()).expect_err("invalid chain");
         assert_eq!(error.kind, FormulaErrorKind::ChainedComparison);

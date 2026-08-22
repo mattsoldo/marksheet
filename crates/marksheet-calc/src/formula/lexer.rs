@@ -481,9 +481,13 @@ fn scan_word_or_cell(source: &str, cursor: &mut usize) -> Result<TokenKind, Form
         return Ok(TokenKind::Word(word.to_owned()));
     }
     if looks_like_a1(word) {
-        return parse_a1(word)
-            .map(TokenKind::Cell)
-            .map_err(|_| invalid_reference(start, *cursor));
+        return match parse_a1(word) {
+            Ok(reference) => Ok(TokenKind::Cell(reference)),
+            // A1-shaped words are still valid names when their spelling is
+            // not a valid coordinate, such as `a01`. Keep the invalid `$`
+            // forms above strict: those are unambiguously authored refs.
+            Err(_) => Ok(TokenKind::Word(word.to_owned())),
+        };
     }
     Ok(TokenKind::Word(word.to_owned()))
 }
@@ -566,5 +570,28 @@ mod tests {
     fn lexer_retains_escaped_structured_bracket() {
         let tokens = lex("=fees[Fee]]]").expect("valid formula");
         assert!(matches!(&tokens[1].kind, TokenKind::Structured(value) if value == "Fee]"));
+    }
+
+    #[test]
+    fn lexer_preserves_invalid_unqualified_a1_shapes_as_words() {
+        for source in ["=A0", "=A01", "=a01"] {
+            let tokens = lex(source).expect("A1-shaped names are lexically valid");
+            assert!(matches!(&tokens[0].kind, TokenKind::Word(word) if word == &source[1..]));
+        }
+
+        let tokens = lex("=A1").expect("valid A1 reference");
+        assert!(matches!(
+            &tokens[0].kind,
+            TokenKind::Cell(reference)
+                if reference.coordinate == Coordinate::parse("A1").unwrap()
+        ));
+    }
+
+    #[test]
+    fn lexer_rejects_zero_rows_in_absolute_a1_forms() {
+        for source in ["=$A0", "=A$0"] {
+            let error = lex(source).expect_err("zero rows remain invalid in $ references");
+            assert_eq!(error.kind, FormulaErrorKind::InvalidReference);
+        }
     }
 }
