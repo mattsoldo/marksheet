@@ -42,7 +42,10 @@ pub(crate) fn split_tokens(arguments: &str) -> Result<Vec<RawToken<'_>>, &'stati
 /// a token list — never turns a malformed formula into a tokenizer rejection.
 pub(crate) fn split_target_and_rest(arguments: &str) -> Option<(&str, &str)> {
     let target = next_token(arguments, 0).ok()??;
-    let rest = arguments.get(target.end()..)?.trim_start();
+    let mut rest = arguments.get(target.end()..)?;
+    while rest.starts_with(' ') {
+        rest = &rest[1..];
+    }
     (!rest.is_empty()).then_some((target.text, rest))
 }
 

@@ -256,6 +256,239 @@ class BareCsvTests(unittest.TestCase):
 
 
 class ByteLevelTests(unittest.TestCase):
+    def test_core_directives_require_literal_space_separators(self) -> None:
+        cases = {
+            "after directive name": (
+                b"#!marksheet 0.1\n@sheet\ts \"S\"\n",
+                "sheets",
+                [],
+            ),
+            "between arguments": (
+                b"#!marksheet 0.1\n@sheet s\t\"S\"\n",
+                "sheets",
+                [],
+            ),
+            "around book property equals": (
+                b"#!marksheet 0.1\n@book locale\t=\t\"en-US\"\n",
+                "book",
+                None,
+            ),
+            "around style property value": (
+                b"#!marksheet 0.1\n@style header bold=\ttrue\n",
+                "styles",
+                [],
+            ),
+            "around name equals": (
+                b"#!marksheet 0.1\n@name selected\t=\ts!A1\n",
+                "names",
+                [],
+            ),
+        }
+        for description, (data, collection, empty) in cases.items():
+            with self.subTest(description=description):
+                projection = project_bytes(data)
+                self.assertTrue(projection["diagnostics"], dump_projection(projection))
+                if collection == "book":
+                    self.assertEqual(projection["workbook"][collection]["properties"], {})
+                else:
+                    self.assertEqual(projection["workbook"][collection], empty)
+
+    def test_literal_space_controls_and_formula_remainder_are_preserved(self) -> None:
+        data = (
+            b'#!marksheet 0.1\n@book locale="en-US"\n'
+            b"@style header bold=true\n@name selected = s!A1\n"
+            b'@sheet s "S"\n@block A1 csv\n,\n@end\n'
+            b"@fill A1 =SUM(\t1,2)\n"
+        )
+        projection = project_bytes(data)
+
+        self.assertEqual(projection["diagnostics"], [])
+        self.assertEqual(projection["workbook"]["book"]["properties"], {"locale": "en-US"})
+        self.assertEqual(projection["workbook"]["styles"][0]["id"], "header")
+        self.assertEqual(projection["workbook"]["names"][0]["id"], "selected")
+        fill = projection["workbook"]["sheets"][0]["items"][1]
+        self.assertEqual(fill["formula"], "=SUM(\t1,2)")
+
+    def test_tabs_inside_structured_headers_and_json_escapes_are_preserved(self) -> None:
+        data = (
+            b'#!marksheet 0.1\n@book locale="\\t"\n'
+            b"@style bold bold=true\n@name selected = costs[Unit\tCost]\n"
+            b'@sheet s "S"\n@table costs A1 csv\nUnit\tCost\n\n@end\n'
+            b"@fill costs[Unit\tCost] =\t1\n@apply costs[Unit\tCost] bold\n"
+        )
+        projection = project_bytes(data)
+
+        self.assertEqual(projection["diagnostics"], [])
+        self.assertEqual(projection["workbook"]["book"]["properties"]["locale"], "\t")
+        self.assertEqual(projection["workbook"]["names"][0]["target"], "costs[Unit\tCost]")
+        sheet_items = projection["workbook"]["sheets"][0]["items"]
+        self.assertEqual(sheet_items[1]["target"], "costs[Unit\tCost]")
+        self.assertEqual(sheet_items[1]["formula"], "=\t1")
+        self.assertEqual(sheet_items[2]["target"], "costs[Unit\tCost]")
+
+    def test_name_target_trailing_tab_is_structural(self) -> None:
+        projection = project_bytes(
+            b'#!marksheet 0.1\n@name selected = s!A1\t\n@sheet s "S"\n'
+        )
+        self.assertEqual(codes(projection), ["MS1101"])
+
+    def test_tab_invalid_csv_headers_consume_their_bodies(self) -> None:
+        cases = [
+            (
+                b'#!marksheet 0.1\n@sheet s "S"\n'
+                b"@block A1\tcsv\n@sheet leaked Leaked\n@end\n",
+                ["MS1101"],
+                ["s"],
+            ),
+            (
+                b'#!marksheet 0.1\n@sheet s "S"\n'
+                b"@block\tA1 csv\n@sheet leaked Leaked\n@end\n",
+                ["MS1202"],
+                ["s"],
+            ),
+            (
+                b'#!marksheet 0.1\n@sheet s "S"\n'
+                b"@table costs C1\tcsv\nCost\n@end\n",
+                ["MS1101"],
+                ["s"],
+            ),
+            (
+                b'#!marksheet 0.1\n@sheet s "S"\n'
+                b"@table\tcosts C1 csv\nCost\n@end\n",
+                ["MS1201"],
+                ["s"],
+            ),
+            (
+                b'#!marksheet 0.1\n@sheet s "S"\n'
+                b"@block A1 csv\t\nblock body\n@end\n",
+                ["MS1101"],
+                ["s"],
+            ),
+            (
+                b'#!marksheet 0.1\n@sheet s "S"\n'
+                b"@table costs C1 csv\t\nCost\n@end\n",
+                ["MS1101"],
+                ["s"],
+            ),
+            (
+                b'#!marksheet 0.1\n@sheet s "S"\n'
+                b'@block A1 csv\t\n"unterminated\n@sheet leaked Leaked\n@end\n',
+                ["MS1101", "MS1102"],
+                ["s"],
+            ),
+            (
+                b'#!marksheet 0.1\n@sheet s "S"\n'
+                b'@table costs C1 csv\t\n"unterminated\n@sheet leaked Leaked\n@end\n',
+                ["MS1101", "MS1102"],
+                ["s"],
+            ),
+        ]
+        for data, expected_codes, sheet_ids in cases:
+            with self.subTest(data=data):
+                projection = project_bytes(data)
+                self.assertEqual(codes(projection), expected_codes)
+                header_start = max(data.find(b"@block"), data.find(b"@table"))
+                header_end = data.index(b"\n", header_start)
+                self.assertEqual(
+                    [diagnostic["span"] for diagnostic in projection["diagnostics"]],
+                    [[header_start, header_end]] * len(expected_codes),
+                )
+                self.assertEqual(
+                    [sheet["id"] for sheet in projection["workbook"]["sheets"]], sheet_ids
+                )
+                self.assertEqual(projection["workbook"]["sheets"][0]["items"], [])
+
+    def test_malformed_book_tab_keeps_rust_origin_and_default_settings(self) -> None:
+        data = b'#!marksheet 0.1\n@book\tlocale="x"\n@sheet s "S"\n'
+        projection = project_bytes(data)
+
+        self.assertEqual(codes(projection), ["MS1101"])
+        self.assertEqual(
+            projection["workbook"]["book"],
+            {"span": [16, 32], "properties": {"locale": "en-US"}},
+        )
+        self.assertEqual(
+            projection["workbook"]["settings"],
+            {"locale": "en-US", "timezone": "UTC", "formula_profile": "portable-a1@1"},
+        )
+
+    def test_malformed_book_tab_recovers_later_literal_space_properties(self) -> None:
+        data = b'#!marksheet 0.1\n@book\tlocale="x" timezone="Mars"\n@sheet s "S"\n'
+        projection = project_bytes(data)
+
+        self.assertEqual(codes(projection), ["MS1101"])
+        self.assertEqual(
+            projection["workbook"]["book"],
+            {
+                "span": [16, 48],
+                "properties": {"locale": "en-US", "timezone": "Mars"},
+            },
+        )
+        self.assertEqual(
+            projection["workbook"]["settings"],
+            {"locale": "en-US", "timezone": "Mars", "formula_profile": "portable-a1@1"},
+        )
+
+    def test_malformed_book_property_value_rejects_the_whole_property_list(self) -> None:
+        cases = [
+            b'#!marksheet 0.1\n@book timezone="Mars" \tlocale="unterminated\n@sheet s "S"\n',
+            b'#!marksheet 0.1\n@book timezone="Mars" \tlocale="\\q"\n@sheet s "S"\n',
+            b'#!marksheet 0.1\n@book timezone="Mars" \tlocale="\\ud800"\n@sheet s "S"\n',
+            b'#!marksheet 0.1\n@book timezone="Mars" \tlocale="\\udc00"\n@sheet s "S"\n',
+        ]
+        for data in cases:
+            with self.subTest(data=data):
+                projection = project_bytes(data)
+                self.assertEqual(codes(projection), ["MS1101"])
+                self.assertEqual(
+                    projection["workbook"]["settings"],
+                    {"locale": "en-US", "timezone": "UTC", "formula_profile": "portable-a1@1"},
+                )
+                self.assertEqual(
+                    projection["workbook"]["book"]["properties"],
+                    {"locale": "en-US", "timezone": "UTC"},
+                )
+
+    def test_malformed_book_property_recovery_accepts_valid_surrogate_pairs(self) -> None:
+        projection = project_bytes(
+            b'#!marksheet 0.1\n@book timezone="Mars" \tlocale="\\ud800\\udc00"\n@sheet s "S"\n'
+        )
+
+        self.assertEqual(codes(projection), ["MS1101"])
+        self.assertEqual(
+            projection["workbook"]["settings"],
+            {"locale": "en-US", "timezone": "Mars", "formula_profile": "portable-a1@1"},
+        )
+
+    def test_whitespace_invalid_declarations_reserve_identifiers_like_rust(self) -> None:
+        name = project_bytes(
+            b'#!marksheet 0.1\n@name n = s!A1\t\n@name n = s!A1\n@sheet s "S"\n'
+        )
+        self.assertEqual(codes(name), ["MS1101", "MS1301"])
+        self.assertEqual(
+            [diagnostic["span"] for diagnostic in name["diagnostics"]],
+            [[16, 31], [32, 46]],
+        )
+        self.assertEqual(name["workbook"]["names"], [])
+
+        style = project_bytes(
+            b'#!marksheet 0.1\n@style x bold=\ttrue\n@style x bold=true\n@sheet s "S"\n'
+        )
+        self.assertEqual(codes(style), ["MS1101", "MS1301"])
+        self.assertEqual(
+            [diagnostic["span"] for diagnostic in style["diagnostics"]],
+            [[16, 35], [36, 54]],
+        )
+        self.assertEqual(style["workbook"]["styles"], [])
+
+    def test_extension_payload_tabs_remain_opaque(self) -> None:
+        data = b'#!marksheet 0.1\n@extension demo@1 "opaque"\n\tpayload\n@end\n'
+        projection = project_bytes(data)
+
+        self.assertEqual(codes(projection), ["MS3103"])
+        extension = projection["workbook"]["extensions"][0]
+        self.assertEqual(extension["payload"]["byte_length"], len(b"\tpayload\n"))
+
     def test_header_like_comment_after_the_version_header_is_not_a_duplicate(self) -> None:
         data = b'#!marksheet 0.1\n#!marksheet note\n@sheet main "Main"\n@block A1 csv\nRetained\n@end\n'
         projection = project_bytes(data)

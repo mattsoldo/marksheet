@@ -129,6 +129,19 @@ than a terminator. The bare scanner applies the same CSV decoding, scalar
 interpretation, diagnostics, source spans, and resource limits to the complete
 input without manufacturing directive spans.
 
+Outer directive arguments are separated only by literal U+0020 SPACE bytes.
+Lowering must preserve whitespace owned by internal grammars, including formula
+remainders, structured-reference headers, and JSON string escapes. The scanner
+may recognize a malformed `@block` or `@table` name using broader ASCII
+whitespace solely to recover and consume its CSV body through `@end`; that
+recovery does not make a tab an accepted outer separator. Opaque extension
+payloads remain byte-preserving regardless of their whitespace.
+
+For a recognized malformed CSV header, recovery uses the next exact physical
+`@end` without consulting CSV quote state. The body is still CSV-scanned so
+its normalized diagnostics remain available, but no directive-looking source
+inside it can become a separate outer declaration.
+
 The scanner records byte offsets and line/column positions. UTF-8 byte offsets
 are authoritative for patching; line and Unicode-column positions are for
 diagnostics and editor protocols.

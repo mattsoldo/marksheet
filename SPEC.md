@@ -79,6 +79,20 @@ different rates.
 The extended Marksheet outer language is line-oriented outside CSV and
 extension bodies. In the bare form the complete document is CSV data.
 
+An outer directive separator is exactly one or more literal U+0020 SPACE
+characters. Tabs and other Unicode whitespace MUST NOT be treated as outer
+separators. Whitespace that belongs to an internal grammar remains available
+to that grammar: formula remainders, spaces or tabs inside structured-reference
+headers, JSON string escapes, and opaque extension payloads MUST be preserved.
+If whitespace appears where an outer separator is required, the directive is
+structurally invalid rather than normalized.
+
+When a recognized `@block` or `@table` header is structurally invalid, a
+parser MUST recover its body as CSV-owned source through the next physical
+`@end` line. This recovery boundary ignores CSV quote state only for the
+malformed header, so directive-looking body lines cannot escape as outer
+directives; CSV lexical diagnostics within the recovered body remain required.
+
 - A directive begins with `@` in column one.
 - A comment begins with `#` in column one, except for the version header.
 - A blank line has no semantic meaning.

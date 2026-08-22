@@ -82,6 +82,16 @@
       "source": "tests/conformance/invalid/nonrectangular_block.ms"
     },
     {
+      "id": "tests/conformance/invalid/outer_space_book_lexical_recovery",
+      "projection": "outer_space_book_lexical_recovery.json",
+      "source": "tests/conformance/invalid/outer_space_book_lexical_recovery.ms"
+    },
+    {
+      "id": "tests/conformance/invalid/outer_space_recovery",
+      "projection": "outer_space_recovery.json",
+      "source": "tests/conformance/invalid/outer_space_recovery.ms"
+    },
+    {
       "id": "tests/conformance/invalid/overlap",
       "projection": "overlap.json",
       "source": "tests/conformance/invalid/overlap.ms"

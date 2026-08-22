@@ -800,6 +800,323 @@ mod tests {
     }
 
     #[test]
+    fn outer_separators_are_spaces_but_formula_and_structured_headers_keep_tabs() {
+        let source = b"#!marksheet 0.1\n@style bold bold=true\n@name selected = costs[Unit\tCost]\n@sheet s \"Sheet\"\n@table costs A1 csv\nUnit\tCost,Other\n,\n@end\n@fill costs[Unit\tCost] =\t1\n@apply costs[Unit\tCost] bold\n";
+        let document = parse(source);
+        assert!(!document.has_errors(), "{:?}", document.diagnostics);
+        let workbook = document.workbook.as_ref().expect("valid workbook");
+        assert_eq!(workbook.names.len(), 1);
+        assert_eq!(workbook.sheets[0].items.len(), 3);
+    }
+
+    #[test]
+    fn trailing_tab_after_a_name_target_is_structural_not_unresolved() {
+        let source = b"#!marksheet 0.1\n@name selected = s!A1\t\n@sheet s \"Sheet\"\n";
+        let document = parse(source);
+        let codes: Vec<_> = document
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code.as_str())
+            .collect();
+        assert_eq!(codes, ["MS1101"]);
+    }
+
+    #[test]
+    fn trailing_tabs_are_rejected_after_json_strings_and_numbers() {
+        for source in [
+            b"#!marksheet 0.1\n@book locale=\"en-US\"\t\n@sheet s \"Sheet\"\n".as_slice(),
+            b"#!marksheet 0.1\n@style body font-size=12\t\n@sheet s \"Sheet\"\n".as_slice(),
+        ] {
+            let document = parse(source);
+            assert!(document.has_errors(), "accepted trailing tab: {source:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_csv_headers_recover_through_end_without_semantic_leak() {
+        let cases = [
+            (
+                b"#!marksheet 0.1\n@sheet s \"S\"\n@block A1\tcsv\n@sheet leaked Leaked\n@end\n".as_slice(),
+                ["MS1101"].as_slice(),
+            ),
+            (
+                b"#!marksheet 0.1\n@sheet s \"S\"\n@block\tA1 csv\n@sheet leaked Leaked\n@end\n".as_slice(),
+                ["MS1202"].as_slice(),
+            ),
+            (
+                b"#!marksheet 0.1\n@sheet s \"S\"\n@table costs C1\tcsv\nCost\n@end\n".as_slice(),
+                ["MS1101"].as_slice(),
+            ),
+            (
+                b"#!marksheet 0.1\n@sheet s \"S\"\n@table\tcosts C1 csv\nCost\n@end\n".as_slice(),
+                ["MS1201"].as_slice(),
+            ),
+            (
+                b"#!marksheet 0.1\n@sheet s \"S\"\n@block A1 csv\t\nbody\n@end\n".as_slice(),
+                ["MS1101"].as_slice(),
+            ),
+            (
+                b"#!marksheet 0.1\n@sheet s \"S\"\n@table costs C1 csv\t\nCost\n@end\n".as_slice(),
+                ["MS1101"].as_slice(),
+            ),
+            (
+                b"#!marksheet 0.1\n@sheet s \"S\"\n@block A1 csv\t\n\"unterminated\n@sheet leaked Leaked\n@end\n".as_slice(),
+                ["MS1102", "MS1101"].as_slice(),
+            ),
+            (
+                b"#!marksheet 0.1\n@sheet s \"S\"\n@table costs C1 csv\t\n\"unterminated\n@sheet leaked Leaked\n@end\n".as_slice(),
+                ["MS1102", "MS1101"].as_slice(),
+            ),
+        ];
+        for (source, expected_codes) in cases {
+            let document = parse(source);
+            let codes: Vec<_> = document
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code.as_str())
+                .collect();
+            assert_eq!(codes, expected_codes, "source: {source:?}");
+            let workbook = document.workbook.as_ref().expect("recovered workbook");
+            assert_eq!(workbook.sheets.len(), 1, "source: {source:?}");
+            assert_eq!(workbook.sheets[0].id.as_str(), "s");
+            assert!(workbook.sheets[0].items.is_empty());
+        }
+    }
+
+    #[test]
+    fn malformed_csv_headers_use_exact_end_recovery_with_precise_diagnostics() {
+        let cases = [
+            (
+                b"@block\tA1 csv\n@sheet ghost Ghost\n@end\n".as_slice(),
+                "MS1202",
+                false,
+            ),
+            (
+                b"@table\tcosts A1 csv\n@sheet ghost Ghost\n@end\n".as_slice(),
+                "MS1201",
+                false,
+            ),
+            (
+                b"@block A1 csv\t\n@sheet ghost Ghost\n@end\n".as_slice(),
+                "MS1101",
+                false,
+            ),
+            (
+                b"@table costs A1 csv\t\n@sheet ghost Ghost\n@end\n".as_slice(),
+                "MS1101",
+                false,
+            ),
+            (
+                b"@block A1 csv\t\n\"unterminated\n@sheet ghost Ghost\n@end\n".as_slice(),
+                "MS1101",
+                true,
+            ),
+            (
+                b"@table costs A1 csv\t\n\"unterminated\n@sheet ghost Ghost\n@end\n".as_slice(),
+                "MS1101",
+                true,
+            ),
+        ];
+
+        for (header, header_code, has_malformed_csv) in cases {
+            assert_exact_csv_recovery(header, header_code, has_malformed_csv);
+        }
+    }
+
+    fn assert_exact_csv_recovery(header: &[u8], header_code: &str, has_malformed_csv: bool) {
+        let mut source = b"#!marksheet 0.1\n@sheet s \"S\"\n".to_vec();
+        let header_start = source.len();
+        source.extend_from_slice(header);
+        let document = parse(&source);
+        let cst::Node::CsvBlock(csv) = &document.cst.nodes[2] else {
+            panic!("recognized header must own one CSV recovery block: {source:?}");
+        };
+        let terminator = csv.terminator.expect("recovery must retain @end");
+        assert_eq!(&source[terminator.content.range()], b"@end");
+        assert_eq!(csv.body.end, terminator.span.start);
+        assert!(
+            source[csv.body.range()]
+                .windows(b"@sheet ghost".len())
+                .any(|window| window == b"@sheet ghost"),
+            "directive-looking body text must remain inside CSV recovery"
+        );
+        assert_eq!(
+            document.cst.nodes.len(),
+            3,
+            "no body line may leak as a node"
+        );
+
+        let workbook = document.workbook.as_ref().expect("recovered workbook");
+        assert_eq!(
+            workbook.sheets.len(),
+            1,
+            "body must not create a ghost sheet"
+        );
+        assert_eq!(workbook.sheets[0].id.as_str(), "s");
+        assert!(workbook.sheets[0].items.is_empty());
+        assert_header_diagnostic_span(&document, &source, header, header_start, header_code);
+
+        let csv_diagnostics = document
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code.as_str() == "MS1102")
+            .collect::<Vec<_>>();
+        assert_eq!(csv_diagnostics.len(), usize::from(has_malformed_csv));
+        if let [diagnostic] = csv_diagnostics.as_slice() {
+            assert_eq!(
+                (
+                    usize::try_from(diagnostic.primary.span.start).unwrap(),
+                    usize::try_from(diagnostic.primary.span.end).unwrap(),
+                ),
+                (csv.body.start, csv.body.end),
+                "malformed CSV must retain its normalized body span"
+            );
+        }
+    }
+
+    fn assert_header_diagnostic_span(
+        document: &ParsedDocument,
+        source: &[u8],
+        header: &[u8],
+        header_start: usize,
+        header_code: &str,
+    ) {
+        let header_end = header_start + header.iter().position(|byte| *byte == b'\n').unwrap();
+        let expected_span = if header_code == "MS1101" {
+            (
+                header_start + header[1..].iter().position(|byte| *byte == b' ').unwrap() + 2,
+                header_end,
+            )
+        } else {
+            let argument_start =
+                header_start + header[1..].iter().position(|byte| *byte == b'\t').unwrap() + 1;
+            let token_end = argument_start
+                + source[argument_start..header_end]
+                    .iter()
+                    .position(|byte| *byte == b' ')
+                    .unwrap();
+            (argument_start, token_end)
+        };
+        let diagnostic = document
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code.as_str() == header_code)
+            .expect("header diagnostic");
+        assert_eq!(
+            (
+                usize::try_from(diagnostic.primary.span.start).unwrap(),
+                usize::try_from(diagnostic.primary.span.end).unwrap(),
+            ),
+            expected_span,
+            "header diagnostic span for {header:?}"
+        );
+    }
+
+    #[test]
+    fn whitespace_invalid_names_and_styles_reserve_identifiers() {
+        let name = parse(b"#!marksheet 0.1\n@name n = s!A1\t\n@name n = s!A1\n@sheet s \"S\"\n");
+        assert_eq!(
+            name.diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code.as_str())
+                .collect::<Vec<_>>(),
+            ["MS1101", "MS1301"]
+        );
+        assert!(name.workbook.as_ref().unwrap().names.is_empty());
+
+        let style =
+            parse(b"#!marksheet 0.1\n@style x bold=\ttrue\n@style x bold=true\n@sheet s \"S\"\n");
+        assert_eq!(
+            style
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code.as_str())
+                .collect::<Vec<_>>(),
+            ["MS1101", "MS1301"]
+        );
+        assert!(style.workbook.as_ref().unwrap().styles.is_empty());
+    }
+
+    #[test]
+    fn malformed_book_tab_keeps_its_origin_and_default_settings() {
+        let source = b"#!marksheet 0.1\n@book\tlocale=\"x\"\n@sheet s \"S\"\n";
+        let document = parse(source);
+        assert_eq!(
+            document
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code.as_str())
+                .collect::<Vec<_>>(),
+            ["MS1101"]
+        );
+        let workbook = document.workbook.as_ref().expect("recovered workbook");
+        let origin = workbook.book_origin.expect("book origin is retained");
+        assert_eq!(span_bytes(source, origin.span), b"@book\tlocale=\"x\"\n");
+        assert_eq!(workbook.settings.locale, "en-US");
+    }
+
+    #[test]
+    fn malformed_book_tab_recovers_later_space_separated_properties() {
+        let source = b"#!marksheet 0.1\n@book\tlocale=\"x\" timezone=\"Mars\"\n@sheet s \"S\"\n";
+        let document = parse(source);
+        assert_eq!(
+            document
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code.as_str())
+                .collect::<Vec<_>>(),
+            ["MS1101"]
+        );
+        let workbook = document.workbook.as_ref().expect("recovered workbook");
+        assert_eq!(workbook.settings.locale, "en-US");
+        assert_eq!(workbook.settings.timezone, "Mars");
+    }
+
+    #[test]
+    fn malformed_book_property_value_rejects_the_whole_property_list() {
+        for source in [
+            b"#!marksheet 0.1\n@book timezone=\"Mars\" \tlocale=\"unterminated\n@sheet s \"S\"\n"
+                .as_slice(),
+            b"#!marksheet 0.1\n@book timezone=\"Mars\" \tlocale=\"\\q\"\n@sheet s \"S\"\n"
+                .as_slice(),
+            b"#!marksheet 0.1\n@book timezone=\"Mars\" \tlocale=\"\\ud800\"\n@sheet s \"S\"\n"
+                .as_slice(),
+            b"#!marksheet 0.1\n@book timezone=\"Mars\" \tlocale=\"\\udc00\"\n@sheet s \"S\"\n"
+                .as_slice(),
+        ] {
+            let document = parse(source);
+            assert_eq!(
+                document
+                    .diagnostics
+                    .iter()
+                    .map(|diagnostic| diagnostic.code.as_str())
+                    .collect::<Vec<_>>(),
+                ["MS1101"]
+            );
+            let workbook = document.workbook.as_ref().expect("recovered workbook");
+            assert_eq!(workbook.settings.locale, "en-US");
+            assert_eq!(workbook.settings.timezone, "UTC");
+        }
+    }
+
+    #[test]
+    fn malformed_book_property_recovery_accepts_valid_surrogate_pairs() {
+        let source = b"#!marksheet 0.1\n@book timezone=\"Mars\" \tlocale=\"\\ud800\\udc00\"\n@sheet s \"S\"\n";
+        let document = parse(source);
+        assert_eq!(
+            document
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code.as_str())
+                .collect::<Vec<_>>(),
+            ["MS1101"]
+        );
+        let workbook = document.workbook.as_ref().expect("recovered workbook");
+        assert_eq!(workbook.settings.locale, "en-US");
+        assert_eq!(workbook.settings.timezone, "Mars");
+    }
+
+    #[test]
     fn canonical_fill_normalizes_spacing_around_an_escaped_structured_header() {
         let source = b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@table t A1 csv\nA] B\n\n@end\n@fill t[A]] B]   = sum ( B2 )\n";
         let document = parse(source);

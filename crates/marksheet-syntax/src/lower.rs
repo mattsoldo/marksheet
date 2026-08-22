@@ -846,9 +846,16 @@ impl Lowerer<'_, '_> {
             );
             return;
         }
-        let target = target_raw.trim().to_owned();
+        let target = target_raw.trim_matches(' ').to_owned();
         if target.is_empty() {
             self.invalid(directive.arguments, "name target cannot be empty");
+            return;
+        }
+        if has_outer_target_whitespace(&target) {
+            self.invalid(
+                directive.arguments,
+                "name target contains non-space outer whitespace",
+            );
             return;
         }
         self.pending_names.push((id, target, directive.line.span));
@@ -1431,9 +1438,7 @@ impl Lowerer<'_, '_> {
                 return None;
             }
             let value = if raw_value.starts_with('"') {
-                serde_json::from_str(raw_value)
-                    .ok()
-                    .map(PropertyValue::String)
+                parse_json_string(raw_value).ok().map(PropertyValue::String)
             } else if raw_value == "true" {
                 Some(PropertyValue::Boolean(true))
             } else if raw_value == "false" {
@@ -1502,7 +1507,7 @@ fn lex_tokens(source: &str, span: Span) -> Result<Vec<Token>, &'static str> {
     for raw in split_tokens(&source[span.range()])? {
         let quoted = raw.text.starts_with('"');
         let text = if quoted {
-            serde_json::from_str(raw.text).map_err(|_| "invalid JSON string")?
+            parse_json_string(raw.text).map_err(|_| "invalid JSON string")?
         } else {
             raw.text.to_owned()
         };
@@ -1514,6 +1519,13 @@ fn lex_tokens(source: &str, span: Span) -> Result<Vec<Token>, &'static str> {
         });
     }
     Ok(tokens)
+}
+
+fn parse_json_string(value: &str) -> Result<String, serde_json::Error> {
+    if value.as_bytes().last().is_some_and(u8::is_ascii_whitespace) {
+        return serde_json::from_str("\"unterminated");
+    }
+    serde_json::from_str(value)
 }
 
 #[derive(Clone, Debug)]
@@ -1546,10 +1558,39 @@ fn is_identifier(value: &str) -> bool {
 }
 
 fn parse_json_number(value: &str) -> Option<f64> {
+    if value.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return None;
+    }
     serde_json::from_str::<serde_json::Number>(value)
         .ok()?
         .as_f64()
         .filter(|number| number.is_finite())
+}
+
+/// Returns whether a target contains whitespace in the outer grammar rather
+/// than inside a structured-reference header. Outer separators are literal
+/// U+0020; tabs and other whitespace remain data only inside the brackets.
+fn has_outer_target_whitespace(value: &str) -> bool {
+    let mut in_brackets = false;
+    let mut characters = value.char_indices().peekable();
+    while let Some((index, character)) = characters.next() {
+        if in_brackets {
+            if character == ']' {
+                if value[index + character.len_utf8()..].starts_with(']') {
+                    characters.next();
+                } else {
+                    in_brackets = false;
+                }
+            }
+            continue;
+        }
+        if character == '[' {
+            in_brackets = true;
+        } else if character.is_whitespace() {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_bracket_target(value: &str) -> Option<(&str, String)> {

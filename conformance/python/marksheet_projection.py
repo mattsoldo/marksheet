@@ -266,6 +266,63 @@ def parse_range(value: str) -> dict[str, Any] | None:
     return {"start": start, "end": end}
 
 
+def split_target_and_rest(value: str) -> tuple[str, str] | None:
+    """Split a target from its following argument using literal spaces only."""
+
+    index = 0
+    while index < len(value) and value[index] == " ":
+        index += 1
+    if index == len(value):
+        return None
+    start = index
+    in_brackets = False
+    while index < len(value):
+        character = value[index]
+        if character == "[" and not in_brackets:
+            in_brackets = True
+            index += 1
+            continue
+        if character == "]" and in_brackets:
+            if index + 1 < len(value) and value[index + 1] == "]":
+                index += 2
+                continue
+            in_brackets = False
+            index += 1
+            continue
+        if character == " " and not in_brackets:
+            break
+        index += 1
+    target = value[start:index]
+    while index < len(value) and value[index] == " ":
+        index += 1
+    if index == len(value):
+        return None
+    return target, value[index:]
+
+
+def has_outer_target_whitespace(value: str) -> bool:
+    """Reject whitespace outside a structured-reference header."""
+
+    index = 0
+    in_brackets = False
+    while index < len(value):
+        character = value[index]
+        if in_brackets:
+            if character == "]":
+                if index + 1 < len(value) and value[index + 1] == "]":
+                    index += 2
+                    continue
+                in_brackets = False
+            index += 1
+            continue
+        if character == "[":
+            in_brackets = True
+        elif character.isspace():
+            return True
+        index += 1
+    return False
+
+
 def span_of_line(line: PhysicalLine) -> list[int]:
     return [line.start, line.content_end]
 
@@ -301,6 +358,11 @@ class MarksheetProjection:
         }
         self._sheet_ids: dict[str, dict[str, Any]] = {}
         self._style_ids: set[str] = set()
+        # Rust reserves declaration identifiers before validating the rest of
+        # a style/name declaration. Keep those reservations separate from the
+        # semantically projected objects so malformed declarations still
+        # collide with later declarations without leaking into the workbook.
+        self._reserved_value_ids: set[str] = set()
         self._table_ids: dict[str, dict[str, Any]] = {}
         self._name_ids: dict[str, dict[str, Any]] = {}
         self._capabilities: dict[str, dict[str, Any]] = {}
@@ -517,10 +579,22 @@ class MarksheetProjection:
 
     @staticmethod
     def _directive(text: str) -> tuple[str, str]:
-        match = re.match(r"^@([a-z][a-z0-9-]*)(?:[ \t]+(.*))?$", text)
-        if not match:
+        if not text.startswith("@"):
             return "", text[1:]
-        return match.group(1), match.group(2) or ""
+        # The Rust scanner ends a directive name at any ASCII whitespace but
+        # consumes only literal spaces before the argument span.  A tab after
+        # the name therefore remains part of the first argument and is
+        # rejected by the outer core grammar instead of being normalized into
+        # a valid separator here.
+        cursor = 1
+        while cursor < len(text) and text[cursor] not in "\t\n\v\f\r ":
+            cursor += 1
+        name = text[1:cursor]
+        if re.fullmatch(r"[a-z][a-z0-9-]*", name) is None:
+            return "", text[1:]
+        while cursor < len(text) and text[cursor] == " ":
+            cursor += 1
+        return name, text[cursor:]
 
     def _tokens(self, value: str, line: PhysicalLine) -> list[Token] | None:
         """Tokenize a directive tail, decoding JSON strings without regex shortcuts.
@@ -534,7 +608,7 @@ class MarksheetProjection:
         tokens: list[Token] = []
         index = 0
         while index < len(value):
-            while index < len(value) and value[index] in " \t":
+            while index < len(value) and value[index] == " ":
                 index += 1
             if index == len(value):
                 break
@@ -548,6 +622,9 @@ class MarksheetProjection:
                 if not isinstance(token, str):
                     self.diagnostic("MS1101", line)
                     return None
+                if index + size < len(value) and value[index + size] != " ":
+                    self.diagnostic("MS1101", line)
+                    return None
                 tokens.append(Token(token, True))
                 if len(token.encode("utf-8")) > MAX_TOKEN_BYTES or len(tokens) > MAX_TOKENS_PER_DIRECTIVE:
                     self.diagnostic(STRUCTURAL_LIMIT_CODE, line)
@@ -555,7 +632,22 @@ class MarksheetProjection:
                 index += size
                 continue
             end = index
-            while end < len(value) and value[end] not in " \t":
+            in_brackets = False
+            while end < len(value):
+                character = value[end]
+                if character == "[" and not in_brackets:
+                    in_brackets = True
+                    end += 1
+                    continue
+                if character == "]" and in_brackets:
+                    if end + 1 < len(value) and value[end + 1] == "]":
+                        end += 2
+                        continue
+                    in_brackets = False
+                    end += 1
+                    continue
+                if character == " " and not in_brackets:
+                    break
                 end += 1
             tokens.append(Token(value[index:end], False))
             if end - index > MAX_TOKEN_BYTES or len(tokens) > MAX_TOKENS_PER_DIRECTIVE:
@@ -574,13 +666,27 @@ class MarksheetProjection:
         index = 0
         decoder = json.JSONDecoder()
         while index < len(tail):
-            while index < len(tail) and tail[index] in " \t":
+            while index < len(tail) and tail[index] == " ":
                 index += 1
             if index == len(tail):
                 break
             match = re.match(r"([a-z][a-z0-9-]*)=", tail[index:])
             if not match:
                 self.diagnostic("MS1101", line)
+                if recover:
+                    token_end = self._property_token_end(tail, index)
+                    token = tail[index:token_end]
+                    # Rust retains a syntactically complete key=value token
+                    # with invalid outer whitespace as an invalid property,
+                    # then still lowers following properties. Other malformed
+                    # token shapes stop property parsing altogether.
+                    if (
+                        "=" in token
+                        and any(character.isspace() for character in token)
+                        and self._property_value_is_lexically_valid(token.split("=", 1)[1])
+                    ):
+                        index = token_end
+                        continue
                 return None
             key = match.group(1)
             index += match.end()
@@ -595,7 +701,7 @@ class MarksheetProjection:
                         return properties
                     index += size
                 else:
-                    while index < len(tail) and tail[index] not in " \t":
+                    while index < len(tail) and tail[index] != " ":
                         index += 1
                 continue
             if index < len(tail) and tail[index] == '"':
@@ -607,6 +713,12 @@ class MarksheetProjection:
                 if not isinstance(parsed, str):
                     self.diagnostic("MS1101", line)
                     return None
+                if not self._unicode_scalar_string(parsed):
+                    self.diagnostic("MS1101", line)
+                    return None
+                if index + size < len(tail) and tail[index + size] != " ":
+                    self.diagnostic("MS1101", line)
+                    return None
                 if len(parsed.encode("utf-8")) > MAX_TOKEN_BYTES:
                     self.diagnostic(STRUCTURAL_LIMIT_CODE, line)
                     return None
@@ -614,7 +726,7 @@ class MarksheetProjection:
                 index += size
             else:
                 end = index
-                while end < len(tail) and tail[end] not in " \t":
+                while end < len(tail) and tail[end] != " ":
                     end += 1
                 raw = tail[index:end]
                 if raw == "true" or raw == "false":
@@ -636,11 +748,80 @@ class MarksheetProjection:
                 index = end
         return properties
 
+    @staticmethod
+    def _property_token_end(tail: str, index: int) -> int:
+        """Return the end of one outer property token without normalizing it."""
+
+        in_string = False
+        escaped = False
+        while index < len(tail):
+            character = tail[index]
+            if character == '"' and not escaped:
+                in_string = not in_string
+            elif character == "\\" and in_string:
+                escaped = not escaped
+            else:
+                escaped = False
+            if character == " " and not in_string:
+                break
+            index += 1
+        return index
+
+    @staticmethod
+    def _property_value_is_lexically_valid(value: str) -> bool:
+        """Match Rust's property-value admission before recovering a bad key."""
+
+        if not value:
+            return False
+        if value.startswith('"'):
+            try:
+                parsed, size = json.JSONDecoder().raw_decode(value)
+            except json.JSONDecodeError:
+                return False
+            return (
+                isinstance(parsed, str)
+                and MarksheetProjection._unicode_scalar_string(parsed)
+                and size == len(value)
+            )
+        if value in {"true", "false"} or IDENTIFIER.fullmatch(value) is not None:
+            return True
+        if NUMBER.fullmatch(value) is None:
+            return False
+        try:
+            return math.isfinite(float(value))
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _unicode_scalar_string(value: str) -> bool:
+        """Reject lone UTF-16 surrogate escapes that serde_json does not admit."""
+
+        return all(not 0xD800 <= ord(character) <= 0xDFFF for character in value)
+
+    def _authored_book_properties(self, line: PhysicalLine) -> dict[str, str]:
+        """Project recognized book keys using Rust's source-level recovery rule."""
+
+        text = self.data[line.start:line.content_end].decode("utf-8")
+        properties: dict[str, str] = {}
+        for key in ("locale", "timezone", "formula-profile"):
+            if any(token.startswith(f"{key}=") for token in text.split()):
+                settings_key = key.replace("-", "_")
+                properties[key] = self.workbook["settings"][settings_key]
+        return properties
+
     def _parse_directive(self, directive: str, remainder: str, line: PhysicalLine) -> None:
         if directive == "book":
-            if self._saw_sheet_boundary or self._seen_book:
+            if self._saw_sheet_boundary:
                 self.diagnostic("MS1101", line)
                 return
+            if self._seen_book:
+                self.duplicate_declaration(line)
+                return
+            self._seen_book = True
+            self.workbook["book"] = {
+                "span": span_of_line(line),
+                "properties": self._authored_book_properties(line),
+            }
             properties = self._properties(
                 remainder, line, {"locale", "timezone", "formula-profile"}, recover=True
             )
@@ -649,14 +830,20 @@ class MarksheetProjection:
             valid_properties = {key: value for key, value in properties.items() if isinstance(value, str)}
             if len(valid_properties) != len(properties):
                 self.diagnostic("MS1101", line)
-            self._seen_book = True
-            self.workbook["book"] = {"span": span_of_line(line), "properties": valid_properties}
             self.workbook["settings"].update(
                 {
                     key.replace("-", "_"): value
                     for key, value in valid_properties.items()
                 }
             )
+            # The reference projection exposes every recognized key present
+            # in the authored source, using the final recovered setting. This
+            # retains defaults for malformed properties while preserving later
+            # valid space-separated values.
+            self.workbook["book"] = {
+                "span": span_of_line(line),
+                "properties": self._authored_book_properties(line),
+            }
             return
         if directive == "sheet":
             self._current_sheet = None
@@ -686,7 +873,7 @@ class MarksheetProjection:
             if self._saw_sheet_boundary:
                 self.diagnostic("MS1101", line)
                 return
-            split = remainder.split(None, 1)
+            split = remainder.lstrip(" ").split(" ", 1)
             if not split or not IDENTIFIER.fullmatch(split[0]):
                 self.diagnostic("MS1201", line)
                 return
@@ -694,6 +881,7 @@ class MarksheetProjection:
             if identifier in self._style_ids:
                 self.duplicate_declaration(line)
                 return
+            self._style_ids.add(identifier)
             props = self._properties(
                 split[1] if len(split) == 2 else "", line,
                 {"bold", "italic", "wrap", "text-color", "fill", "font-size", "align", "valign", "number", "decimals", "currency"},
@@ -708,16 +896,21 @@ class MarksheetProjection:
             if self._saw_sheet_boundary:
                 self.diagnostic("MS1101", line)
                 return
-            match = re.fullmatch(r"([a-z][a-z0-9_]*)[ \t]+=[ \t]*(\S+)", remainder)
+            match = re.match(r"([a-z][a-z0-9_]*) = ", remainder)
             if not match:
                 self.diagnostic("MS1101", line)
                 return
-            identifier, target = match.groups()
+            identifier = match.group(1)
             if resembles_cell_address(identifier) or identifier in {"true", "false"}:
                 self.diagnostic("MS1201", line)
                 return
-            if identifier in self._name_ids or identifier in self._table_ids:
+            if identifier in self._reserved_value_ids:
                 self.duplicate_declaration(line)
+                return
+            self._reserved_value_ids.add(identifier)
+            target = remainder[match.end():].strip(" ")
+            if not target or has_outer_target_whitespace(target):
+                self.diagnostic("MS1101", line)
                 return
             self._name_ids[identifier] = {"id": identifier, "target": target, "span": span_of_line(line)}
             self.workbook["names"].append(self._name_ids[identifier])
@@ -815,25 +1008,40 @@ class MarksheetProjection:
 
     def _parse_sheet_item(self, directive: str, remainder: str, line: PhysicalLine) -> dict[str, Any] | None:
         if directive == "fill":
-            match = re.fullmatch(r"(\S+)[ \t]+(=.+)", remainder, flags=re.DOTALL)
-            if not match:
+            split = split_target_and_rest(remainder)
+            if split is None:
                 self.diagnostic("MS1101", line)
                 return None
-            return {"kind": "fill", "target": match.group(1), "formula": match.group(2), "span": span_of_line(line)}
+            target, formula = split
+            if has_outer_target_whitespace(target) or not formula.startswith("="):
+                self.diagnostic("MS1101", line)
+                return None
+            return {"kind": "fill", "target": target, "formula": formula, "span": span_of_line(line)}
         if directive == "apply":
-            tokens = self._tokens(remainder, line)
-            if tokens is None or len(tokens) < 2:
+            split = split_target_and_rest(remainder)
+            if split is None:
+                self.diagnostic("MS1101", line)
+                return None
+            target, styles_raw = split
+            if has_outer_target_whitespace(target):
+                self.diagnostic("MS1101", line)
+                return None
+            tokens = self._tokens(styles_raw, line)
+            if tokens is None or not tokens:
                 self.diagnostic("MS1101", line)
                 return None
             styles: list[str] = []
-            for token in tokens[1:]:
+            for token in tokens:
                 # Style identifiers are bare; a quoted spelling is reported and
                 # dropped so the remaining list still applies.
                 if token.quoted:
                     self.diagnostic("MS1201", line)
                     continue
+                if not IDENTIFIER.fullmatch(token.text):
+                    self.diagnostic("MS1201", line)
+                    continue
                 styles.append(token.text)
-            return {"kind": "apply", "target": tokens[0].text, "styles": styles, "span": span_of_line(line)}
+            return {"kind": "apply", "target": target, "styles": styles, "span": span_of_line(line)}
         if directive in {"column", "row"}:
             tokens = self._tokens(remainder, line)
             if tokens is None:
@@ -907,72 +1115,57 @@ class MarksheetProjection:
             # outer directive.  Match that boundary before looking at the
             # malformed header so data cannot become a later directive, while
             # still retaining structural CSV diagnostics from the scanner.
-            end_index, payload_start, payload_end = self._find_csv_end(line_index + 1)
             self.diagnostic("MS1101", line)
-            diagnostics_start = len(self.diagnostics.items)
-            self._parse_csv(payload_start, payload_end, line, structural_only=True)
-            # The reference projection maps CSV lexical faults to their outer
-            # directive line.  Multiple bad bytes can therefore normalize to
-            # the same public diagnostic, which the reference contract emits
-            # once without broadly deduplicating unrelated diagnostics.
-            seen_csv_diagnostics: set[tuple[str, str, int, int]] = set()
-            retained_csv_diagnostics: list[Diagnostic] = []
-            for diagnostic in self.diagnostics.items[diagnostics_start:]:
-                key = (diagnostic.code, diagnostic.severity, diagnostic.start, diagnostic.end)
-                if key in seen_csv_diagnostics:
-                    continue
-                seen_csv_diagnostics.add(key)
-                retained_csv_diagnostics.append(diagnostic)
-            self.diagnostics.items[diagnostics_start:] = retained_csv_diagnostics
-            if end_index is None:
-                self.diagnostic("MS1102", line)
-                return len(self.lines)
-            return end_index + 1
+            return self._consume_csv_body(
+                line_index,
+                line,
+                recover_header=self._csv_header_requires_recovery(directive, remainder),
+            )
         tokens = self._tokens(remainder, line)
         expected = 2 if directive == "block" else 3
-        if tokens is None or len(tokens) != expected:
+        if tokens is None:
+            return self._consume_csv_recovery(line_index, line)
+        if len(tokens) != expected:
             self.diagnostic("MS1101", line)
-            return line_index + 1
+            return self._consume_csv_recovery(line_index, line)
         # The encoding keyword is the bare literal `csv`; a JSON string that
         # decodes to `csv` is a different spelling. Recovery still skips the
         # block body so its CSV lines are not read as directives.
         if tokens[-1].quoted:
             self.diagnostic("MS1101", line)
-            end_index, _, _ = self._find_csv_end(line_index + 1)
-            return len(self.lines) if end_index is None else end_index + 1
+            return self._consume_csv_recovery(line_index, line)
         if tokens[-1].text != "csv":
             self.diagnostic("MS1101", line)
-            return line_index + 1
+            return self._consume_csv_recovery(line_index, line)
         if self._current_sheet is None:
             self.diagnostic("MS1101", line)
-            end_index, _, _ = self._find_csv_end(line_index + 1)
-            return len(self.lines) if end_index is None else end_index + 1
+            return self._consume_csv_recovery(line_index, line)
         anchor_token = tokens[-2]
         if anchor_token.quoted:
             self.diagnostic("MS1202", line)
-            end_index, _, _ = self._find_csv_end(line_index + 1)
-            return len(self.lines) if end_index is None else end_index + 1
+            return self._consume_csv_recovery(line_index, line)
         table_id: str | None = tokens[0].text if directive == "table" else None
         anchor = parse_cell(anchor_token.text)
         if anchor is None:
             self.diagnostic("MS1202", line)
-            end_index, _, _ = self._find_csv_end(line_index + 1)
-            return len(self.lines) if end_index is None else end_index + 1
+            return self._consume_csv_recovery(line_index, line)
         if table_id is not None:
             if tokens[0].quoted or not IDENTIFIER.fullmatch(table_id):
                 self.diagnostic("MS1201", line)
-                end_index, _, _ = self._find_csv_end(line_index + 1)
-                return len(self.lines) if end_index is None else end_index + 1
-            if table_id in self._table_ids or table_id in self._name_ids:
+                return self._consume_csv_recovery(line_index, line)
+            if table_id in self._reserved_value_ids:
                 self.duplicate_declaration(line)
-                end_index, _, _ = self._find_csv_end(line_index + 1)
-                return len(self.lines) if end_index is None else end_index + 1
+                return self._consume_csv_recovery(line_index, line)
 
         end_index, payload_start, payload_end = self._find_csv_end(line_index + 1)
-        if end_index is None:
-            self.diagnostic("MS1102", line)
-            return len(self.lines)
+        missing_terminator = end_index is None
+        csv_diagnostics_start = len(self.diagnostics.items)
         rows = self._parse_csv(payload_start, payload_end, line)
+        if missing_terminator and not any(
+            diagnostic.code == "MS1102"
+            for diagnostic in self.diagnostics.items[csv_diagnostics_start:]
+        ):
+            self.diagnostic("MS1102", line)
         if rows is None:
             rows = []
         elif not rows:
@@ -981,7 +1174,9 @@ class MarksheetProjection:
         width = len(rows[0]) if rows else 0
         if not width or any(len(row) != width for row in rows):
             self.diagnostic("MS1204", line)
-            return end_index + 1
+            return len(self.lines) if end_index is None else end_index + 1
+        if table_id is not None:
+            self._reserved_value_ids.add(table_id)
         item: dict[str, Any] = {
             "kind": directive,
             "anchor": anchor,
@@ -998,9 +1193,73 @@ class MarksheetProjection:
                 if not all(header_text) or len(set(header_text)) != len(header_text):
                     self.diagnostic("MS2201", line)
         if self._check_overlap(item, line):
-            return end_index + 1
+            return len(self.lines) if end_index is None else end_index + 1
         self._current_sheet["items"].append(item)
+        return len(self.lines) if end_index is None else end_index + 1
+
+    def _consume_csv_recovery(self, line_index: int, line: PhysicalLine) -> int:
+        """Consume a malformed recognized CSV directive through its exact `@end`."""
+
+        return self._consume_csv_body(line_index, line, recover_header=True)
+
+    def _consume_csv_body(
+        self, line_index: int, line: PhysicalLine, *, recover_header: bool
+    ) -> int:
+        """Consume a recognized CSV body without allowing it to leak outer source."""
+
+        # A malformed header cannot lower to a semantic block/table. Its body
+        # nevertheless has one recovery boundary: a physical `@end` line.
+        # Ignore quote state here so an unterminated quoted field cannot turn
+        # directive-looking body text into outer directives.
+        find_end = self._find_csv_recovery_end if recover_header else self._find_csv_end
+        end_index, payload_start, payload_end = find_end(line_index + 1)
+        diagnostics_start = len(self.diagnostics.items)
+        self._parse_csv(payload_start, payload_end, line, structural_only=True)
+        # The reference projection maps CSV lexical faults to their outer
+        # directive line. Multiple bad bytes can therefore normalize to the
+        # same public diagnostic, which the reference contract emits once
+        # without broadly deduplicating unrelated diagnostics.
+        seen_csv_diagnostics: set[tuple[str, str, int, int]] = set()
+        retained_csv_diagnostics: list[Diagnostic] = []
+        for diagnostic in self.diagnostics.items[diagnostics_start:]:
+            key = (diagnostic.code, diagnostic.severity, diagnostic.start, diagnostic.end)
+            if key in seen_csv_diagnostics:
+                continue
+            seen_csv_diagnostics.add(key)
+            retained_csv_diagnostics.append(diagnostic)
+        self.diagnostics.items[diagnostics_start:] = retained_csv_diagnostics
+        if end_index is None:
+            if not any(diagnostic.code == "MS1102" for diagnostic in retained_csv_diagnostics):
+                self.diagnostic("MS1102", line)
+            return len(self.lines)
         return end_index + 1
+
+    @staticmethod
+    def _csv_header_requires_recovery(directive: str, remainder: str) -> bool:
+        """Mirror the Rust scanner's static malformed-header boundary choice."""
+
+        if any(character.isspace() and character != " " for character in remainder):
+            return True
+        tokens = [token for token in remainder.split(" ") if token]
+        expected = 2 if directive == "block" else 3
+        if len(tokens) != expected or tokens[-1] != "csv":
+            return True
+        anchor_index = 1 if directive == "table" else 0
+        if parse_cell(tokens[anchor_index]) is None:
+            return True
+        return directive == "table" and IDENTIFIER.fullmatch(tokens[0]) is None
+
+    def _find_csv_recovery_end(self, start_index: int) -> tuple[int | None, int, int]:
+        """Find the exact terminator used for malformed CSV-header recovery."""
+
+        if start_index >= len(self.lines):
+            return None, len(self.data), len(self.data)
+        payload_start = self.lines[start_index].start
+        for index in range(start_index, len(self.lines)):
+            line = self.lines[index]
+            if self.data[line.start:line.content_end] == b"@end":
+                return index, payload_start, line.start
+        return None, payload_start, len(self.data)
 
     def _find_csv_end(self, start_index: int) -> tuple[int | None, int, int]:
         if start_index >= len(self.lines):
@@ -1008,37 +1267,38 @@ class MarksheetProjection:
         in_quotes = False
         index = start_index
         payload_start = self.lines[start_index].start
-        unterminated_candidate: int | None = None
         while index < len(self.lines):
             line = self.lines[index]
             content = self.data[line.start:line.content_end]
             if not in_quotes and content == b"@end":
                 return index, payload_start, line.start
-            if in_quotes and content == b"@end" and unterminated_candidate is None:
-                unterminated_candidate = index
             in_quotes = self._csv_quote_state(self.data[line.start:line.end], in_quotes)
             index += 1
-        if unterminated_candidate is not None:
-            # A genuine quoted `@end` is ignored when a later normal terminator
-            # exists.  If the CSV never closes its quote, retain the candidate
-            # as malformed body data so recovery exposes the same scalar/source
-            # model as the production parser instead of discarding the block.
-            candidate = self.lines[unterminated_candidate]
-            return unterminated_candidate, payload_start, candidate.end
         return None, payload_start, len(self.data)
 
     @staticmethod
     def _csv_quote_state(chunk: bytes, in_quotes: bool) -> bool:
-        # This scanner only tracks quote parity under RFC 4180 quoting.  Full
-        # malformed-CSV checks happen in _parse_csv, after the terminator is
-        # located.  A doubled quote remains in a quoted field.
+        # Match the Rust scanner's boundary state: a quote starts a CSV field
+        # only at field start. Full malformed-CSV checks happen in _parse_csv,
+        # after the terminator is located. A doubled quote remains in a quoted
+        # field.
+        at_field_start = not in_quotes
         index = 0
         while index < len(chunk):
-            if chunk[index] == 0x22:
-                if in_quotes and index + 1 < len(chunk) and chunk[index + 1] == 0x22:
+            byte = chunk[index]
+            if in_quotes:
+                if byte == 0x22 and index + 1 < len(chunk) and chunk[index + 1] == 0x22:
                     index += 2
                     continue
-                in_quotes = not in_quotes
+                if byte == 0x22:
+                    in_quotes = False
+            elif byte == 0x22 and at_field_start:
+                in_quotes = True
+                at_field_start = False
+            elif byte == 0x2C:
+                at_field_start = True
+            else:
+                at_field_start = False
             index += 1
         return in_quotes
 

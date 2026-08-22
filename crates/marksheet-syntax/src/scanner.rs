@@ -6,6 +6,7 @@ use crate::cst::{
 };
 use crate::diagnostic::error;
 use crate::{DiagnosticCollector, SyntaxLimits};
+use marksheet_model::{Coordinate, TableId};
 
 pub(crate) struct ScanResult {
     pub cst: Cst,
@@ -216,7 +217,17 @@ impl Scanner<'_, '_> {
     fn scan_csv(&mut self, directive: Directive, kind: CsvKind) {
         let block_start = directive.line.span.start;
         let body_start = directive.line.span.end;
-        let (body_end, terminator, _ended_in_quotes) = find_csv_terminator(self.source, body_start);
+        // Once a recognized CSV-bearing directive has a malformed header, its
+        // body is recovery-owned.  In particular, an unterminated quote in
+        // that body must not make an exact `@end` look like CSV data and leak
+        // directive-looking lines into the outer scanner.  Lowering still
+        // owns the header diagnostic; scanning only chooses a safe boundary.
+        let (body_end, terminator) = if csv_header_requires_recovery(self.source, &directive, kind)
+        {
+            find_csv_recovery_terminator(self.source, body_start)
+        } else {
+            find_csv_terminator(self.source, body_start)
+        };
         let body = Span::new(body_start, body_end);
         let (records, malformed_csv) = if self.diagnostics.resource_limit_exceeded() {
             (Vec::new(), false)
@@ -358,14 +369,14 @@ fn extension_payload_line(source: &[u8], start: usize) -> Line {
 
 /// Locate `@end` while deliberately tracking only quote state needed for the
 /// outer boundary. Detailed CSV errors are emitted by `parse_csv`.
-fn find_csv_terminator(source: &[u8], start: usize) -> (usize, Option<Line>, bool) {
+fn find_csv_terminator(source: &[u8], start: usize) -> (usize, Option<Line>) {
     let mut cursor = start;
     let mut in_quotes = false;
     let mut at_field_start = true;
     while cursor < source.len() {
         let line = physical_line(source, cursor);
         if !in_quotes && &source[line.content.range()] == b"@end" {
-            return (line.span.start, Some(line), false);
+            return (line.span.start, Some(line));
         }
 
         let mut index = line.content.start;
@@ -388,7 +399,75 @@ fn find_csv_terminator(source: &[u8], start: usize) -> (usize, Option<Line>, boo
         }
         cursor = line.span.end;
     }
-    (source.len(), None, in_quotes)
+    (source.len(), None)
+}
+
+/// Locate an exact physical `@end` for a recognized CSV directive whose
+/// header is malformed.  This intentionally ignores CSV quote state: the
+/// header cannot produce a semantic block/table, but its body still needs one
+/// deterministic recovery boundary so outer directives never escape it.
+fn find_csv_recovery_terminator(source: &[u8], start: usize) -> (usize, Option<Line>) {
+    let mut cursor = start;
+    while cursor < source.len() {
+        let line = physical_line(source, cursor);
+        if &source[line.content.range()] == b"@end" {
+            return (line.span.start, Some(line));
+        }
+        cursor = line.span.end;
+    }
+    (source.len(), None)
+}
+
+/// Whether a recognized `@block`/`@table` header cannot form the static CSV
+/// grammar.  The lowerer remains the source of diagnostics and semantic
+/// validation; this byte-level check only selects recovery termination.
+///
+/// The CSV header has no internal whitespace grammar, so any whitespace other
+/// than an outer U+0020 separator makes it malformed.  Static checks for the
+/// token count, literal encoding, anchor, and table identifier cover the rest
+/// of the header shapes that cannot safely rely on CSV quote state.
+fn csv_header_requires_recovery(source: &[u8], directive: &Directive, kind: CsvKind) -> bool {
+    let arguments = &source[directive.arguments.range()];
+    if arguments
+        .iter()
+        .any(|byte| byte.is_ascii_whitespace() && *byte != b' ')
+    {
+        return true;
+    }
+    if let Ok(arguments) = std::str::from_utf8(arguments) {
+        if arguments
+            .chars()
+            .any(|character| character.is_whitespace() && character != ' ')
+        {
+            return true;
+        }
+    } else {
+        return true;
+    }
+
+    let tokens = arguments
+        .split(|byte| *byte == b' ')
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>();
+    let expected = if kind == CsvKind::Block { 2 } else { 3 };
+    if tokens.len() != expected || tokens.last() != Some(&b"csv".as_slice()) {
+        return true;
+    }
+
+    let anchor_index = usize::from(kind == CsvKind::Table);
+    if std::str::from_utf8(tokens[anchor_index])
+        .ok()
+        .and_then(|value| Coordinate::parse(value).ok())
+        .is_none()
+    {
+        return true;
+    }
+
+    kind == CsvKind::Table
+        && std::str::from_utf8(tokens[0])
+            .ok()
+            .and_then(|value| TableId::parse(value).ok())
+            .is_none()
 }
 
 // One state machine owns quote transitions and exact spans; splitting it into
