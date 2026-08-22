@@ -648,6 +648,102 @@ class ByteLevelTests(unittest.TestCase):
             {"locale": "en-US", "timezone": "Mars", "formula_profile": "portable-a1@1"},
         )
 
+
+class PropertyProvenanceTests(unittest.TestCase):
+    def test_book_properties_require_json_strings(self) -> None:
+        valid = project_bytes(
+            b'#!marksheet 0.1\n@book locale="en-GB" timezone="Europe/London" '
+            b'formula-profile="portable-a1@1"\n@sheet s "S"\n'
+        )
+        self.assertEqual(valid["diagnostics"], [], dump_projection(valid))
+        self.assertEqual(
+            valid["workbook"]["settings"],
+            {"locale": "en-GB", "timezone": "Europe/London", "formula_profile": "portable-a1@1"},
+        )
+
+        for property_value in (b"locale=foo", b"timezone=true", b"formula-profile=1"):
+            with self.subTest(property_value=property_value):
+                projection = project_bytes(
+                    b"#!marksheet 0.1\n@book " + property_value + b'\n@sheet s "S"\n'
+                )
+                self.assertEqual(codes(projection), ["MS1101"], dump_projection(projection))
+                self.assertEqual(
+                    projection["workbook"]["settings"],
+                    {"locale": "en-US", "timezone": "UTC", "formula_profile": "portable-a1@1"},
+                )
+
+        multiple_invalid = project_bytes(
+            b'#!marksheet 0.1\n@book locale=foo timezone=true formula-profile=1\n@sheet s "S"\n'
+        )
+        self.assertEqual(codes(multiple_invalid), ["MS1101"], dump_projection(multiple_invalid))
+
+        mixed_invalid = project_bytes(
+            b'#!marksheet 0.1\n@book locale=foo locale="x"\n@sheet s "S"\n'
+        )
+        self.assertEqual(codes(mixed_invalid), ["MS1101"], dump_projection(mixed_invalid))
+
+    def test_style_properties_require_their_specified_primitive_spellings(self) -> None:
+        valid = project_bytes(
+            b'#!marksheet 0.1\n@style st bold=true fill="#112233" font-size=11 '
+            b'align=left valign=top number=currency decimals=2 currency="USD"\n@sheet s "S"\n'
+        )
+        self.assertEqual(valid["diagnostics"], [], dump_projection(valid))
+        self.assertEqual(
+            valid["workbook"]["styles"][0]["properties"],
+            {
+                "bold": True,
+                "fill": "#112233",
+                "font-size": 11.0,
+                "align": "left",
+                "valign": "top",
+                "number": "currency",
+                "decimals": 2.0,
+                "currency": "USD",
+            },
+        )
+
+        cases = {
+            b'align="left"': {},
+            b'valign="top"': {},
+            b'number="currency" currency="USD"': {"currency": "USD"},
+            b'bold="true"': {},
+            b'fill=red': {},
+            b'font-size="11"': {},
+            b'decimals="2"': {},
+            b'currency=usd': {},
+        }
+        for properties, expected in cases.items():
+            with self.subTest(properties=properties):
+                projection = project_bytes(
+                    b"#!marksheet 0.1\n@style st " + properties + b'\n@sheet s "S"\n'
+                )
+                self.assertEqual(codes(projection), ["MS2201"], dump_projection(projection))
+                self.assertEqual(projection["workbook"]["styles"][0]["properties"], expected)
+
+    def test_invalid_properties_recover_without_discarding_valid_book_or_style_values(self) -> None:
+        book = project_bytes(
+            b'#!marksheet 0.1\n@book locale=foo timezone="Mars"\n@sheet s "S"\n'
+        )
+        self.assertEqual(codes(book), ["MS1101"], dump_projection(book))
+        self.assertEqual(
+            book["workbook"]["settings"],
+            {"locale": "en-US", "timezone": "Mars", "formula_profile": "portable-a1@1"},
+        )
+        self.assertEqual(
+            book["workbook"]["book"]["properties"],
+            {"locale": "en-US", "timezone": "Mars"},
+        )
+
+        style = project_bytes(
+            b'#!marksheet 0.1\n@style st bold=true align="left" valign=top '
+            b'number="currency" currency="USD" decimals=2\n@sheet s "S"\n'
+        )
+        self.assertEqual(codes(style), ["MS2201"], dump_projection(style))
+        self.assertEqual(
+            style["workbook"]["styles"][0]["properties"],
+            {"bold": True, "valign": "top", "currency": "USD", "decimals": 2.0},
+        )
+
     def test_whitespace_invalid_declarations_reserve_identifiers_like_rust(self) -> None:
         name = project_bytes(
             b'#!marksheet 0.1\n@name n = s!A1\t\n@name n = s!A1\n@sheet s "S"\n'

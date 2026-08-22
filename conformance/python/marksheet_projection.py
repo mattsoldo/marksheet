@@ -168,6 +168,20 @@ class Token:
     quoted: bool
 
 
+@dataclass(frozen=True)
+class PropertyValue:
+    """A directive property value with its source primitive preserved.
+
+    JSON strings, bare identifiers, booleans, and numbers may decode to
+    superficially similar Python values.  Their spelling is semantic for core
+    properties, so keep that primitive kind until directive-specific lowering
+    has accepted it.
+    """
+
+    kind: str
+    value: str | bool | float
+
+
 @dataclass
 class Diagnostic:
     code: str
@@ -925,8 +939,8 @@ class MarksheetProjection:
 
     def _properties(
         self, tail: str, line: PhysicalLine, allowed: set[str], *, recover: bool = False
-    ) -> dict[str, Any] | None:
-        properties: dict[str, Any] = {}
+    ) -> dict[str, PropertyValue] | None:
+        properties: dict[str, PropertyValue] = {}
         # Properties have no whitespace around '=' but a JSON string value may
         # itself contain whitespace.  Parse the name and value as a pair rather
         # than splitting the complete directive on whitespace.
@@ -989,7 +1003,7 @@ class MarksheetProjection:
                 if len(parsed.encode("utf-8")) > MAX_TOKEN_BYTES:
                     self.diagnostic(STRUCTURAL_LIMIT_CODE, line)
                     return None
-                properties[key] = parsed
+                properties[key] = PropertyValue("string", parsed)
                 index += size
             else:
                 end = index
@@ -997,18 +1011,22 @@ class MarksheetProjection:
                     end += 1
                 raw = tail[index:end]
                 if raw == "true" or raw == "false":
-                    properties[key] = raw == "true"
+                    properties[key] = PropertyValue("boolean", raw == "true")
                 elif NUMBER.fullmatch(raw):
                     if len(raw) > MAX_TOKEN_BYTES:
                         self.diagnostic(STRUCTURAL_LIMIT_CODE, line)
                         return None
                     try:
-                        properties[key] = float(raw)
+                        value = float(raw)
                     except ValueError:
                         self.diagnostic("MS1101", line)
                         return None
+                    if not math.isfinite(value):
+                        self.diagnostic("MS1101", line)
+                        return None
+                    properties[key] = PropertyValue("number", value)
                 elif IDENTIFIER.fullmatch(raw):
-                    properties[key] = raw
+                    properties[key] = PropertyValue("bare", raw)
                 else:
                     self.diagnostic("MS1101", line)
                     return None
@@ -1089,13 +1107,25 @@ class MarksheetProjection:
                 "span": span_of_line(line),
                 "properties": self._authored_book_properties(line),
             }
+            diagnostics_start = len(self.diagnostics.items)
             properties = self._properties(
                 remainder, line, {"locale", "timezone", "formula-profile"}, recover=True
             )
             if properties is None:
                 return
-            valid_properties = {key: value for key, value in properties.items() if isinstance(value, str)}
-            if len(valid_properties) != len(properties):
+            valid_properties: dict[str, str] = {}
+            invalid_property_value = False
+            for key, value in properties.items():
+                if value.kind == "string" and isinstance(value.value, str):
+                    valid_properties[key] = value.value
+                else:
+                    invalid_property_value = True
+            if invalid_property_value and not any(
+                diagnostic.code == "MS1101"
+                and diagnostic.start == line.start
+                and diagnostic.end == line.content_end
+                for diagnostic in self.diagnostics.items[diagnostics_start:]
+            ):
                 self.diagnostic("MS1101", line)
             self.workbook["settings"].update(
                 {
@@ -1157,7 +1187,11 @@ class MarksheetProjection:
                 return
             self._validate_style(props, line)
             self._style_ids.add(identifier)
-            self.workbook["styles"].append({"id": identifier, "properties": props, "span": span_of_line(line)})
+            self.workbook["styles"].append({
+                "id": identifier,
+                "properties": {key: value.value for key, value in props.items()},
+                "span": span_of_line(line),
+            })
             return
         if directive == "name":
             if self._saw_sheet_boundary:
@@ -1218,57 +1252,59 @@ class MarksheetProjection:
             return
         self.diagnostic("MS1101", line)
 
-    def _validate_style(self, properties: dict[str, Any], line: PhysicalLine) -> None:
+    def _validate_style(self, properties: dict[str, PropertyValue], line: PhysicalLine) -> None:
         valid = True
         for key in ("bold", "italic", "wrap"):
-            if key in properties and not isinstance(properties[key], bool):
+            if key in properties and properties[key].kind != "boolean":
                 properties.pop(key)
                 valid = False
         for key in ("text-color", "fill"):
-            value = properties.get(key)
-            if value is not None and not (
-                isinstance(value, str)
-                and re.fullmatch(r"#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?", value) is not None
+            property_value = properties.get(key)
+            if property_value is not None and not (
+                property_value.kind == "string"
+                and re.fullmatch(r"#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?", property_value.value) is not None
             ):
                 properties.pop(key)
                 valid = False
         if "font-size" in properties:
             font_size = properties["font-size"]
             if not (
-                isinstance(font_size, (int, float))
-                and not isinstance(font_size, bool)
-                and math.isfinite(font_size)
-                and font_size > 0
+                font_size.kind == "number"
+                and math.isfinite(font_size.value)
+                and font_size.value > 0
             ):
                 properties.pop("font-size")
                 valid = False
         if "align" in properties:
-            if properties["align"] not in {"left", "center", "right", "general"}:
+            align = properties["align"]
+            if align.kind != "bare" or align.value not in {"left", "center", "right", "general"}:
                 properties.pop("align")
                 valid = False
         if "valign" in properties:
-            if properties["valign"] not in {"top", "middle", "bottom"}:
+            valign = properties["valign"]
+            if valign.kind != "bare" or valign.value not in {"top", "middle", "bottom"}:
                 properties.pop("valign")
                 valid = False
         if "number" in properties:
-            if properties["number"] not in {"general", "integer", "decimal", "percent", "currency", "date", "datetime"}:
+            number = properties["number"]
+            if number.kind != "bare" or number.value not in {"general", "integer", "decimal", "percent", "currency", "date", "datetime"}:
                 properties.pop("number")
                 valid = False
         if "decimals" in properties:
             decimals = properties["decimals"]
             if not (
-                isinstance(decimals, (int, float))
-                and not isinstance(decimals, bool)
-                and float(decimals).is_integer()
-                and 0 <= decimals <= 15
+                decimals.kind == "number"
+                and decimals.value.is_integer()
+                and 0 <= decimals.value <= 15
             ):
                 properties.pop("decimals")
                 valid = False
         if "currency" in properties:
-            if not (isinstance(properties["currency"], str) and is_iso_4217_currency_code(properties["currency"])):
+            currency = properties["currency"]
+            if not (currency.kind == "string" and is_iso_4217_currency_code(currency.value)):
                 properties.pop("currency")
                 valid = False
-        if properties.get("number") == "currency":
+        if properties.get("number") == PropertyValue("bare", "currency"):
             valid &= "currency" in properties
         if not valid:
             self.diagnostic("MS2201", line)
