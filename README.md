@@ -26,6 +26,20 @@ header or separator row. A delimiter is structural only when it touches an
 ASCII space, tab, or row edge; a whole-cell JSON string can therefore contain
 literal `│` text. Every physical row must have the same positive cell count.
 
+Portable Markdown tables are also valid Marksheet for direct copy and paste:
+
+```text
+| Item | Quantity | Price |
+| --- | ---: | ---: |
+| Tea | 2 | 4.50 |
+| Coffee | 1 | 8.00 |
+```
+
+A real two-row header/delimiter signature selects this form. The header is
+ordinary first-row data, the delimiter row is source metadata, and body rows
+must be rectangular rather than silently padded or truncated. Inline Markdown
+is retained as literal cell text; only structural pipe escapes are decoded.
+
 A Marksheet workbook can contain multiple sparse sheets, formulas, named
 ranges, named tables, and basic presentation formatting. It is intended to
 open in a spreadsheet GUI while remaining useful in any text editor and in
@@ -75,10 +89,10 @@ CSV fragments, and Markdown tables. Marksheet aims to provide the missing
 source format: small enough for an agent to author, expressive enough for a
 real workbook, and predictable enough for independent implementations.
 
-Bare documents conventionally use `.csv`; aligned-grid and extended documents
-conventionally use `.ms`. Extended documents begin with a self-identifying
-`#!marksheet` header. The contents, not the filename extension, select the
-source form.
+Bare documents conventionally use `.csv`; aligned-grid, Markdown-table, and
+extended documents conventionally use `.ms`. Extended documents begin with a
+self-identifying `#!marksheet` header. The contents, not the filename
+extension, select the source form.
 
 ## Documents
 

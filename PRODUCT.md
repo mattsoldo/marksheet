@@ -35,8 +35,11 @@ Spreadsheet data has no equivalent default:
   boundaries visible in raw text with a whitespace-qualified `│` delimiter.
   Padding remains nonsemantic, so authors can align columns for people without
   manufacturing empty cells for machines.
-- Markdown tables are readable for small datasets but do not scale naturally
-  to large or sparse sheets, formulas, or multiple worksheets.
+- Markdown tables are readable and easy to paste between documentation tools,
+  but do not scale naturally to large or sparse sheets, formulas, or multiple
+  worksheets. Marksheet accepts their portable rectangular core as an
+  interoperability source form without making Markdown its native table
+  language.
 - Existing open spreadsheet formats optimize for complete office-suite
   fidelity rather than concise source authoring.
 
@@ -52,9 +55,9 @@ Git diffs when changed.
 
 Marksheet provides:
 
-- one UTF-8 text file per workbook, beginning as ordinary CSV when that is
-  sufficient, optionally becoming a native aligned text grid, and gaining an
-  in-band version header when richer workbook features are added;
+- one UTF-8 text file per workbook, beginning as ordinary CSV, a portable
+  Markdown table, or a native aligned text grid when those are sufficient, and
+  gaining an in-band version header when richer workbook features are added;
 - any number of sheets;
 - sparse placement of rectangular data blocks at A1 coordinates;
 - named tables and named ranges;

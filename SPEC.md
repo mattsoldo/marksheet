@@ -21,10 +21,11 @@ An implementation can conform as a parser, calculator, editor, or renderer; see
 
 ## 2. File identity and encoding
 
-- Marksheet has bare CSV, aligned-grid, and extended forms. All three represent
-  the same workbook model.
+- Marksheet has bare CSV, aligned-grid, Markdown-table, and extended forms. All
+  four represent the same workbook model.
 - `.csv` is the recommended filename extension while a document remains bare.
-  `.ms` is recommended when it uses aligned-grid or extended syntax.
+  `.ms` is recommended when it uses aligned-grid, Markdown-table, or extended
+  syntax.
 - A filename extension is only a host hint. Parsers MUST select the source form
   from the contents and MUST parse identical bytes identically regardless of
   filename.
@@ -49,9 +50,14 @@ header MUST NOT fall back to another source form.
 Otherwise, a document whose first physical line contains an aligned-grid
 delimiter as defined in section 5.2 is parsed as aligned-grid Marksheet. The
 delimiter MUST occur outside a valid whole-cell JSON string or a complete RFC
-4180 quoted CSV field. Selection is irrevocable: malformed later rows MUST NOT
-fall back to CSV. Every remaining document is parsed as the bare CSV form
-defined in section 5.1.
+4180 quoted CSV field.
+
+Otherwise, a document whose first two physical lines form the Markdown-table
+signature defined in section 5.3 is parsed as Markdown-table Marksheet.
+
+Selection is irrevocable once either table form is recognized: malformed later
+rows MUST NOT fall back to CSV. Every remaining document is parsed as the bare
+CSV form defined in section 5.1.
 
 For error recovery, a parser MAY perform the same selection after a forbidden
 UTF-8 byte-order mark, but it MUST still diagnose that mark.
@@ -61,9 +67,9 @@ filename or media type.
 
 ## 3. Versioning
 
-An extended document's header contains a `major.minor` format version. Bare CSV
-and aligned-grid documents use the Draft 0.1 defaults and have no in-band
-version field.
+An extended document's header contains a `major.minor` format version. Bare
+CSV, aligned-grid, and Markdown-table documents use the Draft 0.1 defaults and
+have no in-band version field.
 
 - Before 1.0, a new minor version MAY contain breaking changes.
 - Beginning with 1.0, a major version denotes breaking syntax or semantic
@@ -85,8 +91,9 @@ different rates.
 ## 4. Lexical structure
 
 The extended Marksheet outer language is line-oriented outside CSV and
-extension bodies. A bare CSV document is entirely CSV data. An aligned-grid
-document consists entirely of the physical rows defined in section 5.2.
+extension bodies. A bare CSV document is entirely CSV data. Aligned-grid and
+Markdown-table documents consist entirely of the physical rows defined in
+sections 5.2 and 5.3.
 
 An outer directive separator is exactly one or more literal U+0020 SPACE
 characters. Tabs and other Unicode whitespace MUST NOT be treated as outer
@@ -195,9 +202,9 @@ be workbook- or sheet-scoped. Forward references are permitted.
 
 ### 5.1 Bare CSV documents
 
-A document that does not select the extended form is one complete CSV payload
-using the dialect in section 9.1. It MUST contain at least one record and one
-field, and every record MUST contain the same number of fields.
+A document selected as bare by the precedence in section 2 is one complete CSV
+payload using the dialect in section 9.1. It MUST contain at least one record
+and one field, and every record MUST contain the same number of fields.
 
 The bare form lowers to the ordinary workbook model with exactly these implicit
 constructs:
@@ -252,6 +259,11 @@ selects the aligned-grid source form. An invalid quoted span does not shield a
 qualified delimiter during detection and is diagnosed after the form is
 selected.
 
+During source-form selection only, a complete RFC 4180 quoted CSV field also
+shields candidate delimiters, including when it spans physical lines. This
+keeps valid rectangular CSV in the bare form. Once aligned-grid is selected,
+only the whole-cell JSON rule defines quoted aligned cells.
+
 Every structural delimiter separates cells, including at a row edge:
 
 ```text
@@ -304,6 +316,61 @@ promotion transcodes decoded cell spellings to RFC 4180 CSV inside an explicit
 Promotion MUST refuse a decoded carriage return because Draft 0.1 extended CSV
 has no semantics-preserving spelling for that value; the aligned document
 itself remains valid and editable.
+
+### 5.3 Markdown-table documents
+
+The Markdown-table form accepts the portable table shape used by GitHub
+Flavored Markdown for copying, pasting, and interchange. It lowers to the same
+implicit workbook, `sheet1`, `"Sheet 1"`, and unnamed A1 block as sections 5.1
+and 5.2. The header row is ordinary first-row cell data; Marksheet does not
+infer a named table, styles, or column types from it. The delimiter row is
+source metadata and does not occupy workbook cells.
+
+The source-form signature is exactly two initial physical rows:
+
+1. the first row tokenizes to at least two header cells; and
+2. the second row has the same cell count and every trimmed cell matches
+   `:?-{3,}:?`.
+
+No blank line, prose, indentation, or block container may precede the
+signature. Optional unescaped leading and trailing `|` characters are
+decorative borders and do not create blank edge cells. Every other unescaped
+ASCII `|` separates cells. ASCII spaces and tabs at each cell edge are
+nonsemantic padding. A left colon on a delimiter token records left alignment,
+a right colon records right alignment, and both record centered alignment;
+alignment metadata has no core workbook semantics.
+
+Within header and body cells, `\|` decodes to a literal `|` and `\\` decodes to
+a literal backslash. These two escapes are scanned left to right; a backslash
+before any other character is preserved literally. Inline Markdown—including
+emphasis, links, HTML, and code spans—is ordinary cell text and is neither
+rendered nor stripped. In particular, a pipe inside a code span remains
+structural unless escaped.
+
+Each subsequent physical LF or CRLF row is one body record. Every body row
+MUST have exactly the header width. Unlike permissive Markdown renderers,
+Marksheet MUST NOT silently pad a short row or discard cells from a long row.
+A blank physical row therefore ends in a nonrectangular `MS1204` diagnostic;
+prose or another block after a selected table is likewise table data and must
+be rectangular. The table may have no body rows.
+
+Opening or saving without edits MUST preserve exact bytes. Canonical formatting
+preserves the Markdown-table source form, emits leading and trailing borders,
+one ASCII space inside each border, at least three hyphens in every delimiter
+cell, the authored alignment direction, escaped literal pipes and backslashes,
+LF line endings, and one final newline. Values containing a physical newline,
+a carriage return, or significant leading or trailing ASCII space or tab are
+not representable in this source form; an edit or promotion that would require
+one MUST refuse rather than silently change its value.
+
+Promotion is explicit and transcodes the decoded header and body cells to RFC
+4180 CSV inside an extended `@block A1 csv`, omitting the Markdown delimiter
+row. It is semantic-preserving but not byte-preserving.
+
+This markerless signature deliberately reinterprets the narrow bare-CSV subset
+whose first two physical rows form a portable Markdown table. Requiring two or
+more columns and at least three hyphens per delimiter cell avoids treating
+ordinary pipe prose and one-column border text as tables.
 
 ## 6. Workbook settings
 
@@ -1110,9 +1177,10 @@ Canonical output MUST preserve the source form. A bare CSV document remains
 bare CSV: it serializes only its records, uses the scalar and formula rules
 below, applies minimal CSV quoting, and uses LF. It terminates the final CSV
 record with exactly one newline; immediately preceding newlines that represent
-trailing blank records MUST remain. An aligned-grid document likewise remains
-aligned and follows section 5.2. An implicit document does not gain a version
-header, sheet declaration, block declaration, or `@end` terminator.
+trailing blank records MUST remain. Aligned-grid and Markdown-table documents
+likewise retain their source form and follow sections 5.2 and 5.3. An implicit
+document does not gain a version header, sheet declaration, block declaration,
+or `@end` terminator.
 
 Canonical output for an extended document MUST:
 
@@ -1357,12 +1425,14 @@ human explanation and stable structured object identifiers suitable for tools.
 
 A conforming core parser MUST:
 
-- select bare CSV, aligned-grid, or extended source form from content rather
-  than filename;
+- select bare CSV, aligned-grid, Markdown-table, or extended source form from
+  content rather than filename;
 - accept every rectangular bare CSV document as the implicit `sheet1` workbook
   defined in section 5.1;
 - accept every rectangular aligned-grid document as that same implicit
   workbook, following section 5.2;
+- accept every rectangular Markdown-table document as that same implicit
+  workbook, following section 5.3;
 - accept every valid 0.1 core document;
 - reject invalid core syntax with a line and column or byte range;
 - build the workbook, sheets, sparse blocks, tables, values, names, formulas,

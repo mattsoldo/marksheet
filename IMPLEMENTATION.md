@@ -26,7 +26,7 @@ client of the library, not the library's reason for existing.
 ## 2. Architectural shape
 
 ```text
-Marksheet source (bare CSV, aligned grid, or extended)
+Marksheet source (bare CSV, aligned grid, Markdown table, or extended)
       |
       v
 lossless syntax tree -----> diagnostics
@@ -120,10 +120,11 @@ Before outer scanning, the parser selects a source form from content. A source
 beginning with the reserved `#!marksheet` marker uses the extended scanner. A
 remaining source whose first physical row contains a whitespace-qualified
 U+2502 delimiter outside a valid whole-cell JSON string or complete RFC 4180
-quoted CSV field uses the aligned-grid scanner. All other source uses the bare
-CSV scanner. Both implicit forms lower to the `sheet1`, `"Sheet 1"`, A1 block
-defined by the format specification. Filename extensions do not participate
-in this decision.
+quoted CSV field uses the aligned-grid scanner. Otherwise, a valid two-row
+Markdown header/delimiter signature uses the Markdown-table scanner. All other
+source uses the bare CSV scanner. The three implicit forms lower to the
+`sheet1`, `"Sheet 1"`, A1 block defined by the format specification. Filename
+extensions do not participate in this decision.
 
 The extended scanner recognizes the first physical line as the version-header
 position; later column-one `#` lines are comments even when their text begins
@@ -135,6 +136,11 @@ source spans, and resource limits to the complete input without manufacturing
 directive spans. The aligned scanner retains both each padded segment and its
 trimmed token span so a focused edit can preserve existing layout, including
 whitespace-only cells between delimiters.
+
+The Markdown scanner retains the same segment, token, and padding boundaries,
+plus the delimiter-row alignment tokens. It decodes only the structural `\|`
+and `\\` escapes; all other Markdown spelling remains literal. Header and body
+rows lower as ordinary cells while the delimiter row remains CST metadata.
 
 Outer directive arguments are separated only by literal U+0020 SPACE bytes.
 Lowering must preserve whitespace owned by internal grammars, including formula
