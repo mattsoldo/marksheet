@@ -225,7 +225,11 @@ def is_extended_document(data: bytes) -> bool:
 
 
 def physical_lines(
-    data: bytes, *, diagnose_lone_carriage_returns: bool = True
+    data: bytes,
+    *,
+    diagnose_lone_carriage_returns: bool = True,
+    split_lone_carriage_returns: bool = False,
+    lone_carriage_return_code: str = "MS1101",
 ) -> tuple[list[PhysicalLine], list[Diagnostic]]:
     """Split bytes without normalizing line endings.
 
@@ -265,7 +269,15 @@ def physical_lines(
             and byte == 0x0D
             and (index + 1 == len(data) or data[index + 1] != 0x0A)
         ):
-            add_diagnostic(Diagnostic("MS1101", "error", index, index + 1))
+            add_diagnostic(Diagnostic(lone_carriage_return_code, "error", index, index + 1))
+            if split_lone_carriage_returns:
+                result.append(PhysicalLine(start, index, index + 1, "cr"))
+                start = index + 1
+                if len(result) >= MAX_PHYSICAL_LINES:
+                    add_diagnostic(
+                        Diagnostic(STRUCTURAL_LIMIT_CODE, "error", start, min(start + 1, len(data)))
+                    )
+                    return result, diagnostics
         index += 1
     if start < len(data):
         result.append(PhysicalLine(start, len(data), len(data), "none"))
@@ -395,6 +407,20 @@ def has_outer_target_whitespace(value: str) -> bool:
 
 def span_of_line(line: PhysicalLine) -> list[int]:
     return [line.start, line.content_end]
+
+
+def decode_aligned_json_string(raw: bytes) -> str | None:
+    """Decode one JSON string while requiring Unicode scalar values."""
+
+    try:
+        decoded = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(decoded, str):
+        return None
+    if any(0xD800 <= ord(character) <= 0xDFFF for character in decoded):
+        return None
+    return decoded
 
 
 class MarksheetProjection:
@@ -529,6 +555,17 @@ class MarksheetProjection:
         if not self._is_extended_document():
             self._aligned_grid_document = self._has_aligned_grid_signature()
             if self._aligned_grid_document:
+                self.lines, early_diagnostics = physical_lines(
+                    self.data,
+                    diagnose_lone_carriage_returns=True,
+                    split_lone_carriage_returns=True,
+                    lone_carriage_return_code="MS1004",
+                )
+                for diagnostic in early_diagnostics:
+                    self.diagnostics.append(diagnostic)
+                self.text_lines = [
+                    self.data[line.start:line.content_end].decode("utf-8") for line in self.lines
+                ]
                 self._parse_aligned_grid()
             else:
                 self._parse_bare_csv()
@@ -551,16 +588,63 @@ class MarksheetProjection:
         if not self.lines:
             return False
         first = self.lines[0]
-        raw = self.data[first.start:first.content_end]
+        probe_start = first.start
         # A forbidden BOM is still diagnosed, but source-form probing may
         # recover after it just like the Rust scanner.
-        if first.start == 0 and raw.startswith(b"\xef\xbb\xbf"):
-            raw = raw[3:]
-        delimiters, _ = self._aligned_delimiters(raw)
-        return bool(delimiters)
+        if first.start == 0 and self.data.startswith(b"\xef\xbb\xbf"):
+            probe_start = 3
+        probe = self.data[probe_start:]
+        raw = probe[:first.content_end - probe_start]
+        # The initial bare-CSV-compatible line pass retains lone CR as data;
+        # aligned selection, like Rust's scanner, treats it as a physical row
+        # boundary before reparsing it with MS1004 recovery below.
+        raw = raw.split(b"\r", 1)[0]
+        trimmed = raw.strip(b" \t")
+        if trimmed.startswith(b'"') and decode_aligned_json_string(trimmed) is not None:
+            return False
+
+        cursor = 0
+        csv_field_start = True
+        while cursor < len(raw):
+            if raw[cursor] == 0x22 and csv_field_start:
+                after_quote = self._valid_rfc_quoted_field_end(probe, cursor)
+                if after_quote is not None:
+                    cursor = after_quote
+                    csv_field_start = False
+                    continue
+            if raw[cursor:cursor + 3] == b"\xe2\x94\x82":
+                before = cursor == 0 or raw[cursor - 1] in (0x20, 0x09)
+                after = cursor + 3 == len(raw) or raw[cursor + 3] in (0x20, 0x09)
+                if before and after:
+                    return True
+            csv_field_start = raw[cursor] == 0x2C
+            cursor += 1
+        return False
 
     @staticmethod
-    def _aligned_delimiters(raw: bytes) -> tuple[list[int], bool]:
+    def _valid_rfc_quoted_field_end(raw: bytes, start: int) -> int | None:
+        cursor = start + 1
+        while cursor < len(raw):
+            if raw[cursor] == 0x0D and (cursor + 1 == len(raw) or raw[cursor + 1] != 0x0A):
+                return None
+            if raw[cursor] != 0x22:
+                cursor += 1
+                continue
+            if cursor + 1 < len(raw) and raw[cursor + 1] == 0x22:
+                cursor += 2
+                continue
+            after = cursor + 1
+            if (
+                after == len(raw)
+                or raw[after] in (0x2C, 0x0A)
+                or (raw[after] == 0x0D and after + 1 < len(raw) and raw[after + 1] == 0x0A)
+            ):
+                return after
+            return None
+        return None
+
+    @staticmethod
+    def _aligned_delimiters(raw: bytes) -> tuple[list[int], bool, bool]:
         """Find structural aligned bars and report malformed quote state.
 
         Offsets are relative to ``raw``.  Candidate bars seen while a quoted
@@ -570,6 +654,7 @@ class MarksheetProjection:
 
         delimiters: list[int] = []
         deferred: list[int] = []
+        deferred_overflow = False
         quote_start: int | None = None
         escaped = False
         closed_quote = False
@@ -589,11 +674,18 @@ class MarksheetProjection:
                 after = index + 3 == len(raw) or raw[index + 3] in (0x20, 0x09)
                 if (before or index == 0) and (after or index + 3 == len(raw)):
                     if quote_start is not None and not closed_quote:
-                        deferred.append(index)
+                        if len(deferred) < MAX_CSV_FIELDS_PER_ROW:
+                            deferred.append(index)
+                        else:
+                            deferred_overflow = True
                         continue
                     if quote_start is not None and closed_quote and quote_invalid:
+                        if deferred_overflow or len(delimiters) + len(deferred) >= MAX_CSV_FIELDS_PER_ROW:
+                            return delimiters, malformed, True
                         delimiters.extend(deferred)
                         deferred = []
+                    if len(delimiters) >= MAX_CSV_FIELDS_PER_ROW - 1:
+                        return delimiters, malformed, True
                     delimiters.append(index)
                     cell_start = index + 3
                     quote_start = None
@@ -609,14 +701,13 @@ class MarksheetProjection:
                     escaped = True
                 elif byte == 0x22:
                     candidate = raw[quote_start:index + 1]
-                    try:
-                        decoded = json.loads(candidate.decode("utf-8"))
-                        valid = isinstance(decoded, str)
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        valid = False
+                    valid = decode_aligned_json_string(candidate) is not None
                     if valid:
                         deferred = []
+                        deferred_overflow = False
                     else:
+                        if deferred_overflow or len(delimiters) + len(deferred) >= MAX_CSV_FIELDS_PER_ROW:
+                            return delimiters, malformed, True
                         delimiters.extend(deferred)
                         deferred = []
                         quote_invalid = True
@@ -630,6 +721,8 @@ class MarksheetProjection:
                     # A closing quote with trailing non-padding is not a
                     # whole-cell JSON string. Deferred bars become structural.
                     if deferred:
+                        if deferred_overflow or len(delimiters) + len(deferred) >= MAX_CSV_FIELDS_PER_ROW:
+                            return delimiters, malformed, True
                         delimiters.extend(deferred)
                         deferred = []
                     quote_invalid = True
@@ -650,11 +743,15 @@ class MarksheetProjection:
 
         if quote_start is not None and not closed_quote:
             # An unterminated quote does not shield its deferred candidates.
+            if deferred_overflow or len(delimiters) + len(deferred) >= MAX_CSV_FIELDS_PER_ROW:
+                return delimiters, malformed, True
             delimiters.extend(deferred)
             malformed = True
         elif deferred and quote_invalid:
+            if deferred_overflow or len(delimiters) + len(deferred) >= MAX_CSV_FIELDS_PER_ROW:
+                return delimiters, malformed, True
             delimiters.extend(deferred)
-        return sorted(set(delimiters)), malformed
+        return sorted(set(delimiters)), malformed, False
 
     def _parse_aligned_grid(self) -> None:
         """Lower an aligned-grid stream as the implicit unnamed A1 block."""
@@ -672,9 +769,18 @@ class MarksheetProjection:
 
         rows: list[list[dict[str, Any]]] = []
         malformed = False
-        for line in self.lines:
-            row, row_malformed = self._parse_aligned_row(line)
+        cell_count = 0
+        for index, line in enumerate(self.lines):
+            if index >= MAX_CSV_ROWS:
+                self.diagnostic("MS1102", line)
+                return
+            row, row_malformed, resource_limited = self._parse_aligned_row(line)
+            if resource_limited or cell_count + len(row) > MAX_CSV_CELLS:
+                if not resource_limited:
+                    self.diagnostic("MS1102", line)
+                return
             rows.append(row)
+            cell_count += len(row)
             malformed = malformed or row_malformed
 
         if not rows:
@@ -692,9 +798,14 @@ class MarksheetProjection:
             "rows": rows,
         })
 
-    def _parse_aligned_row(self, line: PhysicalLine) -> tuple[list[dict[str, Any]], bool]:
+    def _parse_aligned_row(
+        self, line: PhysicalLine
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
         raw = self.data[line.start:line.content_end]
-        delimiters, malformed = self._aligned_delimiters(raw)
+        delimiters, malformed, resource_limited = self._aligned_delimiters(raw)
+        if resource_limited:
+            self.diagnostic("MS1102", line)
+            return [], malformed, True
         segments: list[tuple[int, int]] = []
         if delimiters:
             segments.append((0, delimiters[0]))
@@ -705,6 +816,9 @@ class MarksheetProjection:
             segments.append((0, len(raw)))
         row: list[dict[str, Any]] = []
         for start, end in segments:
+            if end - start > MAX_CSV_FIELD_BYTES:
+                self.diagnostic("MS1102", line)
+                return [], malformed, True
             segment = raw[start:end]
             trimmed = segment.strip(b" \t")
             token_start = start + len(segment) - len(segment.lstrip(b" \t"))
@@ -716,16 +830,11 @@ class MarksheetProjection:
                 text = trimmed.decode("utf-8", "replace")
                 valid = False
             if trimmed.startswith(b'"'):
-                try:
-                    decoded = json.loads(text)
-                    if not isinstance(decoded, str):
-                        raise ValueError("aligned cell JSON must be a string")
-                    if text != "" and decoded is not None:
-                        text = decoded
-                    else:
-                        valid = False
-                except (json.JSONDecodeError, ValueError):
+                decoded = decode_aligned_json_string(trimmed)
+                if decoded is None:
                     valid = False
+                else:
+                    text = decoded
             if not valid:
                 malformed = True
                 self.diagnostics.append(
@@ -743,7 +852,7 @@ class MarksheetProjection:
                 },
                 "value": self._scalar(text, line.start + token_start, line.start + token_end),
             })
-        return row, malformed
+        return row, malformed, False
 
     def _parse_bare_csv(self) -> None:
         """Lower a whole source stream as one implicit, unnamed CSV block."""

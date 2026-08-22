@@ -1,7 +1,7 @@
 use marksheet_model::{Coordinate, SheetId, SheetItem, Value};
 use marksheet_syntax::{
-    PromoteAlignedGridError, SourceForm, SyntaxLimits, canonicalize, lossless_bytes, parse,
-    parse_with_options_and_limits, promote_aligned_grid,
+    PromoteAlignedGridError, SourceForm, SyntaxLimits, aligned_grid_promotion_len, canonicalize,
+    lossless_bytes, parse, parse_with_options_and_limits, promote_aligned_grid,
 };
 
 fn implicit_block(document: &marksheet_syntax::ParsedDocument) -> &marksheet_model::Block {
@@ -41,6 +41,17 @@ fn detection_respects_precedence_qualification_and_valid_json_shielding() {
         ]
     );
 
+    let valid_surrogate = parse("\"\\uD83D\\uDE00 │ value\"\n".as_bytes());
+    assert_eq!(valid_surrogate.source_form(), SourceForm::BareCsv);
+    let invalid_surrogate = parse("\"\\uD800\" │ value\n".as_bytes());
+    assert_eq!(invalid_surrogate.source_form(), SourceForm::AlignedGrid);
+    assert!(
+        invalid_surrogate
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code.as_str() == "MS1103")
+    );
+
     let malformed_quote = parse("A │ \"bad │ B\n".as_bytes());
     assert_eq!(malformed_quote.source_form(), SourceForm::AlignedGrid);
     assert!(
@@ -49,6 +60,32 @@ fn detection_respects_precedence_qualification_and_valid_json_shielding() {
             .iter()
             .any(|diagnostic| diagnostic.code.as_str() == "MS1103")
     );
+
+    for csv in [
+        "\"A │ B\",x\n",
+        "\"A \\q │ B\",x\n",
+        "\"A \"\"│\"\" B\",x\n",
+        "\"A │\nB\",x\n",
+    ] {
+        let document = parse(csv.as_bytes());
+        assert_eq!(document.source_form(), SourceForm::BareCsv, "{csv:?}");
+        assert!(
+            !document.has_errors(),
+            "{csv:?}: {:?}",
+            document.diagnostics
+        );
+        assert_eq!(implicit_block(&document).cells[0].len(), 2, "{csv:?}");
+    }
+
+    let unterminated_csv_quote = parse("\"bad │ B\n".as_bytes());
+    assert_eq!(
+        unterminated_csv_quote.source_form(),
+        SourceForm::AlignedGrid
+    );
+
+    let comma_in_aligned_cell = parse("Last, First │ Age\nDoe, Jane │ 30\n".as_bytes());
+    assert_eq!(comma_in_aligned_cell.source_form(), SourceForm::AlignedGrid);
+    assert_eq!(implicit_block(&comma_in_aligned_cell).cells[0].len(), 2);
 
     let rich = parse("#!marksheet │ not aligned\n".as_bytes());
     assert_eq!(rich.source_form(), SourceForm::Extended);
@@ -186,6 +223,7 @@ fn explicit_promotion_transcodes_json_cells_to_rich_csv() {
     let document = parse("Name │ Note\nTea │ \"line\\nbreak, \\\"yes\\\"\"\n".as_bytes());
     assert!(!document.has_errors(), "{:?}", document.diagnostics);
     let promoted = promote_aligned_grid(&document).expect("valid aligned grid promotes");
+    assert_eq!(aligned_grid_promotion_len(&document), Ok(promoted.len()));
     assert_eq!(
         promoted,
         b"#!marksheet 0.1\n@sheet sheet1 \"Sheet 1\"\n@block A1 csv\nName,Note\nTea,\"line\nbreak, \"\"yes\"\"\"\n@end\n"

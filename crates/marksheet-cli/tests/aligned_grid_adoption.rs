@@ -109,6 +109,35 @@ fn aligned_grid_has_an_explicit_semantic_promotion_path() {
     );
 }
 
+#[test]
+fn aligned_ms_promotion_uses_a_collision_free_default_destination() {
+    let temporary = TempDirectory::new("aligned-grid-default-promotion");
+    let source = temporary.path().join("budget.ms");
+    fs::write(&source, ALIGNED_GRID).expect("write aligned-grid source");
+
+    let conversion = marksheet()
+        .args(["convert", "--to", "marksheet"])
+        .arg(&source)
+        .output()
+        .expect("CLI executes");
+    assert!(
+        conversion.status.success(),
+        "stdout: {}; stderr: {}",
+        text(&conversion.stdout),
+        text(&conversion.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&source).expect("source remains readable"),
+        ALIGNED_GRID
+    );
+    let promoted = temporary.path().join("budget.promoted.ms");
+    assert!(
+        fs::read(promoted)
+            .expect("read default promoted destination")
+            .starts_with(b"#!marksheet 0.1\n")
+    );
+}
+
 fn marksheet() -> Command {
     Command::new(env!("CARGO_BIN_EXE_marksheet"))
 }

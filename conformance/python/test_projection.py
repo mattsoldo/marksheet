@@ -357,6 +357,31 @@ class AlignedGridTests(unittest.TestCase):
         malformed = project_bytes('"bad\\q" │ value\n'.encode())
         self.assertEqual(codes(malformed), ["MS1103"])
 
+    def test_rfc_csv_quotes_shield_bars_but_malformed_quotes_do_not(self) -> None:
+        for source, expected in [
+            ('"a \\q │ b",c\n', "a \\q │ b"),
+            ('"a │\nb",c\n', "a │\nb"),
+        ]:
+            csv = project_bytes(source.encode())
+            self.assertEqual(csv["diagnostics"], [], dump_projection(csv))
+            row = csv["workbook"]["sheets"][0]["items"][0]["rows"][0]
+            self.assertEqual(len(row), 2)
+            self.assertEqual(row[0]["value"], {"kind": "text", "value": expected})
+
+        malformed = project_bytes('"bad │ B\n'.encode())
+        self.assertEqual(codes(malformed), ["MS1103"])
+
+    def test_lone_json_surrogate_is_a_bounded_aligned_diagnostic(self) -> None:
+        projection = project_bytes('"\\ud800" │ B\n'.encode())
+        self.assertEqual(codes(projection), ["MS1103"], dump_projection(projection))
+
+    def test_aligned_rows_enforce_field_and_width_resource_caps(self) -> None:
+        oversized_field = project_bytes(b"A \xe2\x94\x82 " + b"x" * (MAX_CSV_FIELD_BYTES + 1) + b"\n")
+        self.assertEqual(codes(oversized_field), ["MS1102"])
+
+        too_wide = project_bytes(("x │ " * MAX_CSV_FIELDS_PER_ROW + "x\n").encode())
+        self.assertEqual(codes(too_wide), ["MS1102"])
+
     def test_bom_is_diagnosed_but_does_not_hide_aligned_signature(self) -> None:
         projection = project_bytes("\ufeffA │ B\n".encode())
         self.assertEqual(codes(projection), ["MS1002"])
@@ -364,6 +389,17 @@ class AlignedGridTests(unittest.TestCase):
             projection["workbook"]["sheets"][0]["items"][0]["rows"][0][0]["value"],
             {"kind": "text", "value": "\ufeffA"},
         )
+
+    def test_lone_carriage_return_is_an_aligned_row_boundary(self) -> None:
+        projection = project_bytes("A │ B\r1 │ 2\n".encode())
+
+        self.assertEqual(codes(projection), ["MS1004"], dump_projection(projection))
+        rows = projection["workbook"]["sheets"][0]["items"][0]["rows"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([cell["value"] for cell in rows[1]], [
+            {"kind": "number", "value": "1"},
+            {"kind": "number", "value": "2"},
+        ])
 
 class ByteLevelTests(unittest.TestCase):
     def test_core_directives_require_literal_space_separators(self) -> None:

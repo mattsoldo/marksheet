@@ -124,10 +124,59 @@ fn is_aligned_grid_document(source: &[u8]) -> bool {
 /// after configured input and line limits have admitted the document.
 fn has_aligned_delimiter(source: &[u8], content: Span) -> bool {
     match valid_aligned_json_cell(source, content.start, content.end) {
-        Some(AlignedJsonCellEnd::RowEdge) => false,
-        Some(AlignedJsonCellEnd::Delimiter(_)) => true,
-        None => first_qualified_aligned_delimiter(source, content.start, content).is_some(),
+        Some(AlignedJsonCellEnd::RowEdge) => return false,
+        Some(AlignedJsonCellEnd::Delimiter(_)) => return true,
+        None => {}
     }
+
+    // RFC-quoted CSV fields may themselves contain a qualified U+2502. Keep a
+    // quoted region opaque only after confirming its legal close; malformed
+    // quoting must not hide the aligned signature. This preserves valid CSV
+    // without giving ordinary commas priority over an authored delimiter.
+    let mut cursor = content.start;
+    let mut csv_field_start = true;
+    while cursor < content.end {
+        if source[cursor] == b'"' && csv_field_start {
+            if let Some(after_quote) = valid_rfc_quoted_field_end(source, cursor) {
+                cursor = after_quote;
+                csv_field_start = false;
+                continue;
+            }
+        }
+        if qualified_aligned_delimiter(source, cursor, content) {
+            return true;
+        }
+        csv_field_start = source[cursor] == b',';
+        cursor += 1;
+    }
+    false
+}
+
+/// Returns the byte after a legal closing quote for an RFC 4180 field. The
+/// scanner intentionally does not provisionally shield an unterminated or
+/// otherwise malformed quote. A multiline field may extend beyond the first
+/// physical row even though only that row supplies aligned-grid candidates.
+fn valid_rfc_quoted_field_end(source: &[u8], start: usize) -> Option<usize> {
+    let mut cursor = start.checked_add(1)?;
+    while cursor < source.len() {
+        if source[cursor] == b'\r' && source.get(cursor + 1) != Some(&b'\n') {
+            return None;
+        }
+        if source[cursor] != b'"' {
+            cursor += 1;
+            continue;
+        }
+        if source.get(cursor + 1) == Some(&b'"') {
+            cursor += 2;
+            continue;
+        }
+        let after = cursor + 1;
+        return (after == source.len()
+            || matches!(source.get(after), Some(b',') | Some(b'\n'))
+            || (source.get(after) == Some(&b'\r') && source.get(after + 1) == Some(&b'\n')))
+        .then_some(after);
+    }
+    None
 }
 
 fn empty_scan(source: &[u8], source_form: SourceForm) -> ScanResult {
@@ -575,7 +624,7 @@ fn valid_aligned_json_cell(
         return None;
     }
     let token_end = json_string_end(source, token_start, line_end)?;
-    serde_json::from_slice::<String>(&source[token_start..token_end]).ok()?;
+    valid_json_string_bytes(&source[token_start..token_end]).then_some(())?;
 
     let mut after = token_end;
     while after < line_end && is_ascii_horizontal_whitespace(source[after]) {
@@ -588,8 +637,77 @@ fn valid_aligned_json_cell(
         .then_some(AlignedJsonCellEnd::Delimiter(after))
 }
 
+/// Validates a complete JSON string without allocating its decoded value.
+/// Source-form probing runs before configured parser limits so it may retain
+/// the selected profile on a limited parse; it therefore must stay constant
+/// space even for an oversized first field.
+fn valid_json_string_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 2
+        || bytes.first() != Some(&b'"')
+        || bytes.last() != Some(&b'"')
+        || std::str::from_utf8(bytes).is_err()
+    {
+        return false;
+    }
+    let mut cursor = 1;
+    let end = bytes.len() - 1;
+    while cursor < end {
+        match bytes[cursor] {
+            0x00..=0x1f | b'"' => return false,
+            b'\\' => {
+                cursor += 1;
+                let Some(escape) = bytes.get(cursor).copied() else {
+                    return false;
+                };
+                match escape {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => cursor += 1,
+                    b'u' => {
+                        let Some(first) = json_hex_quad(bytes, cursor + 1, end) else {
+                            return false;
+                        };
+                        cursor += 5;
+                        if (0xd800..=0xdbff).contains(&first) {
+                            if bytes.get(cursor..cursor + 2) != Some(b"\\u") {
+                                return false;
+                            }
+                            let Some(second) = json_hex_quad(bytes, cursor + 2, end) else {
+                                return false;
+                            };
+                            if !(0xdc00..=0xdfff).contains(&second) {
+                                return false;
+                            }
+                            cursor += 6;
+                        } else if (0xdc00..=0xdfff).contains(&first) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            _ => cursor += 1,
+        }
+    }
+    true
+}
+
+fn json_hex_quad(bytes: &[u8], start: usize, end: usize) -> Option<u16> {
+    let digits = bytes.get(start..start.checked_add(4)?)?;
+    if start + 4 > end {
+        return None;
+    }
+    digits.iter().try_fold(0_u16, |value, byte| {
+        let digit = match byte {
+            b'0'..=b'9' => u16::from(byte - b'0'),
+            b'a'..=b'f' => u16::from(byte - b'a' + 10),
+            b'A'..=b'F' => u16::from(byte - b'A' + 10),
+            _ => return None,
+        };
+        Some(value * 16 + digit)
+    })
+}
+
 /// Locates an unescaped closing quote without treating malformed JSON as
-/// valid. Full JSON validation remains with `serde_json` above.
+/// valid. Full validation is performed by the caller.
 fn json_string_end(source: &[u8], start: usize, end: usize) -> Option<usize> {
     let mut cursor = start + 1;
     while cursor < end {

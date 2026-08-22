@@ -912,14 +912,14 @@ fn plan_set_cell(
             let mut replacement = Vec::with_capacity(
                 encoded.len() + usize::from(has_left_delimiter) + usize::from(has_right_delimiter),
             );
-            if has_left_delimiter {
+            if has_left_delimiter && location.segment.is_empty() {
                 replacement.push(b' ');
             }
             replacement.extend_from_slice(&encoded);
             if has_right_delimiter {
                 replacement.push(b' ');
             }
-            return push_patch(source, patches, location.segment, replacement, index);
+            return push_patch(source, patches, location.token, replacement, index);
         }
         return push_patch(source, patches, location.token, encoded, index);
     }
@@ -3375,7 +3375,7 @@ mod tests {
         );
         assert_eq!(
             value.source,
-            "Name    │ Value │ Note\nalpha   │ \"a │ b\" │ keep\n".as_bytes()
+            "Name    │ Value │ Note\nalpha   │       \"a │ b\" │ keep\n".as_bytes()
         );
         assert!(marksheet_syntax::parse(&value.source).is_aligned_grid());
 
@@ -3405,7 +3405,7 @@ mod tests {
                 value: Value::Text("X".to_owned()),
             },
         );
-        assert_eq!(result.source, "X │ B\nx │ y\n".as_bytes());
+        assert_eq!(result.source, " X │ B\nx │ y\n".as_bytes());
         assert!(marksheet_syntax::parse(&result.source).is_aligned_grid());
     }
 

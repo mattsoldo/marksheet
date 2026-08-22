@@ -5,6 +5,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fmt, fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -86,7 +87,7 @@ pub(crate) fn convert(path: &Path, options: &ConvertOptions<'_>) -> Result<ExitC
         return Ok(ExitCode::from(1));
     }
     let output = options.output.map_or_else(
-        || path.with_extension(options.target.extension()),
+        || default_conversion_output(path, source_format, options.target),
         Path::to_owned,
     );
     if same_conversion_target(&output, path) {
@@ -117,6 +118,27 @@ pub(crate) fn convert(path: &Path, options: &ConvertOptions<'_>) -> Result<ExitC
     replace_atomically(&output, &conversion.value)?;
     print_conversion_report(&conversion.report)?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn default_conversion_output(
+    input: &Path,
+    source: SourceFormat,
+    target: ConversionTarget,
+) -> PathBuf {
+    let candidate = input.with_extension(target.extension());
+    if source != SourceFormat::AlignedGrid
+        || target != ConversionTarget::Marksheet
+        || !same_conversion_target(&candidate, input)
+    {
+        return candidate;
+    }
+    let mut name = input
+        .file_stem()
+        .unwrap_or_else(|| OsStr::new("workbook"))
+        .to_os_string();
+    name.push(".promoted.");
+    name.push(target.extension());
+    input.with_file_name(name)
 }
 
 const fn supported_conversion_pair(source: SourceFormat, target: ConversionTarget) -> bool {
@@ -587,12 +609,12 @@ fn promote_aligned_grid(
     document: &marksheet_syntax::ParsedDocument,
     limits: marksheet_convert::ConversionLimits,
 ) -> marksheet_convert::ConversionResult<Vec<u8>> {
-    let value = marksheet_syntax::promote_aligned_grid(document).map_err(|error| {
+    let output_len = marksheet_syntax::aligned_grid_promotion_len(document).map_err(|error| {
         aligned_grid_promotion_failure(marksheet_convert::ConvertError::invalid_workbook(format!(
             "aligned-grid promotion failed: {error}"
         )))
     })?;
-    if u64::try_from(value.len()).unwrap_or(u64::MAX) > limits.max_output_bytes {
+    if u64::try_from(output_len).unwrap_or(u64::MAX) > limits.max_output_bytes {
         return Err(aligned_grid_promotion_failure(
             marksheet_convert::ConvertError::new(
                 marksheet_convert::ConvertErrorCode::OutputLimit,
@@ -600,6 +622,12 @@ fn promote_aligned_grid(
             ),
         ));
     }
+    let value = marksheet_syntax::promote_aligned_grid(document).map_err(|error| {
+        aligned_grid_promotion_failure(marksheet_convert::ConvertError::invalid_workbook(format!(
+            "aligned-grid promotion failed: {error}"
+        )))
+    })?;
+    debug_assert_eq!(value.len(), output_len);
     validate_promoted_marksheet(&value).map_err(aligned_grid_promotion_failure)?;
     Ok(marksheet_convert::Conversion {
         value,
@@ -850,6 +878,16 @@ fn source_format(source: &[u8], target: ConversionTarget) -> SourceFormat {
             } else {
                 SourceFormat::Marksheet
             }
+        } else {
+            SourceFormat::Marksheet
+        };
+    }
+    // Aligned selection is irrevocable even when later rows are malformed.
+    // Do not let binary-looking bytes in an invalid aligned document reroute
+    // its diagnostics through the XLSX package reader.
+    if document.parsed.is_aligned_grid() {
+        return if target == ConversionTarget::Marksheet {
+            SourceFormat::AlignedGrid
         } else {
             SourceFormat::Marksheet
         };
@@ -1827,6 +1865,39 @@ mod tests {
             marksheet_convert::Fidelity::Unsupported
         );
         assert_eq!(failure.report.diagnostics()[0].code, "MS4101");
+    }
+
+    #[test]
+    fn aligned_grid_promotion_respects_the_conversion_output_limit_before_encoding() {
+        let document = marksheet_syntax::parse("A │ B\nquote\"heavy │ value\n".as_bytes());
+        let limits = marksheet_convert::ConversionLimits {
+            max_output_bytes: 1,
+            ..marksheet_convert::ConversionLimits::default()
+        };
+
+        let failure =
+            promote_aligned_grid(&document, limits).expect_err("promotion must be bounded");
+
+        assert_eq!(
+            failure.error.code,
+            marksheet_convert::ConvertErrorCode::OutputLimit
+        );
+        assert_eq!(
+            failure.report.fidelity(),
+            marksheet_convert::Fidelity::Unsupported
+        );
+        assert_eq!(failure.report.diagnostics()[0].code, "MS4101");
+    }
+
+    #[test]
+    fn malformed_aligned_source_keeps_precedence_over_zip_magic() {
+        assert_eq!(
+            source_format(
+                b"PK\x03\x04 \xE2\x94\x82 B\nonly-one\n",
+                ConversionTarget::Marksheet,
+            ),
+            SourceFormat::AlignedGrid
+        );
     }
 
     #[test]

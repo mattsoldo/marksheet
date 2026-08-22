@@ -119,10 +119,11 @@ prototype validates the design.
 Before outer scanning, the parser selects a source form from content. A source
 beginning with the reserved `#!marksheet` marker uses the extended scanner. A
 remaining source whose first physical row contains a whitespace-qualified
-U+2502 delimiter outside a valid whole-cell JSON string uses the aligned-grid
-scanner. All other source uses the bare CSV scanner. Both implicit forms lower
-to the `sheet1`, `"Sheet 1"`, A1 block defined by the format specification.
-Filename extensions do not participate in this decision.
+U+2502 delimiter outside a valid whole-cell JSON string or complete RFC 4180
+quoted CSV field uses the aligned-grid scanner. All other source uses the bare
+CSV scanner. Both implicit forms lower to the `sheet1`, `"Sheet 1"`, A1 block
+defined by the format specification. Filename extensions do not participate
+in this decision.
 
 The extended scanner recognizes the first physical line as the version-header
 position; later column-one `#` lines are comments even when their text begins

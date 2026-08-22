@@ -456,6 +456,64 @@ fn promotion_payload(source: &[u8], csv: &BareCsv) -> Vec<u8> {
 /// Returns an error for another source form, an invalid document, or a decoded
 /// carriage return that has no legal Marksheet CSV representation.
 pub fn promote_aligned_grid(document: &ParsedDocument) -> Result<Vec<u8>, PromoteAlignedGridError> {
+    let grid = promotable_aligned_grid(document)?;
+    let output_len = aligned_grid_promotion_len(document)?;
+    let mut output = Vec::with_capacity(output_len);
+    output.extend_from_slice(b"#!marksheet 0.1\n@sheet sheet1 \"Sheet 1\"\n@block A1 csv\n");
+    for record in &grid.records {
+        for (index, field) in record.fields.iter().enumerate() {
+            if index != 0 {
+                output.push(b',');
+            }
+            let protect_end = record.fields.len() == 1 && field.decoded == "@end";
+            push_promotion_csv_field(&mut output, &field.decoded, protect_end);
+        }
+        output.push(b'\n');
+    }
+    output.extend_from_slice(b"@end\n");
+    debug_assert_eq!(output.len(), output_len);
+    Ok(output)
+}
+
+/// Returns the exact byte length of [`promote_aligned_grid`] without building
+/// the promoted payload. Callers can enforce an output limit before allocating
+/// the transcoded document.
+///
+/// # Errors
+///
+/// Returns the same source-form, validity, and representability errors as
+/// [`promote_aligned_grid`].
+pub fn aligned_grid_promotion_len(
+    document: &ParsedDocument,
+) -> Result<usize, PromoteAlignedGridError> {
+    const PREFIX_LEN: usize = b"#!marksheet 0.1\n@sheet sheet1 \"Sheet 1\"\n@block A1 csv\n".len();
+    const SUFFIX_LEN: usize = b"@end\n".len();
+
+    let grid = promotable_aligned_grid(document)?;
+    let mut length = PREFIX_LEN
+        .checked_add(SUFFIX_LEN)
+        .ok_or(PromoteAlignedGridError::InvalidDocument)?;
+    for record in &grid.records {
+        length = length
+            .checked_add(record.fields.len().saturating_sub(1))
+            .and_then(|value| value.checked_add(1))
+            .ok_or(PromoteAlignedGridError::InvalidDocument)?;
+        for field in &record.fields {
+            if field.decoded.contains('\r') {
+                return Err(PromoteAlignedGridError::CarriageReturnInCell);
+            }
+            let protect_end = record.fields.len() == 1 && field.decoded == "@end";
+            length = length
+                .checked_add(promotion_csv_field_len(&field.decoded, protect_end))
+                .ok_or(PromoteAlignedGridError::InvalidDocument)?;
+        }
+    }
+    Ok(length)
+}
+
+fn promotable_aligned_grid(
+    document: &ParsedDocument,
+) -> Result<&cst::AlignedGrid, PromoteAlignedGridError> {
     if !document.is_aligned_grid() {
         return Err(PromoteAlignedGridError::NotAlignedGrid);
     }
@@ -465,33 +523,17 @@ pub fn promote_aligned_grid(document: &ParsedDocument) -> Result<Vec<u8>, Promot
     let [cst::Node::AlignedGrid(grid)] = document.cst.nodes.as_slice() else {
         return Err(PromoteAlignedGridError::InvalidDocument);
     };
+    Ok(grid)
+}
 
-    let mut payload = Vec::new();
-    for record in &grid.records {
-        for (index, field) in record.fields.iter().enumerate() {
-            if index != 0 {
-                payload.push(b',');
-            }
-            if field.decoded.contains('\r') {
-                return Err(PromoteAlignedGridError::CarriageReturnInCell);
-            }
-            let protect_end = record.fields.len() == 1 && field.decoded == "@end";
-            push_promotion_csv_field(&mut payload, &field.decoded, protect_end);
-        }
-        payload.push(b'\n');
-    }
-
-    let mut output = Vec::with_capacity(payload.len() + 80);
-    output.extend_from_slice(b"#!marksheet 0.1\n@sheet ");
-    output.extend_from_slice(BARE_CSV_SHEET_ID.as_bytes());
-    output.extend_from_slice(b" \"");
-    output.extend_from_slice(BARE_CSV_SHEET_LABEL.as_bytes());
-    output.extend_from_slice(b"\"\n@block ");
-    output.extend_from_slice(BARE_CSV_BLOCK_ANCHOR.as_bytes());
-    output.extend_from_slice(b" csv\n");
-    output.extend_from_slice(&payload);
-    output.extend_from_slice(b"@end\n");
-    Ok(output)
+fn promotion_csv_field_len(value: &str, force: bool) -> usize {
+    let quote = force
+        || value
+            .bytes()
+            .any(|byte| matches!(byte, b',' | b'"' | b'\n' | b'\r'));
+    value.len()
+        + usize::from(quote) * 2
+        + usize::from(quote) * value.bytes().filter(|byte| *byte == b'"').count()
 }
 
 fn push_promotion_csv_field(output: &mut Vec<u8>, value: &str, force: bool) {

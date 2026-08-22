@@ -48,9 +48,10 @@ header MUST NOT fall back to another source form.
 
 Otherwise, a document whose first physical line contains an aligned-grid
 delimiter as defined in section 5.2 is parsed as aligned-grid Marksheet. The
-delimiter MUST occur outside a valid whole-cell JSON string. Selection is
-irrevocable: malformed later rows MUST NOT fall back to CSV. Every remaining
-document is parsed as the bare CSV form defined in section 5.1.
+delimiter MUST occur outside a valid whole-cell JSON string or a complete RFC
+4180 quoted CSV field. Selection is irrevocable: malformed later rows MUST NOT
+fall back to CSV. Every remaining document is parsed as the bare CSV form
+defined in section 5.1.
 
 For error recovery, a parser MAY perform the same selection after a forbidden
 UTF-8 byte-order mark, but it MUST still diagnose that mark.
@@ -300,6 +301,9 @@ alignment is a separate explicit operation.
 Promotion is explicit. Until extended aligned blocks are standardized,
 promotion transcodes decoded cell spellings to RFC 4180 CSV inside an explicit
 `@block A1 csv`. It preserves workbook semantics but is not byte-preserving.
+Promotion MUST refuse a decoded carriage return because Draft 0.1 extended CSV
+has no semantics-preserving spelling for that value; the aligned document
+itself remains valid and editable.
 
 ## 6. Workbook settings
 
