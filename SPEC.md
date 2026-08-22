@@ -21,10 +21,10 @@ An implementation can conform as a parser, calculator, editor, or renderer; see
 
 ## 2. File identity and encoding
 
-- Marksheet has a bare CSV form and an extended form. Both represent the same
-  workbook model.
+- Marksheet has bare CSV, aligned-grid, and extended forms. All three represent
+  the same workbook model.
 - `.csv` is the recommended filename extension while a document remains bare.
-  `.ms` is recommended after it uses extended syntax.
+  `.ms` is recommended when it uses aligned-grid or extended syntax.
 - A filename extension is only a host hint. Parsers MUST select the source form
   from the contents and MUST parse identical bytes identically regardless of
   filename.
@@ -44,18 +44,25 @@ An extended document begins at byte zero with this version header:
 The byte prefix `#!marksheet` is reserved at the start of a document. A document
 whose first physical line begins with that prefix is parsed as extended
 Marksheet and MUST satisfy the version-header rules; an unsupported or malformed
-header MUST NOT fall back to bare CSV. Every other document is parsed as the
-bare CSV form defined in section 5.1. For error recovery, a parser MAY recognize
-the reserved prefix after a forbidden UTF-8 byte-order mark, but it MUST still
-diagnose that mark.
+header MUST NOT fall back to another source form.
+
+Otherwise, a document whose first physical line contains an aligned-grid
+delimiter as defined in section 5.2 is parsed as aligned-grid Marksheet. The
+delimiter MUST occur outside a valid whole-cell JSON string. Selection is
+irrevocable: malformed later rows MUST NOT fall back to CSV. Every remaining
+document is parsed as the bare CSV form defined in section 5.1.
+
+For error recovery, a parser MAY perform the same selection after a forbidden
+UTF-8 byte-order mark, but it MUST still diagnose that mark.
 
 The source form and version are therefore part of the contents rather than the
 filename or media type.
 
 ## 3. Versioning
 
-An extended document's header contains a `major.minor` format version. A bare
-CSV document uses the Draft 0.1 defaults and has no in-band version field.
+An extended document's header contains a `major.minor` format version. Bare CSV
+and aligned-grid documents use the Draft 0.1 defaults and have no in-band
+version field.
 
 - Before 1.0, a new minor version MAY contain breaking changes.
 - Beginning with 1.0, a major version denotes breaking syntax or semantic
@@ -77,7 +84,8 @@ different rates.
 ## 4. Lexical structure
 
 The extended Marksheet outer language is line-oriented outside CSV and
-extension bodies. In the bare form the complete document is CSV data.
+extension bodies. A bare CSV document is entirely CSV data. An aligned-grid
+document consists entirely of the physical rows defined in section 5.2.
 
 An outer directive separator is exactly one or more literal U+0020 SPACE
 characters. Tabs and other Unicode whitespace MUST NOT be treated as outer
@@ -227,6 +235,71 @@ payload bytes exactly, adding a record newline when the payload lacks one before
 the new `@end` line and quoting any one-field record whose decoded value is
 `@end`, as required by section 9. Promotion MAY let the caller replace the
 implicit sheet identifier and label with explicit values.
+
+### 5.2 Aligned-grid documents
+
+The aligned-grid form is a native plain-text table syntax. It has the same
+implicit workbook, `sheet1`, `"Sheet 1"`, unnamed A1 block, scalar rules, and
+first-row-as-data semantics as bare CSV. It is not Markdown table syntax and
+has no header separator, border, or alignment row.
+
+An aligned-grid delimiter is U+2502 `│` whose immediately adjacent character on
+each side is either ASCII space, ASCII tab, or the physical row edge. A
+delimiter is structural only outside a valid whole-cell JSON string. The first
+physical row MUST contain at least one such delimiter; this content signature
+selects the aligned-grid source form. An invalid quoted span does not shield a
+qualified delimiter during detection and is diagnosed after the form is
+selected.
+
+Every structural delimiter separates cells, including at a row edge:
+
+```text
+A │ B          two cells: A, B
+│ A │ B │      four cells: blank, A, B, blank
+│              two blank cells
+```
+
+There are no decorative border delimiters. A `│` that is not whitespace- or
+edge-qualified, such as the one in `a│b`, is ordinary cell data.
+
+Each physical LF or CRLF line is one record. Physical newlines are forbidden
+inside a cell; a quoted cell MAY encode a newline with the JSON `\n` escape.
+After splitting a record, ASCII spaces and tabs at both edges of every cell
+segment are nonsemantic padding and are removed before scalar interpretation.
+Other whitespace is significant.
+
+A trimmed cell beginning with `"` MUST be exactly one valid JSON string and
+MUST contain no trailing non-padding bytes. Its decoded string is then subject
+to the ordinary scalar rules; quoting does not force the Text type. An
+apostrophe remains the explicit text escape. An unquoted trimmed cell is its
+literal spelling.
+
+Writers MUST JSON-quote a cell when preserving significant leading or trailing
+ASCII space or tab, a physical newline or control character, a leading quote,
+or a literal `│` that could become structural. Writers SHOULD conservatively
+quote any scalar containing `│`. The first cell MUST also be quoted when its
+decoded spelling begins with `#!marksheet` or U+FEFF, so serialization cannot
+select the extended form or introduce a byte-order mark.
+
+An aligned-grid document MUST contain at least one record, and every record
+MUST have the same positive field count. A blank physical row is therefore a
+one-cell record and is invalid in a wider grid. Padding width has no semantic
+meaning. Malformed aligned quoting uses diagnostic `MS1103`; nonrectangular
+CSV and aligned grids share the grid-neutral diagnostic `MS1204`.
+
+This markerless signature deliberately reinterprets the narrow Draft 0.1
+subset of one-column CSV whose first physical line contains an unquoted,
+whitespace-qualified `│`.
+
+Opening or saving without edits MUST preserve exact bytes. An ordinary cell
+edit SHOULD preserve surrounding padding and MUST NOT realign unrelated cells.
+Canonical formatting preserves the aligned-grid source form and emits compact
+rows with one ASCII space on each side of every `│`; whole-column pretty
+alignment is a separate explicit operation.
+
+Promotion is explicit. Until extended aligned blocks are standardized,
+promotion transcodes decoded cell spellings to RFC 4180 CSV inside an explicit
+`@block A1 csv`. It preserves workbook semantics but is not byte-preserving.
 
 ## 6. Workbook settings
 
@@ -1033,8 +1106,9 @@ Canonical output MUST preserve the source form. A bare CSV document remains
 bare CSV: it serializes only its records, uses the scalar and formula rules
 below, applies minimal CSV quoting, and uses LF. It terminates the final CSV
 record with exactly one newline; immediately preceding newlines that represent
-trailing blank records MUST remain. It does not gain a version header, sheet
-declaration, block declaration, or `@end` terminator.
+trailing blank records MUST remain. An aligned-grid document likewise remains
+aligned and follows section 5.2. An implicit document does not gain a version
+header, sheet declaration, block declaration, or `@end` terminator.
 
 Canonical output for an extended document MUST:
 
@@ -1279,9 +1353,12 @@ human explanation and stable structured object identifiers suitable for tools.
 
 A conforming core parser MUST:
 
-- select bare or extended source form from content rather than filename;
+- select bare CSV, aligned-grid, or extended source form from content rather
+  than filename;
 - accept every rectangular bare CSV document as the implicit `sheet1` workbook
   defined in section 5.1;
+- accept every rectangular aligned-grid document as that same implicit
+  workbook, following section 5.2;
 - accept every valid 0.1 core document;
 - reject invalid core syntax with a line and column or byte range;
 - build the workbook, sheets, sparse blocks, tables, values, names, formulas,

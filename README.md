@@ -11,6 +11,19 @@ document needs more, that same CSV payload can be promoted into extended
 Marksheet and surrounded with sheets, tables, sparse blocks, names, styles, and
 other declarations.
 
+The first native enhancement is an aligned plain-text grid using a visible `│`
+delimiter:
+
+```text
+Item        │ Quantity │ Price
+Tea         │ 2        │ 4.50
+Coffee      │ 1        │ 8.00
+```
+
+Spaces and tabs around the delimiter are padding rather than cells. This form
+has the same implicit `sheet1`/A1 semantics as CSV and requires no Markdown
+header or separator row.
+
 A Marksheet workbook can contain multiple sparse sheets, formulas, named
 ranges, named tables, and basic presentation formatting. It is intended to
 open in a spreadsheet GUI while remaining useful in any text editor and in
@@ -60,9 +73,10 @@ CSV fragments, and Markdown tables. Marksheet aims to provide the missing
 source format: small enough for an agent to author, expressive enough for a
 real workbook, and predictable enough for independent implementations.
 
-Bare documents conventionally use `.csv`; extended documents conventionally
-use `.ms` and begin with a self-identifying `#!marksheet` header. The contents,
-not the filename extension, select the source form.
+Bare documents conventionally use `.csv`; aligned-grid and extended documents
+conventionally use `.ms`. Extended documents begin with a self-identifying
+`#!marksheet` header. The contents, not the filename extension, select the
+source form.
 
 ## Documents
 

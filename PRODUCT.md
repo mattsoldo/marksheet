@@ -31,6 +31,10 @@ Spreadsheet data has no equivalent default:
 - CSV is portable and already describes the simplest useful spreadsheet: one
   flat grid. It has no way to grow into multiple sheets, sparse regions, names,
   or presentation without changing formats.
+- Marksheet's aligned-grid form keeps that same simple grid while making column
+  boundaries visible in raw text with a whitespace-qualified `│` delimiter.
+  Padding remains nonsemantic, so authors can align columns for people without
+  manufacturing empty cells for machines.
 - Markdown tables are readable for small datasets but do not scale naturally
   to large or sparse sheets, formulas, or multiple worksheets.
 - Existing open spreadsheet formats optimize for complete office-suite
@@ -49,8 +53,8 @@ Git diffs when changed.
 Marksheet provides:
 
 - one UTF-8 text file per workbook, beginning as ordinary CSV when that is
-  sufficient and gaining an in-band version header when richer features are
-  added;
+  sufficient, optionally becoming a native aligned text grid, and gaining an
+  in-band version header when richer workbook features are added;
 - any number of sheets;
 - sparse placement of rectangular data blocks at A1 coordinates;
 - named tables and named ranges;

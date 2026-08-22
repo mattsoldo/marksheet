@@ -26,7 +26,7 @@ client of the library, not the library's reason for existing.
 ## 2. Architectural shape
 
 ```text
-Marksheet source (bare CSV or extended)
+Marksheet source (bare CSV, aligned grid, or extended)
       |
       v
 lossless syntax tree -----> diagnostics
@@ -117,10 +117,12 @@ prototype validates the design.
 ### 5.1 Scanner
 
 Before outer scanning, the parser selects a source form from content. A source
-beginning with the reserved `#!marksheet` marker uses the extended scanner; all
-other source uses the bare CSV scanner and lowers to the implicit `sheet1`,
-`"Sheet 1"`, `A1` block defined by the format specification. Filename
-extensions do not participate in this decision.
+beginning with the reserved `#!marksheet` marker uses the extended scanner. A
+remaining source whose first physical row contains a whitespace-qualified
+U+2502 delimiter outside a valid whole-cell JSON string uses the aligned-grid
+scanner. All other source uses the bare CSV scanner. Both implicit forms lower
+to the `sheet1`, `"Sheet 1"`, A1 block defined by the format specification.
+Filename extensions do not participate in this decision.
 
 The extended scanner recognizes the first physical line as the version-header
 position; later column-one `#` lines are comments even when their text begins
@@ -129,7 +131,9 @@ opaque extension bodies. It must understand CSV quote state so that an `@end`
 inside a multiline quoted field is data rather than a terminator. The bare
 scanner applies the same CSV decoding, scalar interpretation, diagnostics,
 source spans, and resource limits to the complete input without manufacturing
-directive spans.
+directive spans. The aligned scanner retains both each padded segment and its
+trimmed token span so a focused edit can preserve existing layout, including
+whitespace-only cells between delimiters.
 
 Outer directive arguments are separated only by literal U+0020 SPACE bytes.
 Lowering must preserve whitespace owned by internal grammars, including formula
