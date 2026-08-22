@@ -94,7 +94,7 @@ DATETIME_VALUE_RE = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})$"
 )
 FIXTURE_CASE_COUNTS = {
-    "operators.json": 28,
+    "operators.json": 30,
     "aggregation_logic.json": 28,
 }
 

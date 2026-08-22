@@ -8,7 +8,7 @@ without bytecode output or user-site packages.
 
 It consumes only these raw formula fixtures:
 
-- `tests/formula/eval/operators.json` (28 cases)
+- `tests/formula/eval/operators.json` (30 cases)
 - `tests/formula/eval/aggregation_logic.json` (28 cases)
 
 The runner validates the exact fixture document/case/value shapes, duplicate
