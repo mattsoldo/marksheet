@@ -291,12 +291,16 @@ impl ExtensionWork {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct CalculationCache {
     state: CalculationState,
     pending_work: ExtensionWork,
     work_exhausted: bool,
-    limited_cells: BTreeMap<(SheetId, Coordinate), CalculatedLookup>,
+    resource_limit_hit: bool,
+    max_cells: usize,
+    cells: BTreeMap<(SheetId, Coordinate), CalculatedLookup>,
+    #[cfg(test)]
+    calculation_requests: usize,
 }
 
 #[derive(Debug, Default)]
@@ -310,6 +314,19 @@ enum CalculationState {
 }
 
 impl CalculationCache {
+    fn new(max_cells: usize) -> Self {
+        Self {
+            state: CalculationState::default(),
+            pending_work: ExtensionWork::default(),
+            work_exhausted: false,
+            resource_limit_hit: false,
+            max_cells,
+            cells: BTreeMap::new(),
+            #[cfg(test)]
+            calculation_requests: 0,
+        }
+    }
+
     fn cell(
         &mut self,
         workbook: &Workbook,
@@ -318,10 +335,20 @@ impl CalculationCache {
         coordinate: Coordinate,
     ) -> CalculatedLookup {
         let cache_key = (sheet.clone(), coordinate);
-        if let Some(cached) = self.limited_cells.get(&cache_key) {
-            return cached.clone();
-        }
         if self.work_exhausted {
+            self.resource_limit_hit = true;
+            return CalculatedLookup {
+                value: None,
+                resource_limited: true,
+            };
+        }
+        if let Some(cached) = self.cells.get(&cache_key).cloned() {
+            self.resource_limit_hit |= cached.resource_limited;
+            return cached;
+        }
+        if self.cells.len() >= self.max_cells {
+            self.work_exhausted = true;
+            self.resource_limit_hit = true;
             return CalculatedLookup {
                 value: None,
                 resource_limited: true,
@@ -341,6 +368,10 @@ impl CalculationCache {
                         .any(|diagnostic| diagnostic.code.as_str() == "MS2901"),
                 },
             };
+        }
+        #[cfg(test)]
+        {
+            self.calculation_requests = self.calculation_requests.saturating_add(1);
         }
         let (mut lookup, lookup_work) = match &mut self.state {
             CalculationState::Ready(calculation) => {
@@ -383,14 +414,17 @@ impl CalculationCache {
             lookup.value = None;
             lookup.resource_limited = true;
         }
-        if lookup.resource_limited {
-            self.limited_cells.insert(cache_key, lookup.clone());
-        }
+        self.resource_limit_hit |= lookup.resource_limited;
+        self.cells.insert(cache_key, lookup.clone());
         lookup
     }
 
     fn take_work(&mut self) -> ExtensionWork {
         std::mem::take(&mut self.pending_work)
+    }
+
+    fn take_resource_limit(&mut self) -> bool {
+        std::mem::take(&mut self.resource_limit_hit)
     }
 }
 
@@ -511,6 +545,13 @@ impl PluginDiagnosticSink {
         } else {
             self.capacity.saturating_sub(self.diagnostics.len())
         }
+    }
+
+    fn ordinary_len(&self) -> usize {
+        self.diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.kind != PluginDiagnosticKind::ResourceLimit)
+            .count()
     }
 }
 
@@ -746,7 +787,7 @@ struct Validator<'a, 'plugin> {
     host_diagnostics: Vec<ExtensionDiagnostic>,
     plugin_diagnostics: Vec<ExtensionDiagnostic>,
     diagnostics_omitted: usize,
-    plugin_diagnostic_slots_used: usize,
+    ordinary_plugin_diagnostic_slots_used: usize,
     diagnostic_truncation_reported: bool,
     saw_error: bool,
     work: ExtensionWork,
@@ -792,11 +833,11 @@ impl<'a, 'plugin> Validator<'a, 'plugin> {
             host_diagnostics: Vec::new(),
             plugin_diagnostics: Vec::new(),
             diagnostics_omitted: 0,
-            plugin_diagnostic_slots_used: 0,
+            ordinary_plugin_diagnostic_slots_used: 0,
             diagnostic_truncation_reported: false,
             saw_error: false,
             work: ExtensionWork::default(),
-            calculation: RefCell::new(CalculationCache::default()),
+            calculation: RefCell::new(CalculationCache::new(limits.max_targets)),
             capabilities_complete: true,
             validation_complete: true,
             admitted_instances: 0,
@@ -861,11 +902,7 @@ impl<'a, 'plugin> Validator<'a, 'plugin> {
             }
             let key = capability_key(&declaration.capability);
             let base = declaration.capability.id.as_str().to_owned();
-            if self
-                .declarations
-                .insert(base, declaration.capability.clone())
-                .is_some()
-            {
+            if self.declarations.contains_key(&base) {
                 self.capabilities_complete = false;
                 self.push_host_diagnostic(host_diagnostic(
                     VALIDATION_DIAGNOSTIC,
@@ -879,6 +916,8 @@ impl<'a, 'plugin> Validator<'a, 'plugin> {
                 ));
                 continue;
             }
+            self.declarations
+                .insert(base, declaration.capability.clone());
             let available = self.registry.plugins.contains_key(&key);
             let availability = match (available, declaration.required) {
                 (true, _) => CapabilityAvailability::Available,
@@ -1100,7 +1139,7 @@ impl<'a, 'plugin> Validator<'a, 'plugin> {
         invocation_limits.max_diagnostics = self
             .limits
             .max_diagnostics
-            .saturating_sub(self.plugin_diagnostic_slots_used);
+            .saturating_sub(self.ordinary_plugin_diagnostic_slots_used);
         invocation_limits.max_work_units = self
             .limits
             .max_work_units
@@ -1153,18 +1192,20 @@ impl<'a, 'plugin> Validator<'a, 'plugin> {
             },
             &mut diagnostic_sink,
         );
-        result
-            .work
-            .saturating_add(self.calculation.borrow_mut().take_work());
+        let calculation_limited = {
+            let mut calculation = self.calculation.borrow_mut();
+            result.work.saturating_add(calculation.take_work());
+            calculation.take_resource_limit()
+        };
         self.work.saturating_add(result.work);
         let exceeds_work = self.work.total_units() > self.limits.max_work_units
             || self.work.targets > self.limits.max_targets;
-        let limited = diagnostic_sink
+        let plugin_reported_limit = diagnostic_sink
             .diagnostics
             .iter()
             .any(|diagnostic| diagnostic.kind == PluginDiagnosticKind::ResourceLimit)
             || diagnostic_sink.overflow_resource.is_some();
-        if exceeds_work && !limited {
+        if exceeds_work && !plugin_reported_limit {
             self.validation_complete = false;
             let limit_code = registration.plugin.resource_limit_code();
             self.push_host_diagnostic(host_diagnostic(
@@ -1188,23 +1229,43 @@ impl<'a, 'plugin> Validator<'a, 'plugin> {
         self.diagnostics_omitted = self
             .diagnostics_omitted
             .saturating_add(diagnostic_sink.omitted);
-        self.plugin_diagnostic_slots_used = self
-            .plugin_diagnostic_slots_used
-            .saturating_add(diagnostic_sink.diagnostics.len());
-        let mut limited = limited;
+        self.ordinary_plugin_diagnostic_slots_used = self
+            .ordinary_plugin_diagnostic_slots_used
+            .saturating_add(diagnostic_sink.ordinary_len());
+        let mut limited = plugin_reported_limit || calculation_limited;
+        let mut visible_resource_limit = false;
         for diagnostic in diagnostic_sink.diagnostics {
             let is_resource_limit = diagnostic.kind == PluginDiagnosticKind::ResourceLimit;
             let mapped = map_plugin_diagnostic(input, diagnostic);
             if is_resource_limit {
+                visible_resource_limit |=
+                    !matches!(&mapped.detail, DiagnosticDetail::InvalidPluginSpan { .. });
                 self.push_host_diagnostic(mapped);
             } else {
                 self.push_plugin_diagnostic(mapped);
             }
         }
         if let Some(resource) = diagnostic_sink.overflow_resource {
-            self.push_host_diagnostic(map_plugin_diagnostic(input, resource));
+            let mapped = map_plugin_diagnostic(input, resource);
+            visible_resource_limit |=
+                !matches!(&mapped.detail, DiagnosticDetail::InvalidPluginSpan { .. });
+            self.push_host_diagnostic(mapped);
         }
-        if diagnostic_sink.omitted > 0 && limited {
+        if calculation_limited && !visible_resource_limit {
+            let limit_code = registration.plugin.resource_limit_code();
+            self.push_host_diagnostic(host_diagnostic(
+                limit_code.as_str(),
+                Severity::Error,
+                "core calculation exceeded a configured extension-host limit",
+                extension.payload_origin.map(|origin| origin.span),
+                extension.capability.clone(),
+                Some(extension.name.clone()),
+                scope.to_owned(),
+                DiagnosticDetail::WorkLimit,
+            ));
+            visible_resource_limit = true;
+        }
+        if diagnostic_sink.omitted > 0 && visible_resource_limit {
             self.diagnostic_truncation_reported = true;
         }
         limited |= self.diagnostics_omitted > omitted_before;
@@ -1536,4 +1597,60 @@ fn utf8_boundary(bytes: &[u8], index: usize) -> bool {
         || bytes
             .get(index)
             .is_some_and(|byte| byte & 0b1100_0000 != 0b1000_0000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calculation_cache_memoizes_successful_dependency_lookups() {
+        let workbook = marksheet_syntax::parse(
+            b"#!marksheet 0.1\n@sheet s \"S\"\n@block A1 csv\n1,=A1+1,=B1+1\n@end\n",
+        )
+        .workbook
+        .expect("fixture has a semantic workbook");
+        let limits = ExtensionLimits::default();
+        let sheet = SheetId::parse("s").unwrap();
+        let coordinate = Coordinate::parse("C1").unwrap();
+        let mut cache = CalculationCache::new(limits.max_targets);
+
+        let first = cache.cell(&workbook, &limits, &sheet, coordinate);
+        assert_eq!(first.value, Some(CalcValue::Number(3.0)));
+        assert!(!first.resource_limited);
+        let first_work = cache.take_work();
+        assert!(first_work.evaluation_steps > 0);
+        assert_eq!(cache.calculation_requests, 1);
+        assert_eq!(cache.cells.len(), 1);
+
+        for _ in 0..100 {
+            assert_eq!(cache.cell(&workbook, &limits, &sheet, coordinate), first);
+        }
+        assert_eq!(cache.calculation_requests, 1);
+        assert_eq!(cache.take_work(), ExtensionWork::default());
+        assert_eq!(cache.cells.len(), 1);
+    }
+
+    #[test]
+    fn calculation_cache_is_bounded_by_the_aggregate_target_limit() {
+        let workbook = marksheet_syntax::parse(b"#!marksheet 0.1\n@sheet s \"S\"\n")
+            .workbook
+            .expect("fixture has a semantic workbook");
+        let limits = ExtensionLimits {
+            max_targets: 1,
+            ..ExtensionLimits::default()
+        };
+        let sheet = SheetId::parse("s").unwrap();
+        let mut cache = CalculationCache::new(limits.max_targets);
+
+        let first = cache.cell(&workbook, &limits, &sheet, Coordinate::parse("A1").unwrap());
+        assert_eq!(first.value, Some(CalcValue::Blank));
+        assert!(!first.resource_limited);
+
+        let second = cache.cell(&workbook, &limits, &sheet, Coordinate::parse("B1").unwrap());
+        assert_eq!(second.value, None);
+        assert!(second.resource_limited);
+        assert_eq!(cache.cells.len(), 1);
+        assert_eq!(cache.calculation_requests, 1);
+    }
 }

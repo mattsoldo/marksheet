@@ -312,6 +312,85 @@ fn duplicate_instance_is_rejected_only_within_the_same_scope() {
 }
 
 #[test]
+fn conflicting_declaration_does_not_replace_the_first_for_instance_resolution() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CountingDeclaration(&'static str);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    impl ExtensionPlugin for CountingDeclaration {
+        fn id(&self) -> ExtensionId {
+            ExtensionId::parse(self.0).unwrap()
+        }
+
+        fn validate(
+            &self,
+            _input: OpaqueExtensionInput<'_>,
+            _context: PluginContext<'_>,
+            _diagnostics: &mut PluginDiagnosticSink,
+        ) -> PluginResult {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            PluginResult::default()
+        }
+    }
+
+    static V1: CountingDeclaration = CountingDeclaration("conflicting@1");
+    static V2: CountingDeclaration = CountingDeclaration("conflicting@2");
+    CALLS.store(0, Ordering::Relaxed);
+    let first = V1.id();
+    let rejected = V2.id();
+    let mut registry = ExtensionRegistry::new();
+    registry.register(&V1).unwrap();
+    registry.register(&V2).unwrap();
+
+    let mut workbook = Workbook::default();
+    workbook.extensions.push(ExtensionDeclaration {
+        capability: first.clone(),
+        required: false,
+        origin: None,
+    });
+    workbook.extensions.push(ExtensionDeclaration {
+        capability: rejected.clone(),
+        required: false,
+        origin: None,
+    });
+    workbook.extension_instances.push(Extension {
+        capability: rejected,
+        name: "rejected_later_major".to_owned(),
+        payload: String::new(),
+        origin: None,
+        payload_origin: None,
+    });
+    workbook.sheets.push(Sheet {
+        id: SheetId::parse("s").unwrap(),
+        label: "S".to_owned(),
+        items: Vec::new(),
+        origin: None,
+    });
+
+    let report = registry.validate(&workbook, &ExtensionLimits::default());
+    assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+    assert_eq!(report.capabilities.len(), 1);
+    assert_eq!(report.capabilities[0].capability, first);
+    assert_eq!(
+        report.instances[0].outcome,
+        InstanceOutcome::SkippedUndeclared
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| matches!(diagnostic.detail, DiagnosticDetail::DuplicateDeclaration))
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| matches!(diagnostic.detail, DiagnosticDetail::UndeclaredInstance))
+    );
+}
+
+#[test]
 fn host_rejects_plugin_local_spans_outside_the_opaque_payload() {
     #[derive(Debug)]
     struct BadSpan;
@@ -360,6 +439,67 @@ fn host_rejects_plugin_local_spans_outside_the_opaque_payload() {
 }
 
 #[test]
+fn invalid_span_on_diagnostic_overflow_still_reports_truncation() {
+    #[derive(Debug)]
+    struct InvalidOverflowSpan;
+    impl ExtensionPlugin for InvalidOverflowSpan {
+        fn id(&self) -> ExtensionId {
+            ExtensionId::parse("invalid_overflow_span@1").unwrap()
+        }
+
+        fn validate(
+            &self,
+            _input: OpaqueExtensionInput<'_>,
+            _context: PluginContext<'_>,
+            diagnostics: &mut PluginDiagnosticSink,
+        ) -> PluginResult {
+            assert_eq!(
+                diagnostics.emit(PluginDiagnostic::rejected(
+                    "invalid_overflow_span.first",
+                    "first",
+                    ByteSpan::try_new(0, 1).unwrap(),
+                )),
+                DiagnosticEmission::Continue
+            );
+            assert_eq!(
+                diagnostics.emit(PluginDiagnostic::rejected(
+                    "invalid_overflow_span.second",
+                    "second",
+                    ByteSpan::try_new(0, 99).unwrap(),
+                )),
+                DiagnosticEmission::Stop
+            );
+            PluginResult::default()
+        }
+    }
+
+    static INVALID_OVERFLOW: InvalidOverflowSpan = InvalidOverflowSpan;
+    let mut registry = ExtensionRegistry::new();
+    registry.register(&INVALID_OVERFLOW).unwrap();
+    let source = "#!marksheet 0.1\n@use invalid_overflow_span@1\n@sheet s \"S\"\n@extension invalid_overflow_span@1 \"bad\"\nx\n@end\n";
+    let limits = ExtensionLimits {
+        max_diagnostics: 1,
+        ..ExtensionLimits::default()
+    };
+    let report = registry.validate(&parse_workbook(source), &limits);
+
+    assert_eq!(report.diagnostics_omitted, 2);
+    assert!(report.diagnostics.iter().any(|diagnostic| matches!(
+        diagnostic.detail,
+        DiagnosticDetail::InvalidPluginSpan { .. }
+    )));
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| matches!(diagnostic.detail, DiagnosticDetail::DiagnosticsTruncated))
+    );
+    assert!(diagnostic_codes(&report).contains(&RESOURCE_LIMIT_DIAGNOSTIC));
+    assert!(!report.validation_complete);
+    assert!(!report.valid);
+}
+
+#[test]
 fn diagnostic_truncation_is_explicit_and_deterministic() {
     let source = "#!marksheet 0.1\n@use assertions@1\n@sheet s \"S\"\n@block A1 csv\n1\n@end\n@extension assertions@1 \"checks\"\nassert A1 = 2\nassert A1 = 3\n@end\n";
     let workbook = parse_workbook(source);
@@ -404,6 +544,62 @@ fn zero_diagnostic_cap_turns_an_assertion_failure_into_ms3203() {
         InstanceOutcome::RejectedByLimit
     );
     assert!(!report.validation_complete);
+}
+
+#[test]
+fn resource_limit_diagnostic_does_not_consume_the_ordinary_aggregate_budget() {
+    #[derive(Debug)]
+    struct MixedDiagnostics;
+    impl ExtensionPlugin for MixedDiagnostics {
+        fn id(&self) -> ExtensionId {
+            ExtensionId::parse("mixed_diagnostics@1").unwrap()
+        }
+
+        fn validate(
+            &self,
+            input: OpaqueExtensionInput<'_>,
+            _context: PluginContext<'_>,
+            diagnostics: &mut PluginDiagnosticSink,
+        ) -> PluginResult {
+            let diagnostic = if input.instance_name == "limited" {
+                PluginDiagnostic::limit("mixed.limit", "limited", ByteSpan::try_new(0, 1).unwrap())
+            } else {
+                PluginDiagnostic::rejected(
+                    "mixed.rejected",
+                    "rejected",
+                    ByteSpan::try_new(0, 1).unwrap(),
+                )
+            };
+            let _ = diagnostics.emit(diagnostic);
+            PluginResult::default()
+        }
+    }
+
+    static MIXED: MixedDiagnostics = MixedDiagnostics;
+    let mut registry = ExtensionRegistry::new();
+    registry.register(&MIXED).unwrap();
+    let source = "#!marksheet 0.1\n@use mixed_diagnostics@1\n@sheet s \"S\"\n@extension mixed_diagnostics@1 \"limited\"\nx\n@end\n@extension mixed_diagnostics@1 \"ordinary\"\nx\n@end\n";
+    let limits = ExtensionLimits {
+        max_diagnostics: 1,
+        ..ExtensionLimits::default()
+    };
+    let report = registry.validate(&parse_workbook(source), &limits);
+
+    assert_eq!(
+        diagnostic_codes(&report),
+        [RESOURCE_LIMIT_DIAGNOSTIC, "MS3110"]
+    );
+    assert_eq!(report.diagnostics_omitted, 0);
+    assert!(!report.validation_complete);
+    assert!(!report.valid);
+    assert_eq!(
+        report
+            .instances
+            .iter()
+            .map(|instance| instance.outcome)
+            .collect::<Vec<_>>(),
+        [InstanceOutcome::RejectedByLimit, InstanceOutcome::Processed]
+    );
 }
 
 #[test]
@@ -831,6 +1027,103 @@ fn calculated_cell_stops_when_lookups_cross_the_aggregate_budget() {
     assert_eq!(
         report.instances[0].outcome,
         InstanceOutcome::RejectedByLimit
+    );
+}
+
+#[test]
+fn host_rejects_ignored_calculated_cell_cache_exhaustion() {
+    #[derive(Debug)]
+    struct IgnoredCacheLimit;
+    impl ExtensionPlugin for IgnoredCacheLimit {
+        fn id(&self) -> ExtensionId {
+            ExtensionId::parse("ignored_cache_limit@1").unwrap()
+        }
+
+        fn validate(
+            &self,
+            _input: OpaqueExtensionInput<'_>,
+            context: PluginContext<'_>,
+            _diagnostics: &mut PluginDiagnosticSink,
+        ) -> PluginResult {
+            let sheet = SheetId::parse("s").unwrap();
+            let first = context.calculated_cell(&sheet, Coordinate::parse("A1").unwrap());
+            assert_eq!(first.value, Some(marksheet_calc::eval::CalcValue::Blank));
+            assert!(!first.resource_limited);
+
+            let ignored = context.calculated_cell(&sheet, Coordinate::parse("B1").unwrap());
+            assert!(ignored.resource_limited);
+            assert!(ignored.value.is_none());
+            PluginResult::default()
+        }
+    }
+
+    static IGNORED: IgnoredCacheLimit = IgnoredCacheLimit;
+    let mut registry = ExtensionRegistry::new();
+    registry.register(&IGNORED).unwrap();
+    let workbook = parse_workbook(
+        "#!marksheet 0.1\n@use ignored_cache_limit@1\n@sheet s \"S\"\n@extension ignored_cache_limit@1 \"x\"\nignored\n@end\n",
+    );
+    let limits = ExtensionLimits {
+        max_targets: 1,
+        ..ExtensionLimits::default()
+    };
+    let report = registry.validate(&workbook, &limits);
+
+    assert_eq!(diagnostic_codes(&report), [RESOURCE_LIMIT_DIAGNOSTIC]);
+    assert!(!report.validation_complete);
+    assert!(!report.valid);
+    assert_eq!(
+        report.instances[0].outcome,
+        InstanceOutcome::RejectedByLimit
+    );
+}
+
+#[test]
+fn cached_calculation_limits_remain_host_visible_across_invocations() {
+    #[derive(Debug)]
+    struct IgnoredCachedLimit;
+    impl ExtensionPlugin for IgnoredCachedLimit {
+        fn id(&self) -> ExtensionId {
+            ExtensionId::parse("ignored_cached_limit@1").unwrap()
+        }
+
+        fn validate(
+            &self,
+            _input: OpaqueExtensionInput<'_>,
+            context: PluginContext<'_>,
+            _diagnostics: &mut PluginDiagnosticSink,
+        ) -> PluginResult {
+            let lookup = context.calculated_cell(
+                &SheetId::parse("s").unwrap(),
+                Coordinate::parse("A1").unwrap(),
+            );
+            assert!(lookup.resource_limited);
+            assert!(lookup.value.is_none());
+            PluginResult::default()
+        }
+    }
+
+    static IGNORED: IgnoredCachedLimit = IgnoredCachedLimit;
+    let mut registry = ExtensionRegistry::new();
+    registry.register(&IGNORED).unwrap();
+    let workbook = parse_workbook(
+        "#!marksheet 0.1\n@use ignored_cached_limit@1\n@sheet s \"S\"\n@block A1 csv\n=1+1\n@end\n@extension ignored_cached_limit@1 \"first\"\nignored\n@end\n@extension ignored_cached_limit@1 \"second\"\nignored\n@end\n",
+    );
+    let mut limits = ExtensionLimits::default();
+    limits.calculation.work.max_graph_nodes = 0;
+    let report = registry.validate(&workbook, &limits);
+
+    assert_eq!(
+        diagnostic_codes(&report),
+        [RESOURCE_LIMIT_DIAGNOSTIC, RESOURCE_LIMIT_DIAGNOSTIC]
+    );
+    assert!(!report.validation_complete);
+    assert!(!report.valid);
+    assert!(
+        report
+            .instances
+            .iter()
+            .all(|instance| instance.outcome == InstanceOutcome::RejectedByLimit)
     );
 }
 
