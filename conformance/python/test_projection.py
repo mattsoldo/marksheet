@@ -139,6 +139,39 @@ class ExistingCorpusTests(unittest.TestCase):
 
 
 class BareCsvTests(unittest.TestCase):
+    def test_datetime_scalars_require_strict_rfc3339_offsets(self) -> None:
+        valid = {
+            b"2026-08-16T14:30:00Z\n": "2026-08-16T14:30:00Z",
+            b"2026-08-16T10:30:00-04:00\n": "2026-08-16T10:30:00-04:00",
+            b"2026-08-16T14:30:00.125+02:30\n": "2026-08-16T14:30:00.125+02:30",
+        }
+        for source, value in valid.items():
+            with self.subTest(source=source):
+                projection = project_bytes(source)
+                self.assertEqual(projection["diagnostics"], [])
+                cell = projection["workbook"]["sheets"][0]["items"][0]["rows"][0][0]
+                self.assertEqual(cell["value"], {"kind": "datetime", "value": value})
+
+        for source in (
+            b"2026-01-01T12:00:00+01:60\n",
+            b"2026-01-01T12:00:00+24:00\n",
+            b"2026-01-01T12:00:00\n",
+        ):
+            with self.subTest(source=source):
+                projection = project_bytes(source)
+                self.assertEqual(codes(projection), ["MS2201"])
+                cell = projection["workbook"]["sheets"][0]["items"][0]["rows"][0][0]
+                self.assertEqual(cell["value"], {"kind": "text", "value": source.rstrip().decode()})
+
+    def test_non_rfc3339_datetime_lookalikes_remain_text(self) -> None:
+        source = b"2026-01-01T12:00:00+01:00:30\n"
+
+        projection = project_bytes(source)
+
+        self.assertEqual(projection["diagnostics"], [])
+        cell = projection["workbook"]["sheets"][0]["items"][0]["rows"][0][0]
+        self.assertEqual(cell["value"], {"kind": "text", "value": "2026-01-01T12:00:00+01:00:30"})
+
     def test_bare_csv_projects_an_implicit_sheet_and_unnamed_a1_block(self) -> None:
         data = b'Name,Count,Active,When,Formula,Note\nWidget,4,true,2026-08-22,=B2*2,"line\nbreak"\n'
         projection = project_bytes(data)

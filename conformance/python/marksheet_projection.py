@@ -61,6 +61,10 @@ SHEET_TARGET = re.compile(
     r"^([a-z][a-z0-9_]*)!([A-Za-z]+[1-9][0-9]*)(?::([A-Za-z]+[1-9][0-9]*))?$"
 )
 ERROR_TOKENS = {"#DIV/0!", "#N/A", "#NAME?", "#NUM!", "#REF!", "#VALUE!", "#CIRC!"}
+RFC3339_DATETIME = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?"
+    r"(?P<offset>Z|(?P<offset_sign>[+-])(?P<offset_hour>\d{2}):(?P<offset_minute>\d{2}))?$"
+)
 ISO_4217_SNAPSHOT = (
     Path(__file__).resolve().parents[2]
     / "crates"
@@ -79,6 +83,28 @@ def is_iso_4217_currency_code(code: str) -> bool:
     """Return whether the frozen SIX snapshot accepts this source spelling."""
 
     return code in ISO_4217_CURRENCY_CODES
+
+
+def parse_rfc3339_datetime(value: str) -> bool:
+    """Return whether an RFC3339-shaped scalar is a valid offset datetime.
+
+    ``datetime.fromisoformat`` accepts and normalizes offset minutes outside
+    the RFC3339 range (for example ``+01:60``). Check those components before
+    using it for the remaining calendar and clock validation.
+    """
+
+    match = RFC3339_DATETIME.fullmatch(value)
+    if match is None or match.group("offset") is None:
+        return False
+    if match.group("offset") != "Z" and (
+        int(match.group("offset_hour")) > 23 or int(match.group("offset_minute")) > 59
+    ):
+        return False
+    try:
+        dt.datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return False
+    return True
 
 
 def parse_table_target(value: str) -> tuple[str, str] | None:
@@ -1734,17 +1760,10 @@ class MarksheetProjection:
                 return {"kind": "date", "value": source}
             except ValueError:
                 self.diagnostics.append(Diagnostic("MS2201", "error", start, end))
-        if re.match(r"^\d{4}-\d{2}-\d{2}T", source):
-            try:
-                if source.endswith("Z"):
-                    dt.datetime.fromisoformat(source[:-1] + "+00:00")
-                else:
-                    parsed = dt.datetime.fromisoformat(source)
-                    if parsed.tzinfo is None:
-                        raise ValueError("offset required")
+        if RFC3339_DATETIME.fullmatch(source):
+            if parse_rfc3339_datetime(source):
                 return {"kind": "datetime", "value": source}
-            except ValueError:
-                self.diagnostics.append(Diagnostic("MS2201", "error", start, end))
+            self.diagnostics.append(Diagnostic("MS2201", "error", start, end))
         return {"kind": "text", "value": source}
 
     def _check_overlap(self, item: dict[str, Any], line: PhysicalLine) -> bool:
