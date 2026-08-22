@@ -465,20 +465,26 @@ fn format_csv(request: &CalculationRequest, result: &CalculationResult) -> Strin
     let columns = usize::try_from(request.range.width().expect("validated selection width"))
         .expect("output limit bounds CSV width");
     let mut output = String::new();
-    for row in result.cells.chunks(columns) {
+    for (row_index, row) in result.cells.chunks(columns).enumerate() {
         for (index, cell) in row.iter().enumerate() {
             if index != 0 {
                 output.push(',');
             }
-            append_csv_field(&mut output, &csv_value(&cell.value));
+            append_csv_field(
+                &mut output,
+                &csv_value(&cell.value),
+                row_index == 0 && index == 0,
+            );
         }
         output.push('\n');
     }
     output
 }
 
-fn append_csv_field(output: &mut String, value: &str) {
-    let quote = value.contains([',', '"', '\n', '\r']);
+fn append_csv_field(output: &mut String, value: &str, first_field: bool) {
+    let quote = (first_field
+        && (value.starts_with("#!marksheet") || value.starts_with('\u{feff}')))
+        || value.contains([',', '"', '\n', '\r']);
     if quote {
         output.push('"');
         for character in value.chars() {

@@ -108,6 +108,30 @@ fn calc_csv_quotes_selected_text_values() {
 }
 
 #[test]
+fn calc_csv_protects_the_first_field_from_switching_marksheet_source_forms() {
+    let workbook = TempFile::write(
+        "csv-source-form-markers.ms",
+        b"#!marksheet 0.1\n@sheet s \"Sheet\"\n@block A1 csv\n\"#!marksheet\",\"\xef\xbb\xbfbyte-order-mark\"\n@end\n",
+    );
+
+    let marker = marksheet()
+        .args(["calc", "--sheet", "s", "--range", "A1", "--format", "csv"])
+        .arg(workbook.path())
+        .output()
+        .expect("CLI executes");
+    assert!(marker.status.success(), "stderr: {}", text(&marker.stderr));
+    assert_eq!(marker.stdout, b"\"#!marksheet\"\n");
+
+    let bom = marksheet()
+        .args(["calc", "--sheet", "s", "--range", "B1", "--format", "csv"])
+        .arg(workbook.path())
+        .output()
+        .expect("CLI executes");
+    assert!(bom.status.success(), "stderr: {}", text(&bom.stderr));
+    assert_eq!(bom.stdout, b"\"\xef\xbb\xbfbyte-order-mark\"\n");
+}
+
+#[test]
 fn calc_csv_neutralizes_text_that_csv_consumers_may_interpret_as_formulas() {
     let workbook = TempFile::write(
         "csv-formula-injection.ms",

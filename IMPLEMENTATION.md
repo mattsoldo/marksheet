@@ -349,6 +349,8 @@ EditTransaction
 Examples:
 
 - Editing `inputs!B2` replaces one CSV field token.
+- Editing `sheet1!B2` in a bare document replaces one CSV field token and keeps
+  the source bare.
 - Appending a table row inserts one CSV record before that table's `@end`.
 - Changing a block anchor edits one directive argument.
 - Renaming a sheet label edits one quoted string.
@@ -453,7 +455,8 @@ integrations/skill/examples/
 
 It should teach an agent to:
 
-- recognize `.ms` files and the `#!marksheet` header;
+- recognize bare CSV and extended Marksheet by content, independently of the
+  filename extension;
 - choose tables versus unnamed blocks;
 - use stable sheet IDs, named ranges, structured references, and fills;
 - preserve source locality and avoid canonicalizing unrelated content;
@@ -644,8 +647,10 @@ column keeps the values Excel cached, and the import records a
 `portable_formulas` replaced outcome, the same treatment as a body that parses
 but leaves the portable profile.
 
-CSV export requires the caller to select one sheet and range or one named table.
-There is no honest default that flattens an arbitrary workbook into one CSV.
+Opening bare CSV is ordinary Marksheet parsing and uses the specified implicit
+`sheet1` workbook. CSV export from an extended workbook still requires the
+caller to select one sheet and range or one named table; there is no honest
+default that flattens an arbitrary multi-feature workbook into one CSV.
 
 The concrete public report is `marksheet-conversion@1`. It distinguishes
 `exact`, `approximated`, `omitted`, and `unsupported` feature outcomes and

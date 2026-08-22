@@ -19,6 +19,6 @@ pub use report::{
     Conversion, ConversionDiagnostic, ConversionDiagnosticSeverity, ConversionEvent,
     ConversionFailure, ConversionFeature, ConversionLocation, ConversionReport, ConversionResult,
     ConvertError, ConvertErrorCode, FeatureOutcome, Fidelity, FormatDescriptor, FormulaDisposition,
-    FormulaEvent, REPORT_SCHEMA,
+    FormulaEvent, REPORT_SCHEMA, bare_csv_promotion_report,
 };
 pub use xlsx::{export_xlsx, import_xlsx};

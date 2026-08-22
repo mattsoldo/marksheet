@@ -1,11 +1,14 @@
 ---
 name: marksheet
-description: Create, inspect, calculate, repair, convert, and minimally edit portable Marksheet .ms workbooks.
+description: Create, inspect, calculate, repair, convert, and minimally edit portable Marksheet .ms or bare-CSV workbooks.
 ---
 
 # Marksheet workbook workflow
 
-Use this skill for `.ms` files beginning with `#!marksheet 0.1`.
+Use this skill for `.ms` files beginning with `#!marksheet 0.1` and for bare
+CSV files. Bare CSV is the simplest valid Marksheet workbook: it has one
+implicit sheet with stable ID `sheet1`, label `Sheet 1`, and an unnamed block
+anchored at `A1`. The filename extension does not select the source form.
 
 Marksheet is source-first. Prefer a focused source edit for ordinary authoring,
 and use the CLI's structured commands whenever you need semantic resolution,

@@ -21,6 +21,10 @@ pub enum FieldContext {
     DelimitedRecord,
     /// This is the only field in its physical record.
     SoleFieldRecord,
+    /// This is cell A1 of a bare CSV document. The rich-profile marker and a
+    /// byte-order mark must remain quoted so a focused edit cannot change the
+    /// document's source form or introduce a forbidden byte-order mark.
+    BareCsvFirstField,
 }
 
 /// A value cannot be represented by the portable Marksheet CSV scalar syntax.
@@ -75,7 +79,9 @@ impl From<CanonicalNumberError> for EncodeError {
 /// Marksheet spelling (for example, a non-finite number).
 pub fn encode_field(value: &Value, context: FieldContext) -> Result<Vec<u8>, EncodeError> {
     let scalar = encode_scalar(value)?;
-    let must_quote = matches!(context, FieldContext::SoleFieldRecord) && scalar == "@end";
+    let must_quote = (matches!(context, FieldContext::SoleFieldRecord) && scalar == "@end")
+        || (matches!(context, FieldContext::BareCsvFirstField)
+            && (scalar.starts_with("#!marksheet") || scalar.starts_with('\u{feff}')));
     Ok(quote_csv_field(&scalar, must_quote))
 }
 
@@ -391,6 +397,30 @@ mod tests {
             b"@end"
         );
         assert_round_trip(&value, FieldContext::SoleFieldRecord);
+    }
+
+    #[test]
+    fn bare_first_field_quotes_profile_selectors_and_byte_order_marks() {
+        let marker = Value::Text("#!marksheet 0.1".to_owned());
+        assert_eq!(
+            encode_field(&marker, FieldContext::BareCsvFirstField).unwrap(),
+            b"\"#!marksheet 0.1\""
+        );
+        let bom = Value::Text("\u{feff}byte-order-mark-as-text".to_owned());
+        let encoded = encode_field(&bom, FieldContext::BareCsvFirstField).unwrap();
+        assert_eq!(encoded, b"\"\xef\xbb\xbfbyte-order-mark-as-text\"");
+        let parsed = marksheet_syntax::parse(&encoded);
+        assert!(parsed.is_bare_csv());
+        assert!(
+            !parsed.has_errors(),
+            "a quoted first field must not be diagnosed as a byte-order mark: {:?}",
+            parsed.diagnostics
+        );
+        let end = Value::Text("@end".to_owned());
+        assert_eq!(
+            encode_field(&end, FieldContext::BareCsvFirstField).unwrap(),
+            b"@end"
+        );
     }
 
     #[test]

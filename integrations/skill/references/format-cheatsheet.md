@@ -1,10 +1,22 @@
 # Marksheet Draft 0.1 cheatsheet
 
-Every document begins with:
+Marksheet has two source forms. An ordinary nonempty rectangular CSV document
+is already a bare Marksheet workbook with implicit sheet ID `sheet1`, label
+`Sheet 1`, and one unnamed block at `A1`. Directives and comments have no
+special meaning in that form.
+
+Extended documents begin at byte zero with:
 
 ```marksheet
 #!marksheet 0.1
 ```
+
+The filename extension does not select the form. The byte-zero prefix
+`#!marksheet` is reserved for extended syntax, so a bare document whose first
+field begins with that text must quote the field. A first field beginning
+U+FEFF must likewise be quoted so it cannot encode as a forbidden byte-order
+mark. Preserve the current source form during ordinary edits; promote a bare
+document only when an explicitly requested feature requires it.
 
 ## Workbook declarations
 

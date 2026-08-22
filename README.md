@@ -177,6 +177,9 @@ and references. `marksheet fmt --check <workbook.ms>` verifies canonical
 formatting; `marksheet fmt <workbook.ms>` explicitly rewrites a valid workbook.
 `marksheet check --format json` emits machine-readable diagnostics.
 
+The same commands accept bare CSV under any filename. Bare CSV targets use the
+implicit sheet identifier `sheet1`, and formatting keeps the document bare.
+
 `marksheet calc <workbook.ms> --sheet <id> --range <A1:B2>` calculates one
 explicit rectangle. JSON is the default stable typed output; `--format csv`
 and `--format text` are also available. Core calculation is deterministic:
@@ -191,10 +194,13 @@ differences exit `1`, and operational failures exit `2`.
 `marksheet convert <source> --to <marksheet|xlsx|csv>` writes its destination
 atomically and emits a `marksheet-conversion@1` JSON report on standard output.
 XLSX conversion records unsupported Office features instead of silently
-discarding them. CSV export requires exactly one `--table` or explicit
-`--sheet` plus `--range`; CSV import likewise requires an explicit target sheet
-and range or table anchor. An unsupported conversion does not write a partial
-artifact.
+discarding them. CSV export from an extended workbook requires exactly one
+`--table` or explicit `--sheet` plus `--range`. Opening bare CSV is ordinary
+parsing, not import. Selector-free conversion of bare CSV `--to marksheet`
+promotes its payload exactly into the extended profile. Supplying a complete
+sheet/label plus range or table/anchor instead invokes the separate explicit
+CSV import-and-reshape operation. An unsupported conversion does not write a
+partial artifact.
 
 The `marksheet-edit` crate exposes typed transactions for authored-cell edits,
 table-row appends, sheet and name renames, complete block movement, and focused

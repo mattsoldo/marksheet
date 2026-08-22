@@ -125,17 +125,24 @@ fn csv_export_requires_one_explicit_selection_and_reports_omissions() {
 }
 
 #[test]
-fn csv_import_requires_and_honors_an_explicit_target() {
+fn bare_csv_promotes_without_selectors_and_imports_with_an_explicit_target() {
     let temporary = TempDirectory::new("csv-import");
-    let missing_output = temporary.path().join("missing.ms");
-    let missing = convert(
+    let promoted_output = temporary.path().join("promoted.ms");
+    let promoted = convert(
         &fixture("sources/import.csv"),
         "marksheet",
-        &["--output", missing_output.to_str().expect("UTF-8 path")],
+        &["--output", promoted_output.to_str().expect("UTF-8 path")],
     );
-    assert_eq!(missing.status.code(), Some(1));
-    assert!(!missing_output.exists());
-    assert_eq!(report(&missing)["diagnostics"][0]["code"], "MS4104");
+    assert!(
+        promoted.status.success(),
+        "stderr: {}",
+        text(&promoted.stderr)
+    );
+    assert_eq!(report(&promoted)["fidelity"], "lossless");
+    assert_eq!(
+        fs::read(&promoted_output).expect("read promoted Marksheet source"),
+        b"#!marksheet 0.1\n@sheet sheet1 \"Sheet 1\"\n@block A1 csv\nItem,Amount\nWidget,12.5\n@end\n"
+    );
 
     let output = temporary.path().join("imported.ms");
     let imported = convert(

@@ -4,7 +4,7 @@
 //! deliberately parse-first so malformed input is never overwritten.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt, fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -37,6 +37,11 @@ enum SourceFormat {
     Csv,
 }
 
+struct ConversionSource {
+    bytes: Vec<u8>,
+    exceeds_limit: bool,
+}
+
 pub(crate) struct CliParsedDocument {
     pub(crate) parsed: marksheet_syntax::ParsedDocument,
     pub(crate) diagnostics: Vec<Diagnostic>,
@@ -47,22 +52,10 @@ pub(crate) struct CliParsedDocument {
 /// report. Conversion failures are ordinary exit-one outcomes; filesystem and
 /// output-stream failures retain exit two through [`CliError`].
 pub(crate) fn convert(path: &Path, options: &ConvertOptions<'_>) -> Result<ExitCode, CliError> {
-    let source_format = source_format(path)?;
-    if !supported_conversion_pair(source_format, options.target) {
-        let error = conversion_error(
-            marksheet_convert::ConvertErrorCode::UnsupportedPackage,
-            "the requested source and destination format pair is not supported",
-        );
-        let report = error.unsupported_report(
-            source_format.descriptor(),
-            options.target.descriptor(),
-            "conversion",
-        );
-        print_conversion_report(&report)?;
-        return Ok(ExitCode::from(1));
-    }
     let limits = marksheet_convert::ConversionLimits::default();
-    let Some(source) = read_conversion_source(path, limits.max_input_bytes)? else {
+    let source = read_conversion_source(path, limits.max_input_bytes)?;
+    let source_format = source_format(&source.bytes, options.target);
+    if source.exceeds_limit {
         let error = conversion_error(
             marksheet_convert::ConvertErrorCode::ResourceLimit,
             format!(
@@ -77,7 +70,20 @@ pub(crate) fn convert(path: &Path, options: &ConvertOptions<'_>) -> Result<ExitC
         );
         print_conversion_report(&report)?;
         return Ok(ExitCode::from(1));
-    };
+    }
+    if !supported_conversion_pair(source_format, options.target) {
+        let error = conversion_error(
+            marksheet_convert::ConvertErrorCode::UnsupportedPackage,
+            "the requested source and destination format pair is not supported",
+        );
+        let report = error.unsupported_report(
+            source_format.descriptor(),
+            options.target.descriptor(),
+            "conversion",
+        );
+        print_conversion_report(&report)?;
+        return Ok(ExitCode::from(1));
+    }
     let output = options.output.map_or_else(
         || path.with_extension(options.target.extension()),
         Path::to_owned,
@@ -87,7 +93,7 @@ pub(crate) fn convert(path: &Path, options: &ConvertOptions<'_>) -> Result<ExitC
     }
     reject_destination_symlink(&output)?;
 
-    let conversion = perform_conversion(source_format, &source, options);
+    let conversion = perform_conversion(source_format, &source.bytes, options);
     let conversion = match conversion {
         Ok(conversion) => conversion,
         Err(failure) => {
@@ -164,11 +170,30 @@ fn perform_conversion(
             })
         }
         (SourceFormat::Csv, ConversionTarget::Marksheet) => {
+            let document = parse_with_extensions(source);
+            if !has_conversion_selection_options(options) {
+                if is_valid_bare_csv_document(&document) {
+                    return promote_bare_csv(&document.parsed, limits);
+                }
+                return Err(invalid_bare_csv_promotion_failure(&document));
+            }
             let selection = csv_import_selection(options).map_err(|error| {
                 cli_conversion_failure(source_format, options.target, error, options)
             })?;
             let imported = marksheet_convert::import_csv(source, &selection, limits)?;
             let value = serialize_imported_workbook(&imported.value).map_err(|error| {
+                cli_conversion_failure(source_format, options.target, error, options)
+            })?;
+            // A CSV reshape changes the implicit sheet identity. Re-admit the
+            // generated source before it can be written, and refuse new
+            // evaluation errors such as a now-stale `sheet1!A1` reference.
+            // Existing `#CIRC!` and `#NAME?` outcomes keep the established
+            // CSV-import policy in both modes. `--strict` remains a report
+            // fidelity gate; it does not reject an otherwise lossless import.
+            validated_workbook(&value, false).map_err(|error| {
+                cli_conversion_failure(source_format, options.target, error, options)
+            })?;
+            reject_new_evaluation_outcomes(&document, &value).map_err(|error| {
                 cli_conversion_failure(source_format, options.target, error, options)
             })?;
             Ok(marksheet_convert::Conversion {
@@ -234,6 +259,159 @@ fn is_evaluation_outcome(code: &DiagnosticCode) -> bool {
         code.as_str(),
         marksheet_calc::UNRESOLVED_REFERENCE_DIAGNOSTIC | marksheet_calc::FORMULA_CYCLE_DIAGNOSTIC
     )
+}
+
+/// A caller-selected CSV import target can change the meaning of a formerly
+/// valid bare formula. Preserve established evaluation outcomes, but do not
+/// write a reshape that introduces a new one. Formula locations are expected
+/// to change after serialization. An unresolved reference's message remains
+/// stable and therefore identifies the exact reference; cycle membership is
+/// matched by each participant's coordinate relative to the imported item
+/// anchor, which survives a sheet rename but detects an unsafe reshape.
+fn reject_new_evaluation_outcomes(
+    source: &CliParsedDocument,
+    candidate_source: &[u8],
+) -> Result<(), marksheet_convert::ConvertError> {
+    let candidate = parse_with_extensions(candidate_source);
+    let source_workbook = source.parsed.workbook.as_ref().ok_or_else(|| {
+        marksheet_convert::ConvertError::invalid_workbook(
+            "bare CSV source did not retain a semantic workbook",
+        )
+    })?;
+    let candidate_workbook = candidate.parsed.workbook.as_ref().ok_or_else(|| {
+        marksheet_convert::ConvertError::invalid_workbook(
+            "reshaped CSV did not retain a semantic workbook",
+        )
+    })?;
+    let source_anchor = csv_item_anchor(source_workbook, "bare CSV source")?;
+    let candidate_anchor = csv_item_anchor(candidate_workbook, "reshaped CSV")?;
+
+    let mut unresolved = BTreeMap::<String, usize>::new();
+    let mut cycles = BTreeMap::<Vec<(u64, u64)>, usize>::new();
+    for diagnostic in validate_parsed_formulas(&source.parsed, source_workbook)
+        .into_iter()
+        .filter(|diagnostic| {
+            diagnostic.severity == Severity::Error && is_evaluation_outcome(&diagnostic.code)
+        })
+    {
+        if diagnostic.code.as_str() == marksheet_calc::UNRESOLVED_REFERENCE_DIAGNOSTIC {
+            *unresolved.entry(diagnostic.message).or_default() += 1;
+        } else {
+            *cycles
+                .entry(normalized_cycle_shape(&diagnostic, source_anchor)?)
+                .or_default() += 1;
+        }
+    }
+    for diagnostic in validate_parsed_formulas(&candidate.parsed, candidate_workbook)
+        .into_iter()
+        .filter(|diagnostic| {
+            diagnostic.severity == Severity::Error && is_evaluation_outcome(&diagnostic.code)
+        })
+    {
+        if diagnostic.code.as_str() == marksheet_calc::UNRESOLVED_REFERENCE_DIAGNOSTIC {
+            if !consume_existing_evaluation_outcome(&mut unresolved, &diagnostic.message) {
+                return Err(marksheet_convert::ConvertError::invalid_workbook(format!(
+                    "CSV reshape introduced {}: {}",
+                    diagnostic.code, diagnostic.message
+                )));
+            }
+        } else if !consume_existing_evaluation_outcome(
+            &mut cycles,
+            &normalized_cycle_shape(&diagnostic, candidate_anchor)?,
+        ) {
+            return Err(marksheet_convert::ConvertError::invalid_workbook(format!(
+                "CSV reshape introduced {}: {}",
+                diagnostic.code, diagnostic.message
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn consume_existing_evaluation_outcome<K: Ord>(existing: &mut BTreeMap<K, usize>, key: &K) -> bool {
+    let Some(count) = existing.get_mut(key) else {
+        return false;
+    };
+    if *count == 0 {
+        return false;
+    }
+    *count -= 1;
+    true
+}
+
+fn csv_item_anchor(
+    workbook: &marksheet_model::Workbook,
+    description: &str,
+) -> Result<Coordinate, marksheet_convert::ConvertError> {
+    let [sheet] = workbook.sheets.as_slice() else {
+        return Err(marksheet_convert::ConvertError::invalid_workbook(format!(
+            "{description} did not contain exactly one sheet"
+        )));
+    };
+    let [item] = sheet.items.as_slice() else {
+        return Err(marksheet_convert::ConvertError::invalid_workbook(format!(
+            "{description} did not contain exactly one CSV item"
+        )));
+    };
+    match item {
+        marksheet_model::SheetItem::Block(block)
+        | marksheet_model::SheetItem::Table(marksheet_model::Table { block, .. }) => {
+            Ok(block.anchor)
+        }
+        _ => Err(marksheet_convert::ConvertError::invalid_workbook(format!(
+            "{description} did not contain a CSV block or table"
+        ))),
+    }
+}
+
+fn normalized_cycle_shape(
+    diagnostic: &Diagnostic,
+    anchor: Coordinate,
+) -> Result<Vec<(u64, u64)>, marksheet_convert::ConvertError> {
+    let primary = diagnostic
+        .context
+        .as_ref()
+        .and_then(|context| context.cell)
+        .ok_or_else(|| {
+            marksheet_convert::ConvertError::invalid_workbook(
+                "cycle diagnostic did not identify its primary cell",
+            )
+        })?;
+    let mut members = BTreeSet::from([relative_cycle_coordinate(primary, anchor)?]);
+    for related in &diagnostic.related {
+        let label = related.span.label.as_deref().ok_or_else(|| {
+            marksheet_convert::ConvertError::invalid_workbook(
+                "cycle diagnostic did not identify a related cell",
+            )
+        })?;
+        let (_, coordinate) = label.rsplit_once('!').ok_or_else(|| {
+            marksheet_convert::ConvertError::invalid_workbook(
+                "cycle diagnostic used an invalid related-cell label",
+            )
+        })?;
+        let coordinate = Coordinate::parse(coordinate).map_err(|error| {
+            marksheet_convert::ConvertError::invalid_workbook(format!(
+                "cycle diagnostic used an invalid related-cell coordinate: {error}"
+            ))
+        })?;
+        members.insert(relative_cycle_coordinate(coordinate, anchor)?);
+    }
+    Ok(members.into_iter().collect())
+}
+
+fn relative_cycle_coordinate(
+    coordinate: Coordinate,
+    anchor: Coordinate,
+) -> Result<(u64, u64), marksheet_convert::ConvertError> {
+    coordinate
+        .column
+        .checked_sub(anchor.column)
+        .zip(coordinate.row.checked_sub(anchor.row))
+        .ok_or_else(|| {
+            marksheet_convert::ConvertError::invalid_workbook(
+                "cycle participant lies outside the imported CSV item",
+            )
+        })
 }
 
 fn validated_workbook(
@@ -354,6 +532,123 @@ fn csv_import_selection(
     }
 }
 
+/// Bare CSV already has a complete Marksheet semantic projection. Converting
+/// it to the rich form is therefore a source transformation, not a CSV import:
+/// the payload must retain its spelling, including record endings and scalar
+/// source forms. Selector-free conversion retains the implicit sheet identity;
+/// callers that provide a complete selector use the explicit CSV import path.
+fn promote_bare_csv(
+    document: &marksheet_syntax::ParsedDocument,
+    limits: marksheet_convert::ConversionLimits,
+) -> marksheet_convert::ConversionResult<Vec<u8>> {
+    let value = marksheet_syntax::promote_bare_csv(document).map_err(|error| {
+        bare_csv_promotion_failure(marksheet_convert::ConvertError::invalid_workbook(format!(
+            "bare CSV promotion failed: {error}"
+        )))
+    })?;
+
+    if u64::try_from(value.len()).unwrap_or(u64::MAX) > limits.max_output_bytes {
+        return Err(bare_csv_promotion_failure(
+            marksheet_convert::ConvertError::new(
+                marksheet_convert::ConvertErrorCode::OutputLimit,
+                "promoted Marksheet exceeds the configured output limit",
+            ),
+        ));
+    }
+
+    // Re-admit the generated rich document, but do not feed the payload to the
+    // generic importer merely to construct a report. That importer correctly
+    // enforces its narrower portable evaluator profile for semantic imports;
+    // a source-preserving profile promotion must retain every syntactically
+    // valid bare formula, including runtime-handled unknown functions.
+    validate_promoted_bare_csv(&value).map_err(bare_csv_promotion_failure)?;
+    Ok(marksheet_convert::Conversion {
+        value,
+        report: marksheet_convert::bare_csv_promotion_report(),
+    })
+}
+
+fn is_valid_bare_csv_document(document: &CliParsedDocument) -> bool {
+    document.parsed.is_bare_csv()
+        && document.parsed.workbook.is_some()
+        && !document.parsed.has_errors()
+}
+
+fn invalid_bare_csv_promotion_failure(
+    document: &CliParsedDocument,
+) -> marksheet_convert::ConversionFailure {
+    let codes = document
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .take(8)
+        .map(|diagnostic| diagnostic.code.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if document.parsed.resource_limit_exceeded() {
+        return bare_csv_promotion_failure(marksheet_convert::ConvertError::new(
+            marksheet_convert::ConvertErrorCode::ResourceLimit,
+            format!("bare CSV source exceeds a configured parser limit ({codes})"),
+        ));
+    }
+    let detail = if codes.is_empty() {
+        "bare CSV source is incomplete or invalid".to_owned()
+    } else {
+        format!("bare CSV source is incomplete or invalid ({codes})")
+    };
+    bare_csv_promotion_failure(marksheet_convert::ConvertError::new(
+        marksheet_convert::ConvertErrorCode::InvalidCsv,
+        detail,
+    ))
+}
+
+fn validate_promoted_bare_csv(source: &[u8]) -> Result<(), marksheet_convert::ConvertError> {
+    let document = parse_with_extensions(source);
+    if document.parsed.resource_limit_exceeded() {
+        return Err(conversion_error(
+            marksheet_convert::ConvertErrorCode::ResourceLimit,
+            "promoted Marksheet exceeds a configured parser limit",
+        ));
+    }
+    if document.parsed.workbook.is_some()
+        && !document.parsed.has_errors()
+        && document.capabilities_complete
+    {
+        return Ok(());
+    }
+    let codes = document
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .take(8)
+        .map(|diagnostic| diagnostic.code.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(conversion_error(
+        marksheet_convert::ConvertErrorCode::InvalidWorkbook,
+        format!("promoted Marksheet is incomplete or invalid ({codes})"),
+    ))
+}
+
+const fn has_conversion_selection_options(options: &ConvertOptions<'_>) -> bool {
+    options.sheet.is_some()
+        || options.label.is_some()
+        || options.range.is_some()
+        || options.table.is_some()
+        || options.anchor.is_some()
+}
+
+fn bare_csv_promotion_failure(
+    error: marksheet_convert::ConvertError,
+) -> marksheet_convert::ConversionFailure {
+    marksheet_convert::ConversionFailure::new(
+        error,
+        marksheet_convert::FormatDescriptor::csv(),
+        marksheet_convert::FormatDescriptor::marksheet_ir(),
+        "bare_csv_promotion",
+    )
+}
+
 fn reject_csv_options(options: &ConvertOptions<'_>) -> Result<(), marksheet_convert::ConvertError> {
     if options.sheet.is_some()
         || options.label.is_some()
@@ -463,23 +758,44 @@ impl ConversionTarget {
     }
 }
 
-fn source_format(path: &Path) -> Result<SourceFormat, CliError> {
-    let extension = path
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .map(str::to_ascii_lowercase);
-    match extension.as_deref() {
-        Some("ms") => Ok(SourceFormat::Marksheet),
-        // Macro-enabled and template workbooks are the same OOXML package the
-        // importer already reads; it reports their macro content as omitted
-        // rather than refusing the file, so inference accepts them too.
-        Some("xlsx" | "xlsm" | "xltx" | "xltm") => Ok(SourceFormat::Xlsx),
-        Some("csv") => Ok(SourceFormat::Csv),
-        _ => Err(CliError::UnknownInputFormat(path.to_owned())),
+/// Selects conversion input semantics from bytes, never a filename extension.
+///
+/// Successful Marksheet admission always takes priority over ZIP magic: valid
+/// bare CSV is allowed to begin with the ZIP signature. A signature only
+/// selects the XLSX converter when the Marksheet parser did not produce a
+/// valid semantic workbook, preserving normal diagnostics for malformed or
+/// binary ZIP packages.
+fn source_format(source: &[u8], target: ConversionTarget) -> SourceFormat {
+    let document = parse_with_extensions(source);
+    let valid_marksheet = document.parsed.workbook.is_some() && !document.parsed.has_errors();
+    if valid_marksheet {
+        return if target == ConversionTarget::Marksheet && document.parsed.is_bare_csv() {
+            SourceFormat::Csv
+        } else {
+            SourceFormat::Marksheet
+        };
+    }
+    if is_zip_package(source) {
+        return SourceFormat::Xlsx;
+    }
+    if target == ConversionTarget::Marksheet && document.parsed.is_bare_csv() {
+        SourceFormat::Csv
+    } else {
+        SourceFormat::Marksheet
     }
 }
 
-fn read_conversion_source(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, CliError> {
+/// ZIP has three legal first-record signatures. OOXML validation remains the
+/// converter's responsibility, so malformed ZIP candidates produce its normal
+/// structured package diagnostics rather than being misparsed as text.
+const fn is_zip_package(source: &[u8]) -> bool {
+    matches!(
+        source,
+        [b'P', b'K', 3, 4, ..] | [b'P', b'K', 5, 6, ..] | [b'P', b'K', 7, 8, ..]
+    )
+}
+
+fn read_conversion_source(path: &Path, max_bytes: u64) -> Result<ConversionSource, CliError> {
     let file = fs::File::open(path).map_err(|source| CliError::Read {
         path: path.to_owned(),
         source,
@@ -493,11 +809,11 @@ fn read_conversion_source(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>
             path: path.to_owned(),
             source,
         })?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
-        Ok(None)
-    } else {
-        Ok(Some(bytes))
-    }
+    let exceeds_limit = u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes;
+    Ok(ConversionSource {
+        bytes,
+        exceeds_limit,
+    })
 }
 
 /// Runs `marksheet check`.
@@ -1307,7 +1623,6 @@ pub(crate) enum CliError {
     SymbolicLink(PathBuf),
     OutputSymbolicLink(PathBuf),
     OutputEqualsInput(PathBuf),
-    UnknownInputFormat(PathBuf),
     MissingWorkbook,
     InvalidRange(Range),
     Serialize(serde_json::Error),
@@ -1351,11 +1666,6 @@ impl fmt::Display for CliError {
             Self::OutputEqualsInput(path) => write!(
                 formatter,
                 "refusing to overwrite conversion input {}",
-                path.display()
-            ),
-            Self::UnknownInputFormat(path) => write!(
-                formatter,
-                "cannot infer input format from {}; expected .ms, .xlsx, .xlsm, .xltx, .xltm, or .csv",
                 path.display()
             ),
             Self::MissingWorkbook => {
@@ -1411,6 +1721,27 @@ mod tests {
         );
         assert_eq!(fs::read(&path).expect("read replacement"), b"replacement");
         fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn bare_csv_promotion_respects_the_conversion_output_limit() {
+        let document = marksheet_syntax::parse(b"value\n");
+        let limits = marksheet_convert::ConversionLimits {
+            max_output_bytes: 1,
+            ..marksheet_convert::ConversionLimits::default()
+        };
+
+        let failure = promote_bare_csv(&document, limits).expect_err("promotion must be bounded");
+
+        assert_eq!(
+            failure.error.code,
+            marksheet_convert::ConvertErrorCode::OutputLimit
+        );
+        assert_eq!(
+            failure.report.fidelity(),
+            marksheet_convert::Fidelity::Unsupported
+        );
+        assert_eq!(failure.report.diagnostics()[0].code, "MS4101");
     }
 
     #[test]

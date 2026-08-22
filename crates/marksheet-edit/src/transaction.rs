@@ -753,7 +753,15 @@ fn plan_set_cell(
                 "authored cell does not have one unambiguous CSV field",
             )
         })?;
-    let context = if location.field == location.record {
+    let context = if base.document.is_bare_csv()
+        && coordinate == Coordinate::parse(marksheet_syntax::BARE_CSV_BLOCK_ANCHOR).unwrap()
+    {
+        FieldContext::BareCsvFirstField
+    } else if base.document.is_bare_csv() {
+        // `@end` has no terminator meaning until a bare document is explicitly
+        // promoted, so a sole-field bare record needs no special quoting.
+        FieldContext::DelimitedRecord
+    } else if location.field == location.record {
         FieldContext::SoleFieldRecord
     } else {
         FieldContext::DelimitedRecord
@@ -3172,6 +3180,32 @@ mod tests {
 
         assert_eq!(result.source, after);
         assert_undo(&result, before);
+    }
+
+    #[test]
+    fn bare_csv_set_cell_preserves_the_selected_source_form() {
+        let source = b"value\ntail\n";
+        let marker = execute_one(
+            source,
+            EditOperation::SetCell {
+                sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+                coordinate: coordinate("A1"),
+                value: Value::Text("#!marksheet 0.1".to_owned()),
+            },
+        );
+        assert_eq!(marker.source, b"\"#!marksheet 0.1\"\ntail\n");
+        assert!(marksheet_syntax::parse(&marker.source).is_bare_csv());
+
+        let end = execute_one(
+            source,
+            EditOperation::SetCell {
+                sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+                coordinate: coordinate("A2"),
+                value: Value::Text("@end".to_owned()),
+            },
+        );
+        assert_eq!(end.source, b"value\n@end\n");
+        assert!(marksheet_syntax::parse(&end.source).is_bare_csv());
     }
 
     #[test]

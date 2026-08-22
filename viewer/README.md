@@ -12,8 +12,8 @@ Viewer types are re-exported directly from the binding's generated
 
 The viewer provides:
 
-- local `.ms` open, guarded File System Access saves when a browser supplies a
-  file handle, and an explicit download fallback otherwise;
+- local `.ms` and bare `.csv` open, guarded File System Access saves when a
+  browser supplies a file handle, and an explicit download fallback otherwise;
 - source-order sheet tabs and a finite 30×12 viewport with three-cell overscan;
 - separate authored, formula, calculated, virtual-fill, resolved-style, and
   geometry layers;
@@ -105,6 +105,10 @@ source order, select the declared name `tax_rate` using the name box, change
 `0.2` to `0.25`,
 then select `summary!B4` and confirm the calculated value is `1545`. The source
 view should show only the focused source change.
+
+For the bare-form proof, open
+`../tests/conformance/valid/bare_csv.csv`. Confirm that it appears as `Sheet 1`
+and that Save retains both the CSV source form and the `.csv` filename.
 
 In a browser that supports the File System Access API, this flow opens through
 the file picker and Save rereads the selected file's exact bytes before it

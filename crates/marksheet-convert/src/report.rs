@@ -411,6 +411,25 @@ impl ConversionReport {
     }
 }
 
+/// Reports a source-preserving promotion from the bare CSV profile to the
+/// extended Marksheet profile.
+///
+/// Promotion adds the enclosing Marksheet declarations and, when necessary,
+/// escapes a sole `@end` CSV record and terminates the final record so the
+/// payload can be embedded in an extended block. It must not be routed through
+/// the semantic CSV importer merely to obtain a report, because that importer
+/// is allowed to canonicalize values.
+#[must_use]
+pub fn bare_csv_promotion_report() -> ConversionReport {
+    let mut report =
+        ConversionReport::new(FormatDescriptor::csv(), FormatDescriptor::marksheet_ir());
+    report.exact_event(ConversionEvent::new(
+        "bare_csv_promotion",
+        "bare CSV source form was promoted to the extended Marksheet profile with only required delimiter escaping and final-record termination",
+    ));
+    report.finish()
+}
+
 trait EventLocations {
     fn at_many(self, locations: Vec<ConversionLocation>) -> Self;
 }
@@ -824,6 +843,18 @@ mod tests {
         assert!(value.get("exact").is_none());
         assert!(value.get("lossless").is_none());
         assert!(value["diagnostics"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn bare_csv_promotion_report_records_a_lossless_profile_wrapper() {
+        let report = bare_csv_promotion_report();
+
+        assert_eq!(report.source(), &FormatDescriptor::csv());
+        assert_eq!(report.destination(), &FormatDescriptor::marksheet_ir());
+        assert!(report.is_lossless());
+        assert_eq!(report.outcomes().len(), 1);
+        assert_eq!(report.outcomes()[0].feature, "bare_csv_promotion");
+        assert_eq!(report.outcomes()[0].outcome, FeatureOutcome::Exact);
     }
 
     #[test]

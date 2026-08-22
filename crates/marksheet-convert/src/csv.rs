@@ -173,7 +173,10 @@ fn export_csv_inner(
                     validate_csv_export_formula(formula.as_str(), &sheet.id, coordinate, limits)?;
                 }
                 let spelling = scalar_spelling(&value)?;
-                let encoded = quote_csv(&spelling);
+                let encoded = quote_csv(
+                    &spelling,
+                    row == range.start.row && column == range.start.column,
+                );
                 push_bounded(&mut output, encoded.as_bytes(), limits)?;
                 if let Value::Formula(formula) = value {
                     report.formula(FormulaEvent {
@@ -410,10 +413,11 @@ pub(crate) fn scalar_spelling(value: &Value) -> Result<String, ConvertError> {
     }
 }
 
-pub(crate) fn quote_csv(value: &str) -> String {
-    if value
-        .bytes()
-        .any(|byte| matches!(byte, b',' | b'"' | b'\r' | b'\n'))
+pub(crate) fn quote_csv(value: &str, protect_bare_marker: bool) -> String {
+    if (protect_bare_marker && (value.starts_with("#!marksheet") || value.starts_with('\u{feff}')))
+        || value
+            .bytes()
+            .any(|byte| matches!(byte, b',' | b'"' | b'\r' | b'\n'))
     {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
@@ -925,6 +929,46 @@ mod tests {
         .unwrap();
         assert_eq!(converted.value, b",,\n,1,\n,,\n");
         assert!(!converted.report.is_lossless());
+    }
+
+    #[test]
+    fn csv_export_quotes_first_field_profile_selectors_and_byte_order_marks() {
+        let workbook = Workbook {
+            sheets: vec![Sheet {
+                id: sheet_id(),
+                label: "Data".to_owned(),
+                items: vec![SheetItem::Block(
+                    Block::new(
+                        Coordinate::parse("A1").unwrap(),
+                        vec![vec![Cell::new(Value::Text(
+                            "#!marksheet remains data".to_owned(),
+                        ))]],
+                    )
+                    .unwrap(),
+                )],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let converted = export_csv(
+            &workbook,
+            &CsvExportSelection::Range {
+                sheet: sheet_id(),
+                range: Range::parse("A1").unwrap(),
+            },
+            ConversionLimits::default(),
+        )
+        .unwrap();
+
+        assert_eq!(converted.value, b"\"#!marksheet remains data\"\n");
+        assert!(marksheet_syntax::parse(&converted.value).is_bare_csv());
+
+        let bom_text = quote_csv("\u{feff}still text", true);
+        assert_eq!(bom_text, "\"\u{feff}still text\"");
+        let parsed = marksheet_syntax::parse(bom_text.as_bytes());
+        assert!(parsed.is_bare_csv());
+        assert!(!parsed.has_errors());
     }
 
     #[test]

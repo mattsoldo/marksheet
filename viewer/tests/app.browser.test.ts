@@ -263,6 +263,34 @@ describe("viewer browser shell", () => {
     root.remove();
   });
 
+  it("opens CSV files through the byte-based worker path and preserves their save filename", async () => {
+    const root = document.createElement("main");
+    document.body.append(root);
+    const adapter = new MockAdapter();
+    const open = vi.spyOn(adapter, "open");
+    const app = new ViewerApp(root, adapter);
+    const csv = "Name,Amount\nRent,1500\n";
+    const file = new File([csv], "budget.csv", { type: "text/csv" });
+    const input = root.querySelector<HTMLInputElement>("#file-input")!;
+    Object.defineProperty(input, "files", { configurable: true, value: [file] });
+
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+
+    await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(root.querySelector("#status")?.textContent)
+      .toBe("Opened budget.csv at revision 1"));
+    expect(open).toHaveBeenCalledWith(encoder.encode(csv));
+    expect(root.querySelector("#file-name")?.textContent).toBe("budget.csv");
+
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    (root.querySelector("#save-file") as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(anchorClick).toHaveBeenCalledTimes(1));
+    expect(anchorClick.mock.instances[0]).toHaveProperty("download", "budget.csv");
+    anchorClick.mockRestore();
+    app.dispose();
+    root.remove();
+  });
+
   it("renders calculated values from visible-region without standalone calculation", async () => {
     const root = document.createElement("main");
     document.body.append(root);
