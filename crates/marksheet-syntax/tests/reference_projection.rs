@@ -946,43 +946,9 @@ fn line_content_at(source: &[u8], offset: u64) -> ByteSpan {
     }
 }
 
-fn duplicate_version_span(source: &[u8]) -> Option<ByteSpan> {
-    let first_line = line_content_at(source, 0);
-    let mut offset = usize::try_from(first_line.end).ok()?;
-    if source.get(offset) == Some(&b'\r') {
-        offset += 1;
-    }
-    if source.get(offset) == Some(&b'\n') {
-        offset += 1;
-    }
-    while offset < source.len() {
-        let line = line_content_at(source, offset as u64);
-        if source_slice(source, line).starts_with(b"#!marksheet") {
-            return Some(line);
-        }
-        let next = usize::try_from(line.end).ok()?;
-        offset = next
-            + usize::from(source.get(next) == Some(&b'\r'))
-            + usize::from(
-                source.get(next + usize::from(source.get(next) == Some(&b'\r'))) == Some(&b'\n'),
-            );
-        if offset <= next {
-            break;
-        }
-    }
-    None
-}
-
 fn diagnostic_span(source: &[u8], document: &ParsedDocument, index: usize) -> ByteSpan {
     let diagnostic = &document.diagnostics[index];
     let primary = diagnostic.primary.span;
-    if diagnostic.code.as_str() == "MS1001"
-        && diagnostic.message.contains("exactly one version header")
-    {
-        if let Some(span) = duplicate_version_span(source) {
-            return span;
-        }
-    }
     match diagnostic.code.as_str() {
         "MS3101" | "MS3102" => document
             .workbook

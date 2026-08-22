@@ -266,27 +266,19 @@ struct Lowerer<'source, 'diagnostics> {
 
 impl Lowerer<'_, '_> {
     fn validate_header(&mut self, nodes: &[Node]) {
-        let headers: Vec<_> = nodes
-            .iter()
-            .filter_map(|node| match node {
-                Node::Header(line) => Some(*line),
-                Node::Comment(line) if self.slice(line.content) == "#!marksheet 0.1" => Some(*line),
-                _ => None,
-            })
-            .collect();
-        if headers.len() != 1 || headers[0].span.start != 0 {
+        let Some(Node::Header(header)) = nodes.first() else {
             self.diagnostics.push(error(
                 "MS1001",
-                "document must begin with exactly one version header",
-                headers.first().map_or(Span::new(0, 0), |line| line.content),
+                "document must begin with a version header",
+                Span::new(0, 0),
             ));
             return;
-        }
-        if self.slice(headers[0].content) != "#!marksheet 0.1" {
+        };
+        if self.slice(header.content) != "#!marksheet 0.1" {
             self.diagnostics.push(error(
                 "MS1001",
                 "supported version header is exactly #!marksheet 0.1",
-                headers[0].content,
+                header.content,
             ));
         }
     }
@@ -1826,6 +1818,16 @@ mod tests {
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
         *state
+    }
+
+    #[test]
+    fn header_like_comments_after_the_first_line_are_not_version_headers() {
+        let document = crate::parse(
+            b"#!marksheet 0.1\n#!marksheet note\n#!marksheet 0.1\n@sheet main \"Main\"\n",
+        );
+
+        assert!(!document.has_errors(), "{:?}", document.diagnostics);
+        assert_eq!(document.workbook.unwrap().sheets[0].id.as_str(), "main");
     }
 
     #[test]

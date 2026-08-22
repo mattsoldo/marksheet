@@ -3,19 +3,10 @@
     "calculation_complete": true,
     "rendering_complete": true
   },
-  "diagnostics": [
-    {
-      "code": "MS1001",
-      "severity": "error",
-      "span": [
-        16,
-        31
-      ]
-    }
-  ],
+  "diagnostics": [],
   "schema": "marksheet.conformance-projection@1",
   "source": {
-    "byte_length": 51,
+    "byte_length": 68,
     "physical_lines": [
       {
         "content_span": [
@@ -31,27 +22,38 @@
       {
         "content_span": [
           16,
-          31
+          32
         ],
         "ending": "lf",
         "span": [
           16,
-          32
+          33
         ]
       },
       {
         "content_span": [
-          32,
-          50
+          33,
+          48
         ],
         "ending": "lf",
         "span": [
-          32,
-          51
+          33,
+          49
+        ]
+      },
+      {
+        "content_span": [
+          49,
+          67
+        ],
+        "ending": "lf",
+        "span": [
+          49,
+          68
         ]
       }
     ],
-    "sha256": "0f4ae17d55d851e33588b4498def730ff6154a83c178e7e8ebee25bf5d590400"
+    "sha256": "ea5703bb9115763deaafde42a9440208e70e76bf716645553ba24b58ec7612fb"
   },
   "workbook": {
     "book": null,
@@ -69,8 +71,8 @@
         "items": [],
         "label": "Main",
         "span": [
-          32,
-          50
+          49,
+          67
         ]
       }
     ],

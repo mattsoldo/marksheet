@@ -122,12 +122,14 @@ other source uses the bare CSV scanner and lowers to the implicit `sheet1`,
 `"Sheet 1"`, `A1` block defined by the format specification. Filename
 extensions do not participate in this decision.
 
-The extended scanner recognizes the version header, comments, blank lines,
-directives, CSV bodies, and opaque extension bodies. It must understand CSV
-quote state so that an `@end` inside a multiline quoted field is data rather
-than a terminator. The bare scanner applies the same CSV decoding, scalar
-interpretation, diagnostics, source spans, and resource limits to the complete
-input without manufacturing directive spans.
+The extended scanner recognizes the first physical line as the version-header
+position; later column-one `#` lines are comments even when their text begins
+`#!marksheet`. It also recognizes blank lines, directives, CSV bodies, and
+opaque extension bodies. It must understand CSV quote state so that an `@end`
+inside a multiline quoted field is data rather than a terminator. The bare
+scanner applies the same CSV decoding, scalar interpretation, diagnostics,
+source spans, and resource limits to the complete input without manufacturing
+directive spans.
 
 Outer directive arguments are separated only by literal U+0020 SPACE bytes.
 Lowering must preserve whitespace owned by internal grammars, including formula

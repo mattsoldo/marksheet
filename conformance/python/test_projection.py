@@ -518,8 +518,8 @@ class ByteLevelTests(unittest.TestCase):
         extension = projection["workbook"]["extensions"][0]
         self.assertEqual(extension["payload"]["byte_length"], len(b"\tpayload\n"))
 
-    def test_header_like_comment_after_the_version_header_is_not_a_duplicate(self) -> None:
-        data = b'#!marksheet 0.1\n#!marksheet note\n@sheet main "Main"\n@block A1 csv\nRetained\n@end\n'
+    def test_header_like_comments_after_the_version_header_are_not_duplicates(self) -> None:
+        data = b'#!marksheet 0.1\n#!marksheet note\n#!marksheet 0.1\n@sheet main "Main"\n@block A1 csv\nRetained\n@end\n'
         projection = project_bytes(data)
 
         self.assertNotIn("MS1001", codes(projection))

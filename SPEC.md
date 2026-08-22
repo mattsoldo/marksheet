@@ -94,7 +94,9 @@ malformed header, so directive-looking body lines cannot escape as outer
 directives; CSV lexical diagnostics within the recovered body remain required.
 
 - A directive begins with `@` in column one.
-- A comment begins with `#` in column one, except for the version header.
+- A comment begins with `#` in column one. Only the first physical line is
+  interpreted as the version header; later comment text, including
+  `#!marksheet`, has no version-header meaning.
 - A blank line has no semantic meaning.
 - Spaces may be used for indentation only inside opaque extension bodies.
 - Core directive names and identifier syntax are ASCII.
@@ -172,8 +174,11 @@ more sheet sections.
 # Sheet content
 ```
 
-In the extended form, the version header MUST occur exactly once. `@book` MAY occur once and MUST
-precede the first `@sheet`. At least one `@sheet` is REQUIRED.
+In the extended form, the first physical line is the required version-header
+position and MUST contain the supported version header. A later column-one
+comment is not another version header, even when its text begins
+`#!marksheet`. `@book` MAY occur once and MUST precede the first `@sheet`. At
+least one `@sheet` is REQUIRED.
 
 Styles and names are workbook-scoped and MUST precede the first sheet in
 canonical output. `@use` and `@require` are workbook-scoped; `@extension` may

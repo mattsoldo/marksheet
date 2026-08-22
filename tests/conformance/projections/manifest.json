@@ -42,11 +42,6 @@
       "source": "tests/conformance/invalid/duplicate_ids.ms"
     },
     {
-      "id": "tests/conformance/invalid/duplicate_version",
-      "projection": "duplicate_version.json",
-      "source": "tests/conformance/invalid/duplicate_version.ms"
-    },
-    {
       "id": "tests/conformance/invalid/fill_over_nonblank",
       "projection": "fill_over_nonblank.json",
       "source": "tests/conformance/invalid/fill_over_nonblank.ms"
@@ -210,6 +205,11 @@
       "id": "tests/conformance/valid/csv_edge_cases",
       "projection": "csv_edge_cases.json",
       "source": "tests/conformance/valid/csv_edge_cases.ms"
+    },
+    {
+      "id": "tests/conformance/valid/header_like_comments",
+      "projection": "header_like_comments.json",
+      "source": "tests/conformance/valid/header_like_comments.ms"
     },
     {
       "id": "tests/conformance/valid/sparse_blocks",
