@@ -109,7 +109,7 @@ pub fn lossless_bytes(document: &ParsedDocument) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use marksheet_model::{ByteSpan, Coordinate, NameId, NameTarget, SheetId, StyleId};
+    use marksheet_model::{ByteSpan, Coordinate, NameId, NameTarget, SheetId, SheetItem, StyleId};
 
     #[test]
     fn complete_example_lowers_and_is_already_canonical() {
@@ -166,6 +166,53 @@ mod tests {
                 .book_origin,
             None
         );
+    }
+
+    #[test]
+    fn rejected_sheet_boundaries_do_not_leak_prior_semantic_scope() {
+        let source = b"#!marksheet 0.1\n@use recovery@1\n@sheet first \"First\"\n@block A1 csv\nfirst\n@end\n@sheet broken Broken\n@block B1 csv\nignored\n@end\n@extension recovery@1 \"broken\"\npayload\n@end\n@block B1\n@sheet ghost \"Ghost\"\n2023-99-99\n@end\n@extension recovery@1\n@sheet phantom \"Phantom\"\n@end\n@fill B1 =1\n@apply B1 ignored\n@column B width=4\n@row 2 height=4\n@book locale=\"en-US\"\n@style ignored bold=true\n@name ignored = first!A1\n@use ignored@1\n@require required@1\n@sheet first \"Duplicate\"\n@block C1 csv\nignored\n@end\n@extension recovery@1 \"duplicate\"\npayload\n@end\n@sheet first \"Duplicate Again\"\n@sheet final \"Final\"\n@block D1 csv\nfinal\n@end\n@extension recovery@1 \"final\"\npayload\n@end\n";
+        let document = parse(source);
+        assert!(document.has_non_formula_errors());
+
+        let workbook = document.workbook.as_ref().expect("recovered workbook");
+        assert_eq!(
+            workbook
+                .sheets
+                .iter()
+                .map(|sheet| sheet.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "final"],
+        );
+        assert!(matches!(
+            workbook.sheets[0].items.as_slice(),
+            [SheetItem::Block(_)]
+        ));
+        assert!(matches!(
+            workbook.sheets[1].items.as_slice(),
+            [SheetItem::Block(_), SheetItem::Extension(_)]
+        ));
+        assert!(workbook.styles.is_empty());
+        assert!(workbook.names.is_empty());
+        assert_eq!(workbook.extensions.len(), 1);
+        assert!(workbook.extension_instances.is_empty());
+        assert_eq!(document.source_map.sheets().len(), 5);
+        assert_eq!(document.source_map.csv_blocks().len(), 5);
+        assert_eq!(document.source_map.extensions().len(), 4);
+
+        let duplicates = document
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code.as_str() == "MS1301")
+            .collect::<Vec<_>>();
+        assert_eq!(duplicates.len(), 2, "{duplicates:?}");
+        for duplicate in duplicates {
+            assert_eq!(duplicate.related.len(), 1);
+            assert_eq!(
+                span_bytes(source, duplicate.related[0].span.span),
+                b"first",
+                "every rejected duplicate must relate to the accepted declaration",
+            );
+        }
     }
 
     #[test]

@@ -105,6 +105,11 @@ class ExistingCorpusTests(unittest.TestCase):
         self.assertEqual(
             project_bytes((invalid / "unresolved_name.ms").read_bytes())["workbook"]["names"], []
         )
+        sheet_boundary = project_bytes((invalid / "sheet_boundary_recovery.ms").read_bytes())
+        self.assertEqual(
+            [sheet["id"] for sheet in sheet_boundary["workbook"]["sheets"]], ["first", "final"]
+        )
+        self.assertEqual(codes(sheet_boundary).count("MS1102"), 1)
 
 
 class ByteLevelTests(unittest.TestCase):
@@ -145,6 +150,21 @@ class ByteLevelTests(unittest.TestCase):
         extension = projection["workbook"]["extensions"][0]
         self.assertEqual(extension["payload"]["byte_length"], len(b"key=value\n"))
         self.assertIn("MS3103", codes(projection))
+
+    def test_rejected_sheet_unterminated_extension_keeps_scanner_and_header_errors(self) -> None:
+        data = (
+            b'#!marksheet 0.1\n@sheet first "First"\n@sheet broken Broken\n'
+            b'@extension "demo@1" "x"\npayload\n'
+        )
+        projection = project_bytes(data)
+        self.assertEqual(codes(projection), ["MS1101", "MS1101", "MS1201"])
+        self.assertEqual([sheet["id"] for sheet in projection["workbook"]["sheets"]], ["first"])
+
+        valid_header = (
+            b'#!marksheet 0.1\n@sheet first "First"\n@sheet broken Broken\n'
+            b'@extension demo@1 "x"\npayload\n'
+        )
+        self.assertEqual(codes(project_bytes(valid_header)), ["MS1101", "MS1101"])
 
     def test_extension_declaration_uniqueness_and_registry_policy(self) -> None:
         data = (

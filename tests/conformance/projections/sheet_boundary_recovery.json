@@ -1,0 +1,776 @@
+{
+  "completeness": {
+    "calculation_complete": true,
+    "rendering_complete": true
+  },
+  "diagnostics": [
+    {
+      "code": "MS3102",
+      "severity": "warning",
+      "span": [
+        16,
+        31
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        78,
+        98
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        99,
+        112
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        126,
+        156
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        170,
+        179
+      ]
+    },
+    {
+      "code": "MS1102",
+      "severity": "error",
+      "span": [
+        170,
+        179
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        217,
+        238
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        269,
+        280
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        281,
+        298
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        299,
+        316
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        317,
+        332
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        333,
+        353
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        354,
+        378
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        379,
+        403
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        404,
+        418
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        419,
+        438
+      ]
+    },
+    {
+      "code": "MS1301",
+      "severity": "error",
+      "span": [
+        439,
+        463
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        464,
+        477
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        491,
+        524
+      ]
+    }
+  ],
+  "schema": "marksheet.conformance-projection@1",
+  "source": {
+    "byte_length": 658,
+    "physical_lines": [
+      {
+        "content_span": [
+          0,
+          15
+        ],
+        "ending": "lf",
+        "span": [
+          0,
+          16
+        ]
+      },
+      {
+        "content_span": [
+          16,
+          31
+        ],
+        "ending": "lf",
+        "span": [
+          16,
+          32
+        ]
+      },
+      {
+        "content_span": [
+          32,
+          52
+        ],
+        "ending": "lf",
+        "span": [
+          32,
+          53
+        ]
+      },
+      {
+        "content_span": [
+          53,
+          66
+        ],
+        "ending": "lf",
+        "span": [
+          53,
+          67
+        ]
+      },
+      {
+        "content_span": [
+          67,
+          72
+        ],
+        "ending": "lf",
+        "span": [
+          67,
+          73
+        ]
+      },
+      {
+        "content_span": [
+          73,
+          77
+        ],
+        "ending": "lf",
+        "span": [
+          73,
+          78
+        ]
+      },
+      {
+        "content_span": [
+          78,
+          98
+        ],
+        "ending": "lf",
+        "span": [
+          78,
+          99
+        ]
+      },
+      {
+        "content_span": [
+          99,
+          112
+        ],
+        "ending": "lf",
+        "span": [
+          99,
+          113
+        ]
+      },
+      {
+        "content_span": [
+          113,
+          120
+        ],
+        "ending": "lf",
+        "span": [
+          113,
+          121
+        ]
+      },
+      {
+        "content_span": [
+          121,
+          125
+        ],
+        "ending": "lf",
+        "span": [
+          121,
+          126
+        ]
+      },
+      {
+        "content_span": [
+          126,
+          156
+        ],
+        "ending": "lf",
+        "span": [
+          126,
+          157
+        ]
+      },
+      {
+        "content_span": [
+          157,
+          164
+        ],
+        "ending": "lf",
+        "span": [
+          157,
+          165
+        ]
+      },
+      {
+        "content_span": [
+          165,
+          169
+        ],
+        "ending": "lf",
+        "span": [
+          165,
+          170
+        ]
+      },
+      {
+        "content_span": [
+          170,
+          179
+        ],
+        "ending": "lf",
+        "span": [
+          170,
+          180
+        ]
+      },
+      {
+        "content_span": [
+          180,
+          200
+        ],
+        "ending": "lf",
+        "span": [
+          180,
+          201
+        ]
+      },
+      {
+        "content_span": [
+          201,
+          211
+        ],
+        "ending": "lf",
+        "span": [
+          201,
+          212
+        ]
+      },
+      {
+        "content_span": [
+          212,
+          216
+        ],
+        "ending": "lf",
+        "span": [
+          212,
+          217
+        ]
+      },
+      {
+        "content_span": [
+          217,
+          238
+        ],
+        "ending": "lf",
+        "span": [
+          217,
+          239
+        ]
+      },
+      {
+        "content_span": [
+          239,
+          263
+        ],
+        "ending": "lf",
+        "span": [
+          239,
+          264
+        ]
+      },
+      {
+        "content_span": [
+          264,
+          268
+        ],
+        "ending": "lf",
+        "span": [
+          264,
+          269
+        ]
+      },
+      {
+        "content_span": [
+          269,
+          280
+        ],
+        "ending": "lf",
+        "span": [
+          269,
+          281
+        ]
+      },
+      {
+        "content_span": [
+          281,
+          298
+        ],
+        "ending": "lf",
+        "span": [
+          281,
+          299
+        ]
+      },
+      {
+        "content_span": [
+          299,
+          316
+        ],
+        "ending": "lf",
+        "span": [
+          299,
+          317
+        ]
+      },
+      {
+        "content_span": [
+          317,
+          332
+        ],
+        "ending": "lf",
+        "span": [
+          317,
+          333
+        ]
+      },
+      {
+        "content_span": [
+          333,
+          353
+        ],
+        "ending": "lf",
+        "span": [
+          333,
+          354
+        ]
+      },
+      {
+        "content_span": [
+          354,
+          378
+        ],
+        "ending": "lf",
+        "span": [
+          354,
+          379
+        ]
+      },
+      {
+        "content_span": [
+          379,
+          403
+        ],
+        "ending": "lf",
+        "span": [
+          379,
+          404
+        ]
+      },
+      {
+        "content_span": [
+          404,
+          418
+        ],
+        "ending": "lf",
+        "span": [
+          404,
+          419
+        ]
+      },
+      {
+        "content_span": [
+          419,
+          438
+        ],
+        "ending": "lf",
+        "span": [
+          419,
+          439
+        ]
+      },
+      {
+        "content_span": [
+          439,
+          463
+        ],
+        "ending": "lf",
+        "span": [
+          439,
+          464
+        ]
+      },
+      {
+        "content_span": [
+          464,
+          477
+        ],
+        "ending": "lf",
+        "span": [
+          464,
+          478
+        ]
+      },
+      {
+        "content_span": [
+          478,
+          485
+        ],
+        "ending": "lf",
+        "span": [
+          478,
+          486
+        ]
+      },
+      {
+        "content_span": [
+          486,
+          490
+        ],
+        "ending": "lf",
+        "span": [
+          486,
+          491
+        ]
+      },
+      {
+        "content_span": [
+          491,
+          524
+        ],
+        "ending": "lf",
+        "span": [
+          491,
+          525
+        ]
+      },
+      {
+        "content_span": [
+          525,
+          532
+        ],
+        "ending": "lf",
+        "span": [
+          525,
+          533
+        ]
+      },
+      {
+        "content_span": [
+          533,
+          537
+        ],
+        "ending": "lf",
+        "span": [
+          533,
+          538
+        ]
+      },
+      {
+        "content_span": [
+          538,
+          568
+        ],
+        "ending": "lf",
+        "span": [
+          538,
+          569
+        ]
+      },
+      {
+        "content_span": [
+          569,
+          589
+        ],
+        "ending": "lf",
+        "span": [
+          569,
+          590
+        ]
+      },
+      {
+        "content_span": [
+          590,
+          603
+        ],
+        "ending": "lf",
+        "span": [
+          590,
+          604
+        ]
+      },
+      {
+        "content_span": [
+          604,
+          609
+        ],
+        "ending": "lf",
+        "span": [
+          604,
+          610
+        ]
+      },
+      {
+        "content_span": [
+          610,
+          614
+        ],
+        "ending": "lf",
+        "span": [
+          610,
+          615
+        ]
+      },
+      {
+        "content_span": [
+          615,
+          644
+        ],
+        "ending": "lf",
+        "span": [
+          615,
+          645
+        ]
+      },
+      {
+        "content_span": [
+          645,
+          652
+        ],
+        "ending": "lf",
+        "span": [
+          645,
+          653
+        ]
+      },
+      {
+        "content_span": [
+          653,
+          657
+        ],
+        "ending": "lf",
+        "span": [
+          653,
+          658
+        ]
+      }
+    ],
+    "sha256": "ec33578be9b59f94c0f8659e5178a72424c11832cfb06016975b8c4b65424d86"
+  },
+  "workbook": {
+    "book": null,
+    "capabilities": [
+      {
+        "id": "recovery@1",
+        "required": false,
+        "span": [
+          16,
+          31
+        ]
+      }
+    ],
+    "extensions": [
+      {
+        "id": "recovery@1",
+        "name": "final",
+        "payload": {
+          "byte_length": 8,
+          "sha256": "d4e4877bac978b7952f0d544fc52ebff5411d351d129f1f056fa43f11da9af2b",
+          "span": [
+            645,
+            653
+          ]
+        },
+        "scope": "final",
+        "span": [
+          615,
+          644
+        ]
+      }
+    ],
+    "names": [],
+    "settings": {
+      "formula_profile": "portable-a1@1",
+      "locale": "en-US",
+      "timezone": "UTC"
+    },
+    "sheets": [
+      {
+        "id": "first",
+        "items": [
+          {
+            "anchor": {
+              "column": 1,
+              "row": 1
+            },
+            "body_span": [
+              67,
+              73
+            ],
+            "kind": "block",
+            "rows": [
+              [
+                {
+                  "source": {
+                    "raw": "first",
+                    "span": [
+                      67,
+                      72
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "first"
+                  }
+                }
+              ]
+            ],
+            "span": [
+              53,
+              66
+            ]
+          }
+        ],
+        "label": "First",
+        "span": [
+          32,
+          52
+        ]
+      },
+      {
+        "id": "final",
+        "items": [
+          {
+            "anchor": {
+              "column": 4,
+              "row": 1
+            },
+            "body_span": [
+              604,
+              610
+            ],
+            "kind": "block",
+            "rows": [
+              [
+                {
+                  "source": {
+                    "raw": "final",
+                    "span": [
+                      604,
+                      609
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "final"
+                  }
+                }
+              ]
+            ],
+            "span": [
+              590,
+              603
+            ]
+          }
+        ],
+        "label": "Final",
+        "span": [
+          569,
+          589
+        ]
+      }
+    ],
+    "styles": []
+  }
+}

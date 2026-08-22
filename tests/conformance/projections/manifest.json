@@ -152,6 +152,11 @@
       "source": "tests/conformance/invalid/reserved_boolean_name.ms"
     },
     {
+      "id": "tests/conformance/invalid/sheet_boundary_recovery",
+      "projection": "sheet_boundary_recovery.json",
+      "source": "tests/conformance/invalid/sheet_boundary_recovery.ms"
+    },
+    {
       "id": "tests/conformance/invalid/unresolved_name",
       "projection": "unresolved_name.json",
       "source": "tests/conformance/invalid/unresolved_name.ms"

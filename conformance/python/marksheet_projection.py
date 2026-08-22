@@ -254,6 +254,11 @@ class MarksheetProjection:
         self._extensions: list[dict[str, Any]] = []
         self._seen_book = False
         self._current_sheet: dict[str, Any] | None = None
+        # A recognized `@sheet` is a section boundary even when its arguments
+        # cannot form a semantic sheet.  Keep that syntactic fact separately
+        # so recovery cannot attach later content to the preceding sheet or
+        # reinterpret it as workbook scope.
+        self._saw_sheet_boundary = False
         self._duplicate_declaration_reported = False
 
     def diagnostic(self, code: str, line: PhysicalLine, severity: str = "error", end: int | None = None) -> None:
@@ -497,7 +502,7 @@ class MarksheetProjection:
 
     def _parse_directive(self, directive: str, remainder: str, line: PhysicalLine) -> None:
         if directive == "book":
-            if self._current_sheet is not None or self._seen_book:
+            if self._saw_sheet_boundary or self._seen_book:
                 self.diagnostic("MS1101", line)
                 return
             properties = self._properties(
@@ -518,6 +523,8 @@ class MarksheetProjection:
             )
             return
         if directive == "sheet":
+            self._current_sheet = None
+            self._saw_sheet_boundary = True
             tokens = self._tokens(remainder, line)
             if tokens is None or len(tokens) != 2:
                 self.diagnostic("MS1101", line)
@@ -526,6 +533,9 @@ class MarksheetProjection:
             # JSON string.
             if tokens[0].quoted or not IDENTIFIER.fullmatch(tokens[0].text):
                 self.diagnostic("MS1201", line)
+                return
+            if not tokens[1].quoted:
+                self.diagnostic("MS1101", line)
                 return
             identifier = tokens[0].text
             if identifier in self._sheet_ids:
@@ -537,7 +547,7 @@ class MarksheetProjection:
             self._current_sheet = sheet
             return
         if directive == "style":
-            if self._current_sheet is not None:
+            if self._saw_sheet_boundary:
                 self.diagnostic("MS1101", line)
                 return
             split = remainder.split(None, 1)
@@ -559,7 +569,7 @@ class MarksheetProjection:
             self.workbook["styles"].append({"id": identifier, "properties": props, "span": span_of_line(line)})
             return
         if directive == "name":
-            if self._current_sheet is not None:
+            if self._saw_sheet_boundary:
                 self.diagnostic("MS1101", line)
                 return
             match = re.fullmatch(r"([a-z][a-z0-9_]*)[ \t]+=[ \t]*(\S+)", remainder)
@@ -577,7 +587,7 @@ class MarksheetProjection:
             self.workbook["names"].append(self._name_ids[identifier])
             return
         if directive in {"use", "require"}:
-            if self._current_sheet is not None:
+            if self._saw_sheet_boundary:
                 self.diagnostic("MS1101", line)
                 return
             tokens = self._tokens(remainder, line)
@@ -759,6 +769,32 @@ class MarksheetProjection:
 
     def _parse_csv_item(self, directive: str, remainder: str, line_index: int) -> int:
         line = self.lines[line_index]
+        if self._current_sheet is None and self._saw_sheet_boundary:
+            # The Rust scanner owns CSV body recovery once it recognizes the
+            # outer directive.  Match that boundary before looking at the
+            # malformed header so data cannot become a later directive, while
+            # still retaining structural CSV diagnostics from the scanner.
+            end_index, payload_start, payload_end = self._find_csv_end(line_index + 1)
+            self.diagnostic("MS1101", line)
+            diagnostics_start = len(self.diagnostics.items)
+            self._parse_csv(payload_start, payload_end, line, structural_only=True)
+            # The reference projection maps CSV lexical faults to their outer
+            # directive line.  Multiple bad bytes can therefore normalize to
+            # the same public diagnostic, which the reference contract emits
+            # once without broadly deduplicating unrelated diagnostics.
+            seen_csv_diagnostics: set[tuple[str, str, int, int]] = set()
+            retained_csv_diagnostics: list[Diagnostic] = []
+            for diagnostic in self.diagnostics.items[diagnostics_start:]:
+                key = (diagnostic.code, diagnostic.severity, diagnostic.start, diagnostic.end)
+                if key in seen_csv_diagnostics:
+                    continue
+                seen_csv_diagnostics.add(key)
+                retained_csv_diagnostics.append(diagnostic)
+            self.diagnostics.items[diagnostics_start:] = retained_csv_diagnostics
+            if end_index is None:
+                self.diagnostic("MS1102", line)
+                return len(self.lines)
+            return end_index + 1
         tokens = self._tokens(remainder, line)
         expected = 2 if directive == "block" else 3
         if tokens is None or len(tokens) != expected:
@@ -776,7 +812,8 @@ class MarksheetProjection:
             return line_index + 1
         if self._current_sheet is None:
             self.diagnostic("MS1101", line)
-            return line_index + 1
+            end_index, _, _ = self._find_csv_end(line_index + 1)
+            return len(self.lines) if end_index is None else end_index + 1
         anchor_token = tokens[-2]
         if anchor_token.quoted:
             self.diagnostic("MS1202", line)
@@ -872,7 +909,9 @@ class MarksheetProjection:
             index += 1
         return in_quotes
 
-    def _parse_csv(self, start: int, end: int, directive_line: PhysicalLine) -> list[list[dict[str, Any]]] | None:
+    def _parse_csv(
+        self, start: int, end: int, directive_line: PhysicalLine, *, structural_only: bool = False
+    ) -> list[list[dict[str, Any]]] | None:
         data = self.data[start:end]
         rows: list[list[dict[str, Any]]] = []
         row: list[dict[str, Any]] = []
@@ -891,7 +930,11 @@ class MarksheetProjection:
             except UnicodeDecodeError:
                 text = ""
                 self.diagnostic("MS1001", directive_line)
-            value = self._scalar(text, start + field_start, start + field_end)
+            value = (
+                {"kind": "text", "value": text}
+                if structural_only
+                else self._scalar(text, start + field_start, start + field_end)
+            )
             row.append({"source": {"span": [start + field_start, start + field_end], "raw": data[field_start:field_end].decode("utf-8", "replace")}, "value": value})
             cell_count += 1
             decoded = bytearray()
@@ -1041,23 +1084,37 @@ class MarksheetProjection:
 
     def _parse_extension(self, remainder: str, line_index: int) -> int:
         line = self.lines[line_index]
-        tokens = self._tokens(remainder, line)
-        if tokens is None or len(tokens) != 2:
-            self.diagnostic("MS1101", line)
-            return line_index + 1
-        # `@extension <capability> "<name>"` spells the capability bare.
-        if tokens[0].quoted:
-            self.diagnostic("MS1201", line)
-            return line_index + 1
-        if not valid_extension_id(tokens[0].text):
-            self.diagnostic("MS1101", line)
-            return line_index + 1
+        out_of_scope = self._current_sheet is None and self._saw_sheet_boundary
         end_index = line_index + 1
         while end_index < len(self.lines) and self.data[self.lines[end_index].start:self.lines[end_index].content_end] != b"@end":
             end_index += 1
-        if end_index == len(self.lines):
+        recovery_end = end_index + 1 if end_index < len(self.lines) else len(self.lines)
+        missing_terminator = end_index == len(self.lines)
+        if missing_terminator:
+            # The outer scanner has already consumed the opaque body even when
+            # its header is invalid, so retain its missing-terminator error
+            # before semantic header validation decides its own diagnostic.
             self.diagnostic("MS1101", line)
-            return end_index
+        tokens = self._tokens(remainder, line)
+        if tokens is None or len(tokens) != 2:
+            self.diagnostic("MS1101", line)
+            return recovery_end
+        # `@extension <capability> "<name>"` spells the capability bare.
+        if tokens[0].quoted:
+            self.diagnostic("MS1201", line)
+            return recovery_end
+        if not valid_extension_id(tokens[0].text):
+            self.diagnostic("MS1101", line)
+            return recovery_end
+        if not tokens[1].quoted:
+            self.diagnostic("MS1101", line)
+            return recovery_end
+        if out_of_scope:
+            if not missing_terminator:
+                self.diagnostic("MS1101", line)
+            return recovery_end
+        if missing_terminator:
+            return recovery_end
         payload_start = self.lines[line_index + 1].start if line_index + 1 < end_index else self.lines[end_index].start
         payload_end = self.lines[end_index].start
         payload = self.data[payload_start:payload_end]

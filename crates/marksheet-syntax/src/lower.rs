@@ -36,6 +36,7 @@ pub(crate) fn lower(
         current_sheet: None,
         diagnostics: Vec::new(),
         book_span: None,
+        saw_sheet_boundary: false,
         sheet_ids: HashMap::new(),
         style_ids: HashMap::new(),
         value_ids: HashMap::new(),
@@ -72,6 +73,11 @@ struct Lowerer<'a> {
     current_sheet: Option<Sheet>,
     diagnostics: Vec<Diagnostic>,
     book_span: Option<Span>,
+    /// Tracks the syntactic start of a sheet section independently from
+    /// whether that declaration lowered successfully.  A rejected `@sheet`
+    /// still ends the preceding section, so later source cannot leak into the
+    /// prior sheet or be reinterpreted as workbook-scoped declarations.
+    saw_sheet_boundary: bool,
     sheet_ids: HashMap<String, Span>,
     style_ids: HashMap<String, Span>,
     /// Shared namespace for names and tables.
@@ -120,7 +126,18 @@ impl Lowerer<'_> {
     }
 
     fn lower_directive(&mut self, directive: &Directive) {
-        match self.slice(directive.name) {
+        let name = self.slice(directive.name).to_owned();
+        if self.current_sheet.is_none()
+            && self.saw_sheet_boundary
+            && matches!(name.as_str(), "fill" | "apply" | "column" | "row")
+        {
+            self.invalid(
+                directive.line.content,
+                "directive is only valid inside a sheet",
+            );
+            return;
+        }
+        match name.as_str() {
             "book" => self.lower_book(directive),
             "style" => self.lower_style(directive),
             "name" => self.lower_name(directive),
@@ -137,7 +154,7 @@ impl Lowerer<'_> {
     }
 
     fn lower_book(&mut self, directive: &Directive) {
-        if self.current_sheet.is_some() || !self.workbook.sheets.is_empty() {
+        if self.saw_sheet_boundary {
             self.invalid(directive.line.content, "@book must precede every @sheet");
             return;
         }
@@ -172,6 +189,13 @@ impl Lowerer<'_> {
     }
 
     fn lower_sheet(&mut self, directive: &Directive) {
+        // A recognized sheet directive is a hard section boundary even when
+        // its semantic declaration is invalid.  The CST remains responsible
+        // for preserving and locating the malformed declaration; lowering
+        // must only ensure that following content cannot attach to the prior
+        // recovered sheet.
+        self.finish_sheet();
+        self.saw_sheet_boundary = true;
         let Some(tokens) = self.exact_tokens(directive.arguments, 2) else {
             return;
         };
@@ -192,11 +216,11 @@ impl Lowerer<'_> {
             self.invalid(tokens[1].span, "sheet label must be a JSON string");
             return;
         }
-        if let Some(first) = self.sheet_ids.insert(id.to_string(), tokens[0].span) {
+        if let Some(first) = self.sheet_ids.get(id.as_str()).copied() {
             self.duplicate(tokens[0].span, first, "duplicate sheet identifier");
             return;
         }
-        self.finish_sheet();
+        self.sheet_ids.insert(id.to_string(), tokens[0].span);
         self.current_sheet = Some(Sheet {
             id,
             label: tokens[1].text.clone(),
@@ -215,6 +239,13 @@ impl Lowerer<'_> {
     // diagnostics and prevents partial semantic items from escaping.
     #[allow(clippy::too_many_lines)]
     fn lower_csv_block(&mut self, csv: &CsvBlock) {
+        if self.current_sheet.is_none() && self.saw_sheet_boundary {
+            self.invalid(
+                csv.directive.line.content,
+                "blocks and tables are sheet-scoped",
+            );
+            return;
+        }
         let expected = if csv.kind == CsvKind::Block { 2 } else { 3 };
         let Some(tokens) = self.exact_tokens(csv.directive.arguments, expected) else {
             self.validate_csv_formulas(csv, None);
@@ -432,7 +463,7 @@ impl Lowerer<'_> {
     }
 
     fn lower_style(&mut self, directive: &Directive) {
-        if self.current_sheet.is_some() || !self.workbook.sheets.is_empty() {
+        if self.saw_sheet_boundary {
             self.invalid(directive.line.content, "@style must precede every @sheet");
             return;
         }
@@ -500,7 +531,7 @@ impl Lowerer<'_> {
     }
 
     fn lower_name(&mut self, directive: &Directive) {
-        if self.current_sheet.is_some() || !self.workbook.sheets.is_empty() {
+        if self.saw_sheet_boundary {
             self.invalid(directive.line.content, "@name must precede every @sheet");
             return;
         }
@@ -597,7 +628,7 @@ impl Lowerer<'_> {
     }
 
     fn lower_extension_declaration(&mut self, directive: &Directive, required: bool) {
-        if self.current_sheet.is_some() || !self.workbook.sheets.is_empty() {
+        if self.saw_sheet_boundary {
             self.invalid(
                 directive.line.content,
                 "extension declarations must precede sheets",
@@ -689,6 +720,13 @@ impl Lowerer<'_> {
             self.invalid(
                 tokens[1].span,
                 "extension instance name must be a JSON string",
+            );
+            return;
+        }
+        if self.current_sheet.is_none() && self.saw_sheet_boundary {
+            self.invalid(
+                extension.directive.line.content,
+                "extension instances after @sheet require a valid sheet declaration",
             );
             return;
         }
