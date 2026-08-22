@@ -1,0 +1,183 @@
+{
+  "completeness": {
+    "calculation_complete": true,
+    "rendering_complete": true
+  },
+  "diagnostics": [
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        35,
+        47
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        48,
+        53
+      ]
+    },
+    {
+      "code": "MS1101",
+      "severity": "error",
+      "span": [
+        54,
+        58
+      ]
+    }
+  ],
+  "schema": "marksheet.conformance-projection@1",
+  "source": {
+    "byte_length": 85,
+    "physical_lines": [
+      {
+        "content_span": [
+          0,
+          15
+        ],
+        "ending": "lf",
+        "span": [
+          0,
+          16
+        ]
+      },
+      {
+        "content_span": [
+          16,
+          34
+        ],
+        "ending": "lf",
+        "span": [
+          16,
+          35
+        ]
+      },
+      {
+        "content_span": [
+          35,
+          47
+        ],
+        "ending": "lf",
+        "span": [
+          35,
+          48
+        ]
+      },
+      {
+        "content_span": [
+          48,
+          53
+        ],
+        "ending": "lf",
+        "span": [
+          48,
+          54
+        ]
+      },
+      {
+        "content_span": [
+          54,
+          58
+        ],
+        "ending": "lf",
+        "span": [
+          54,
+          59
+        ]
+      },
+      {
+        "content_span": [
+          59,
+          72
+        ],
+        "ending": "lf",
+        "span": [
+          59,
+          73
+        ]
+      },
+      {
+        "content_span": [
+          73,
+          79
+        ],
+        "ending": "lf",
+        "span": [
+          73,
+          80
+        ]
+      },
+      {
+        "content_span": [
+          80,
+          84
+        ],
+        "ending": "lf",
+        "span": [
+          80,
+          85
+        ]
+      }
+    ],
+    "sha256": "c27c74588695370f952cbc833a11a8b8d881a304d7effd27e725c88e4b8b6bf0"
+  },
+  "workbook": {
+    "book": null,
+    "capabilities": [],
+    "extensions": [],
+    "names": [],
+    "settings": {
+      "formula_profile": "portable-a1@1",
+      "locale": "en-US",
+      "timezone": "UTC"
+    },
+    "sheets": [
+      {
+        "id": "main",
+        "items": [
+          {
+            "anchor": {
+              "column": 2,
+              "row": 2
+            },
+            "body_span": [
+              73,
+              80
+            ],
+            "kind": "block",
+            "rows": [
+              [
+                {
+                  "source": {
+                    "raw": "second",
+                    "span": [
+                      73,
+                      79
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "second"
+                  }
+                }
+              ]
+            ],
+            "span": [
+              59,
+              72
+            ]
+          }
+        ],
+        "label": "Main",
+        "span": [
+          16,
+          34
+        ]
+      }
+    ],
+    "styles": []
+  }
+}

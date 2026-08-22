@@ -196,7 +196,10 @@ fn physical_line(source: &[u8], start: usize) -> Line {
 
 fn split_directive(line: Line, source: &[u8]) -> Directive {
     let mut cursor = line.content.start + 1;
-    while cursor < line.content.end && source[cursor].is_ascii_lowercase() {
+    // The directive name occupies the entire non-separator run.  Stopping at
+    // the end of a lowercase prefix would misclassify `@blockA1` as `@block`
+    // and let malformed input consume the following CSV body.
+    while cursor < line.content.end && !source[cursor].is_ascii_whitespace() {
         cursor += 1;
     }
     let name = Span::new(line.content.start + 1, cursor);
@@ -506,6 +509,57 @@ mod tests {
             spans
                 .windows(2)
                 .all(|window| window[0].end == window[1].start)
+        );
+    }
+
+    #[test]
+    fn directive_name_requires_a_separator_before_its_arguments() {
+        let source = b"#!marksheet 0.1\n@blockA1 csv\nvalue\n@end\n@fillA1 =1\n@applyA1 style\n@columnA width=1\n@row1 height=1\n";
+        let result = scan(source);
+        let directives = result
+            .cst
+            .nodes
+            .iter()
+            .filter_map(|node| match node {
+                Node::Directive(directive) => Some(directive),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            directives
+                .iter()
+                .map(|directive| &source[directive.name.range()])
+                .collect::<Vec<_>>(),
+            [
+                b"blockA1".as_slice(),
+                b"end".as_slice(),
+                b"fillA1".as_slice(),
+                b"applyA1".as_slice(),
+                b"columnA".as_slice(),
+                b"row1".as_slice(),
+            ]
+        );
+        assert_eq!(
+            &source[directives[0].arguments.range()],
+            b"csv",
+            "the argument span must begin after the separating space"
+        );
+        assert!(
+            result
+                .cst
+                .nodes
+                .iter()
+                .all(|node| !matches!(node, Node::CsvBlock(_))),
+            "a malformed @block-prefixed directive must not consume recovery lines as CSV"
+        );
+        assert!(
+            result
+                .cst
+                .nodes
+                .iter()
+                .any(|node| matches!(node, Node::Recovery(line) if &source[line.content.range()] == b"value")),
+            "the malformed block body remains an ordinary recoverable line"
         );
     }
 }

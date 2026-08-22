@@ -27,6 +27,11 @@
       "source": "tests/conformance/invalid/bad_property.ms"
     },
     {
+      "id": "tests/conformance/invalid/directive_name_suffix",
+      "projection": "directive_name_suffix.json",
+      "source": "tests/conformance/invalid/directive_name_suffix.ms"
+    },
+    {
       "id": "tests/conformance/invalid/duplicate_ids",
       "projection": "duplicate_ids.json",
       "source": "tests/conformance/invalid/duplicate_ids.ms"
