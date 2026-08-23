@@ -37,6 +37,11 @@ test("requires two rectangular rows and does not steal CSV or prose", () => {
   );
   assert.equal(markdown.render("a│b\nc│d\n"), "<p>a│b\nc│d</p>\n");
   assert.equal(markdown.render("A │ B\nonly-one\n"), "<p>A │ B\nonly-one</p>\n");
+  assert.match(markdown.render("<div │ B\n1 │ 2\n"), /marksheet-visual-grid/);
+  assert.doesNotMatch(
+    new MarkdownIt({ html: true }).use(marksheetVisualGrid).render("<div │ B\n1 │ 2\n"),
+    /marksheet-visual-grid/,
+  );
 });
 
 test("honors heading, list, and blockquote boundaries and nested containers", () => {

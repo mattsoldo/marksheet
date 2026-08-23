@@ -30,9 +30,9 @@ function encodedLineBytes(state, line, source) {
   return bytes;
 }
 
-function markdownBlockStart(source) {
+function markdownBlockStart(source, htmlEnabled) {
   return /^(?: {0,3}(?:>|#{1,6}(?:[ \t]|$)|(?:[*+-]|\d{1,9}[.)])(?:[ \t]|$)|`{3,}|~{3,})|(?: {4}|\t))/.test(source)
-    || htmlBlockStart.test(source);
+    || (htmlEnabled && htmlBlockStart.test(source));
 }
 
 function visualGridRule(options) {
@@ -44,13 +44,16 @@ function visualGridRule(options) {
       state.eMarks[line],
     );
     const firstSource = rowSource(startLine);
-    if (markdownBlockStart(firstSource) || firstCsvRecordHasComma(firstSource)) return false;
+    const htmlEnabled = state.md.options.html;
+    if (markdownBlockStart(firstSource, htmlEnabled) || firstCsvRecordHasComma(firstSource)) {
+      return false;
+    }
     if (
       (state.parentType === "root" || state.parentType === "paragraph")
       && startLine > 0
       && !state.isEmpty(startLine - 1)
       && state.sCount[startLine - 1] >= state.blkIndent
-      && !markdownBlockStart(rowSource(startLine - 1))
+      && !markdownBlockStart(rowSource(startLine - 1), htmlEnabled)
       && hasVisualGridDelimiter(rowSource(startLine - 1))
     ) return false;
     const first = parseVisualGridRow(firstSource, options);
@@ -65,7 +68,7 @@ function visualGridRule(options) {
       if (state.isEmpty(nextLine)) break;
       if (state.sCount[nextLine] - state.blkIndent >= 4) break;
       const source = rowSource(nextLine);
-      if (markdownBlockStart(source)) break;
+      if (markdownBlockStart(source, htmlEnabled)) break;
       const row = parseVisualGridRow(source, options);
       if (!row) {
         if (hasVisualGridDelimiter(source)) return false;
