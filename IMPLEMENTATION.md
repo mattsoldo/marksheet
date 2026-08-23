@@ -901,6 +901,14 @@ of worksheet table relationships translates a bare XLSX table display name to
 the table's typed `[#Data]` reference, preventing it from being mistaken for a
 same-spelled generated name.
 
+A table-relationship preflight also admits the complete table topology before
+formula translation or table materialization: every worksheet `tablePart` ID
+and every resolved table target is unique, and the full OOXML table rectangles
+(including totals rows) are pairwise disjoint on their worksheet. A duplicate
+or overlap is an invalid-package error at the relevant worksheet relationship
+or table part rather than a lossy conversion or an IR that later fails
+footprint validation.
+
 A representable fully absolute local cell, fully absolute finite range, or
 table-column target becomes an ordinary Marksheet `Name`, with one
 `named_ranges` approximation disclosing the scope widening. An unqualified

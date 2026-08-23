@@ -121,6 +121,10 @@ struct SharedFormulaMaster {
 #[derive(Clone, Debug)]
 struct ImportedTable {
     display_name: String,
+    /// Complete OOXML `table@ref`, including any totals rows. This remains
+    /// separate from `range` because table topology is an OOXML package
+    /// invariant, even where totals rows do not materialize in Marksheet.
+    source_range: Range,
     /// Header and data rows only. OOXML includes any totals rows in
     /// `table@ref`, while a Marksheet table has no totals-row region.
     range: Range,
@@ -130,6 +134,13 @@ struct ImportedTable {
     headers: Vec<String>,
     calculated: BTreeMap<String, String>,
     omitted_features: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug)]
+struct TableTopologyEntry {
+    range: Range,
+    part: String,
+    display_name: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -401,6 +412,10 @@ fn import_xlsx_inner(
     let mut bare_table_names = BTreeMap::<String, TableId>::new();
     let mut preflight_table_ids = BTreeMap::<String, TableId>::new();
     let mut preflight_table_count = 0_usize;
+    // A table part belongs to one worksheet. Keep the resolved package part
+    // spelling so relationship-target aliases cannot materialize the same
+    // table more than once under different relationship IDs.
+    let mut table_target_sources = BTreeMap::<String, (String, String)>::new();
     for source_sheet in &workbook_info.sheets {
         let relationship = relationship_map
             .get(source_sheet.relationship.as_str())
@@ -424,15 +439,32 @@ fn import_xlsx_inner(
             .iter()
             .map(|relationship| (relationship.id.as_str(), relationship))
             .collect();
+        let mut topology = Vec::with_capacity(table_relationships.len());
         for relationship_id in table_relationships {
             let relationship = sheet_relationship_map
                 .get(relationship_id.as_str())
-                .ok_or_else(|| invalid(sheet_part, "table relationship is unresolved"))?;
+                .ok_or_else(|| {
+                    invalid(sheet_part, "table relationship is unresolved")
+                        .at(xlsx_location(sheet_part, Some(&relationship_id)))
+                })?;
             if !relationship.kind.ends_with("/table") {
-                return Err(invalid(
-                    sheet_part,
-                    "tablePart relationship does not target a table",
-                ));
+                return Err(
+                    invalid(sheet_part, "tablePart relationship does not target a table")
+                        .at(xlsx_location(sheet_part, Some(&relationship_id))),
+                );
+            }
+            if let Some((first_sheet, first_relationship)) = table_target_sources.insert(
+                relationship.target.clone(),
+                (sheet_part.to_owned(), relationship_id.clone()),
+            ) {
+                return Err(ConvertError::new(
+                    ConvertErrorCode::InvalidPackage,
+                    format!(
+                        "tablePart relationship {relationship_id:?} resolves to table target {:?}, which is already used by relationship {first_relationship:?} on worksheet {first_sheet:?}",
+                        relationship.target
+                    ),
+                )
+                .at(xlsx_location(&rels_part, Some(&relationship_id))));
             }
             preflight_table_count = preflight_table_count
                 .checked_add(1)
@@ -448,17 +480,25 @@ fn import_xlsx_inner(
                 &relationship.target,
                 limits,
             )?;
+            topology.push(TableTopologyEntry {
+                range: table.source_range,
+                part: relationship.target.clone(),
+                display_name: table.display_name,
+            });
+        }
+        reject_overlapping_table_ranges(&topology)?;
+        for table in topology {
             let folded_table_name = table.display_name.to_lowercase();
             if !raw_table_display_names.insert(folded_table_name.clone()) {
                 return Err(invalid(
-                    &relationship.target,
+                    &table.part,
                     "duplicate case-insensitive table display name",
                 ));
             }
             let table_id =
                 unique_identifier::<TableId>(&table.display_name, "xlsx_table", &mut table_ids)?;
             bare_table_names.insert(folded_table_name, table_id.clone());
-            preflight_table_ids.insert(relationship.target.clone(), table_id);
+            preflight_table_ids.insert(table.part, table_id);
         }
     }
 
@@ -2607,6 +2647,7 @@ fn worksheet_table_relationships(
     validate_consumed_part_namespaces(bytes, part)?;
     let mut reader = Reader::from_reader(bytes);
     let mut relationships = Vec::new();
+    let mut seen = BTreeSet::new();
     loop {
         match reader.read_event() {
             Ok(Event::Start(element) | Event::Empty(element))
@@ -2618,7 +2659,12 @@ fn worksheet_table_relationships(
                         "workbook table count exceeds the configured limit",
                     ));
                 }
-                relationships.push(required_attribute(&reader, &element, b"id", part)?);
+                let relationship = required_attribute(&reader, &element, b"id", part)?;
+                if !seen.insert(relationship.clone()) {
+                    return Err(invalid(part, "duplicate tablePart relationship identifier")
+                        .at(xlsx_location(part, Some(&relationship))));
+                }
+                relationships.push(relationship);
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
@@ -2628,6 +2674,66 @@ fn worksheet_table_relationships(
         }
     }
     Ok(relationships)
+}
+
+/// Rejects intersecting OOXML table rectangles before their cells or formulas
+/// are materialized. A sweep over row starts keeps only tables whose row span
+/// reaches the next candidate; accepted active column spans are disjoint, so
+/// their predecessor is sufficient to find an overlap in logarithmic time.
+fn reject_overlapping_table_ranges(tables: &[TableTopologyEntry]) -> Result<(), ConvertError> {
+    let mut ordered: Vec<_> = (0..tables.len()).collect();
+    ordered.sort_unstable_by_key(|&index| {
+        let range = tables[index].range;
+        (
+            range.start.row,
+            range.start.column,
+            range.end.row,
+            range.end.column,
+        )
+    });
+    let mut active_by_column = BTreeMap::<u64, usize>::new();
+    let mut expiring_columns = BTreeMap::<u64, Vec<u64>>::new();
+
+    for index in ordered {
+        let table = &tables[index];
+        let expired_rows: Vec<_> = expiring_columns
+            .range(..table.range.start.row)
+            .map(|(&row, _)| row)
+            .collect();
+        for row in expired_rows {
+            for column in expiring_columns
+                .remove(&row)
+                .expect("expired table topology row was retained")
+            {
+                active_by_column.remove(&column);
+            }
+        }
+
+        if let Some((_, &previous_index)) = active_by_column
+            .range(..=table.range.end.column)
+            .next_back()
+        {
+            let previous = &tables[previous_index];
+            if previous.range.end.column >= table.range.start.column {
+                return Err(ConvertError::new(
+                    ConvertErrorCode::InvalidPackage,
+                    format!(
+                        "table {:?} range {} overlaps table {:?} range {}",
+                        table.display_name, table.range, previous.display_name, previous.range
+                    ),
+                )
+                .at(xlsx_location(&table.part, Some(&table.display_name))));
+            }
+        }
+
+        let replaced = active_by_column.insert(table.range.start.column, index);
+        debug_assert!(replaced.is_none(), "overlapping table ranges were admitted");
+        expiring_columns
+            .entry(table.range.end.row)
+            .or_default()
+            .push(table.range.start.column);
+    }
+    Ok(())
 }
 
 fn parse_worksheet(
@@ -4074,6 +4180,7 @@ fn parse_table(
     }
     Ok(ImportedTable {
         display_name: display_name.ok_or_else(|| invalid(part, "table name is missing"))?,
+        source_range,
         range,
         header_row_count,
         totals_row_count,
@@ -7314,6 +7421,64 @@ mod tests {
         rewrite_package(&exported.value, &[("xl/tables/table1.xml", &table)], &[])
     }
 
+    fn non_overlapping_tables_workbook() -> Workbook {
+        let table = |id: &str, anchor: &str, left: &str, right: &str| Table {
+            id: TableId::parse(id).unwrap(),
+            block: Block::new(
+                Coordinate::parse(anchor).unwrap(),
+                vec![
+                    vec![
+                        Cell::new(Value::Text(left.to_owned())),
+                        Cell::new(Value::Text(right.to_owned())),
+                    ],
+                    vec![Cell::new(Value::Number(1.0)), Cell::new(Value::Number(2.0))],
+                ],
+            )
+            .unwrap(),
+            origin: None,
+        };
+        Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "data".to_owned(),
+                items: vec![
+                    SheetItem::Table(table("sales", "A1", "Item", "Amount")),
+                    SheetItem::Table(table("costs", "D1", "Kind", "Cost")),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        }
+    }
+
+    fn tables_on_two_sheets_workbook() -> Workbook {
+        let table = |id: &str, header: &str| Table {
+            id: TableId::parse(id).unwrap(),
+            block: Block::new(
+                Coordinate::parse("A1").unwrap(),
+                vec![
+                    vec![Cell::new(Value::Text(header.to_owned()))],
+                    vec![Cell::new(Value::Number(1.0))],
+                ],
+            )
+            .unwrap(),
+            origin: None,
+        };
+        let sheet = |id: &str, label: &str, table: Table| Sheet {
+            id: SheetId::parse(id).unwrap(),
+            label: label.to_owned(),
+            items: vec![SheetItem::Table(table)],
+            origin: None,
+        };
+        Workbook {
+            sheets: vec![
+                sheet("one", "one", table("sales", "Sales")),
+                sheet("two", "two", table("costs", "Costs")),
+            ],
+            ..Workbook::default()
+        }
+    }
+
     fn aligned_workbook() -> Workbook {
         let style_id = StyleId::parse("aligned").unwrap();
         Workbook {
@@ -8381,6 +8546,222 @@ mod tests {
                 .outcomes()
                 .iter()
                 .any(|outcome| outcome.feature == "table_totals")
+        );
+    }
+
+    #[test]
+    fn package_table_topology_accepts_nonoverlapping_and_totals_tables() {
+        let exported = export_xlsx(
+            &non_overlapping_tables_workbook(),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        let imported = import_xlsx(&exported.value, ConversionLimits::default()).unwrap();
+        assert!(
+            imported.report.is_lossless(),
+            "{:?}",
+            imported.report.outcomes()
+        );
+        assert_eq!(
+            imported.value.sheets[0]
+                .items
+                .iter()
+                .filter(|item| matches!(item, SheetItem::Table(_)))
+                .count(),
+            2
+        );
+
+        let totals = import_xlsx(&totals_row_package(), ConversionLimits::default()).unwrap();
+        assert!(
+            totals.value.sheets[0]
+                .items
+                .iter()
+                .any(|item| matches!(item, SheetItem::Table(_)))
+        );
+    }
+
+    #[test]
+    fn package_table_topology_rejects_overlapping_table_refs_before_materialization() {
+        let exported = export_xlsx(
+            &non_overlapping_tables_workbook(),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        let second_table = package_text(&exported.value, "xl/tables/table2.xml");
+        let overlapping = second_table.replacen("ref=\"A1:B2\"", "ref=\"C1:D2\"", 1);
+        assert_ne!(
+            overlapping, second_table,
+            "table overlap fixture was not applied"
+        );
+        let package = rewrite_package(
+            &exported.value,
+            &[("xl/tables/table2.xml", &overlapping)],
+            &[],
+        );
+
+        let error = import_xlsx(&package, ConversionLimits::default()).unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::InvalidPackage);
+        assert!(error.message.contains("overlaps table"), "{error:?}");
+        assert_eq!(
+            error.location,
+            Some(xlsx_location("xl/tables/table1.xml", Some("costs")))
+        );
+    }
+
+    #[test]
+    fn package_table_topology_rejects_an_overlap_only_in_a_totals_row() {
+        let exported = export_xlsx(
+            &non_overlapping_tables_workbook(),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        let first_table = package_text(&exported.value, "xl/tables/table1.xml");
+        let totals = first_table
+            .replacen(
+                "<table ",
+                "<table totalsRowCount=\"1\" totalsRowShown=\"1\" ",
+                1,
+            )
+            .replacen("ref=\"D1:E2\"", "ref=\"D1:E3\"", 1);
+        assert_ne!(
+            totals, first_table,
+            "totals overlap fixture was not applied"
+        );
+        let second_table = package_text(&exported.value, "xl/tables/table2.xml");
+        let totals_only_overlap = second_table.replacen("ref=\"A1:B2\"", "ref=\"E3:F4\"", 1);
+        assert_ne!(
+            totals_only_overlap, second_table,
+            "totals-only overlap fixture was not applied"
+        );
+        let package = rewrite_package(
+            &exported.value,
+            &[
+                ("xl/tables/table1.xml", &totals),
+                ("xl/tables/table2.xml", &totals_only_overlap),
+            ],
+            &[],
+        );
+
+        let error = import_xlsx(&package, ConversionLimits::default()).unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::InvalidPackage);
+        assert!(error.message.contains("overlaps table"), "{error:?}");
+        assert_eq!(
+            error.location,
+            Some(xlsx_location("xl/tables/table2.xml", Some("sales")))
+        );
+    }
+
+    #[test]
+    fn package_table_topology_rejects_duplicate_tablepart_relationship_ids() {
+        let exported = export_xlsx(
+            &non_overlapping_tables_workbook(),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml");
+        let duplicate = worksheet.replacen(
+            "</tableParts>",
+            "<tablePart r:id=\"rId1\"/></tableParts>",
+            1,
+        );
+        assert_ne!(
+            duplicate, worksheet,
+            "duplicate tablePart fixture was not applied"
+        );
+        let package = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", &duplicate)],
+            &[],
+        );
+
+        let error = import_xlsx(&package, ConversionLimits::default()).unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::InvalidPackage);
+        assert!(
+            error
+                .message
+                .contains("duplicate tablePart relationship identifier"),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.location,
+            Some(xlsx_location("xl/worksheets/sheet1.xml", Some("rId1")))
+        );
+    }
+
+    #[test]
+    fn package_table_topology_rejects_duplicate_resolved_table_targets() {
+        let exported = export_xlsx(
+            &non_overlapping_tables_workbook(),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        let relationships = package_text(&exported.value, "xl/worksheets/_rels/sheet1.xml.rels");
+        let duplicate_target = relationships.replacen(
+            "Target=\"../tables/table2.xml\"",
+            "Target=\"../tables/table1.xml\"",
+            1,
+        );
+        assert_ne!(
+            duplicate_target, relationships,
+            "duplicate table target fixture was not applied"
+        );
+        let package = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/_rels/sheet1.xml.rels", &duplicate_target)],
+            &[],
+        );
+
+        let error = import_xlsx(&package, ConversionLimits::default()).unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::InvalidPackage);
+        assert!(
+            error.message.contains("already used by relationship"),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.location,
+            Some(xlsx_location(
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                Some("rId2")
+            ))
+        );
+    }
+
+    #[test]
+    fn package_table_topology_rejects_table_target_shared_by_two_worksheets() {
+        let exported = export_xlsx(
+            &tables_on_two_sheets_workbook(),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        let second_relationships =
+            package_text(&exported.value, "xl/worksheets/_rels/sheet2.xml.rels");
+        let duplicate_target = second_relationships.replacen(
+            "Target=\"../tables/table2.xml\"",
+            "Target=\"../tables/table1.xml\"",
+            1,
+        );
+        assert_ne!(
+            duplicate_target, second_relationships,
+            "cross-sheet duplicate target fixture was not applied"
+        );
+        let package = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/_rels/sheet2.xml.rels", &duplicate_target)],
+            &[],
+        );
+
+        let error = import_xlsx(&package, ConversionLimits::default()).unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::InvalidPackage);
+        assert!(
+            error.message.contains("already used by relationship"),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.location,
+            Some(xlsx_location(
+                "xl/worksheets/_rels/sheet2.xml.rels",
+                Some("rId1")
+            ))
         );
     }
 
@@ -12014,6 +12395,14 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, ConvertErrorCode::ResourceLimit);
         assert!(error.message.contains("table count"));
+
+        let duplicate_at_limit = worksheet_table_relationships(
+            b"<worksheet><tableParts><tablePart id=\"rId1\"/><tablePart id=\"rId1\"/></tableParts></worksheet>",
+            "xl/worksheets/sheet1.xml",
+            1,
+        )
+        .unwrap_err();
+        assert_eq!(duplicate_at_limit.code, ConvertErrorCode::ResourceLimit);
     }
 
     #[test]

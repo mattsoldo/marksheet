@@ -1697,7 +1697,13 @@ An OOXML table `ref` includes its totals rows, but a Marksheet table contains
 only one header row and its data body. The XLSX importer MUST parse
 `headerRowCount` and `totalsRowCount` as unsigned integers using their OOXML
 defaults of `1` and `0`, and MUST reject malformed values or a range whose row
-count is smaller than their sum. A non-`1` header count cannot be represented
+count is smaller than their sum. Before translating formulas or materializing
+tables, the importer MUST reject a package with duplicate worksheet
+`tablePart` relationship IDs, a table target resolved by more than one
+`tablePart` relationship, or overlapping full table `ref` rectangles on one
+worksheet. These are invalid-package errors at the relevant worksheet
+relationship or table part, not lossy table conversions. A non-`1` header count
+cannot be represented
 as a Marksheet table: the importer MUST retain its worksheet cells as ordinary
 blocks, omit that table structure, and report the header configuration. A
 current-row structured formula whose table context is lost by this degradation
