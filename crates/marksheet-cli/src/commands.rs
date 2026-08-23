@@ -1042,7 +1042,18 @@ fn read_conversion_source(path: &Path, max_bytes: u64) -> Result<ConversionSourc
 /// Runs `marksheet check`.
 pub(crate) fn check(path: &Path, format: OutputFormat) -> Result<ExitCode, CliError> {
     let source = read_source(path)?;
-    let document = parse_with_extensions(&source);
+    let diagnostics = diagnostics_for_source(&source);
+
+    crate::render::render(path, &source, &diagnostics, format).map_err(CliError::Render)?;
+
+    Ok(exit_for_diagnostics(&diagnostics))
+}
+
+/// Validates in-memory source through the same capability and formula path as
+/// `marksheet check`. Editor integrations use this boundary so unsaved buffers
+/// never require a second parser implementation.
+pub(crate) fn diagnostics_for_source(source: &[u8]) -> Vec<Diagnostic> {
+    let document = parse_with_extensions(source);
     let mut diagnostics = document.diagnostics.clone();
     if !document.parsed.has_non_formula_errors() && document.capabilities_complete {
         if let Some(workbook) = document.parsed.workbook.as_ref() {
@@ -1050,11 +1061,7 @@ pub(crate) fn check(path: &Path, format: OutputFormat) -> Result<ExitCode, CliEr
             sort_and_deduplicate_diagnostics(&mut diagnostics);
         }
     }
-
-    crate::render::render(path, document.parsed.source_bytes(), &diagnostics, format)
-        .map_err(CliError::Render)?;
-
-    Ok(exit_for_diagnostics(&diagnostics))
+    diagnostics
 }
 
 /// Validates the calculation-specific portion of an otherwise structurally
@@ -1836,6 +1843,7 @@ pub(crate) enum CliError {
         source: io::Error,
     },
     Render(io::Error),
+    Lsp(io::Error),
     Write {
         path: PathBuf,
         source: io::Error,
@@ -1858,6 +1866,7 @@ impl fmt::Display for CliError {
                 write!(formatter, "could not read {}: {source}", path.display())
             }
             Self::Render(source) => write!(formatter, "could not write diagnostics: {source}"),
+            Self::Lsp(source) => write!(formatter, "language server failed: {source}"),
             Self::Write { path, source } => {
                 write!(formatter, "could not write {}: {source}", path.display())
             }

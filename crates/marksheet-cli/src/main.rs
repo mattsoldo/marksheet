@@ -7,6 +7,7 @@
 
 mod automation;
 mod commands;
+mod lsp;
 mod render;
 
 use std::{path::PathBuf, process::ExitCode};
@@ -26,6 +27,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run the Marksheet language server over standard input/output.
+    Lsp,
     /// Validate Marksheet source and report all recoverable diagnostics.
     Check {
         /// Diagnostic output format.
@@ -178,6 +181,7 @@ enum ConversionTarget {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
+        Command::Lsp => lsp::run().map_err(commands::CliError::Lsp),
         Command::Check { format, path } => commands::check(&path, format),
         Command::Inspect { path } => automation::inspect(&path),
         Command::Get {
