@@ -738,6 +738,15 @@ The XLSX converter should initially target:
 - core styles; and
 - row and column geometry.
 
+OPC relationship parts are structurally admitted before their attributes are
+interpreted. Each has one namespaced `Relationships` root and only direct,
+same-namespace `Relationship` children; start/end and empty-element spellings
+are equivalent. This prevents a streaming metadata pass from treating a
+relationship hidden in an arbitrary wrapper as package topology. The admission
+is deliberately separate from the compatibility policy for structurally direct
+relationships on unconsumed parts: incomplete import metadata there may still
+be ignored without accepting malformed hierarchy.
+
 Worksheet XML is structurally admitted before its streaming semantic pass. A
 part has one outer `worksheet` and one direct `sheetData`; only direct
 `sheetData` rows and direct row cells can materialize the grid. The same parent

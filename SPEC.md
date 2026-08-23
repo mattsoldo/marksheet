@@ -1680,6 +1680,16 @@ choices, rich text and phonetic annotations, data validation, hidden/grouped
 dimensions, and other advanced formatting. Importers MUST also report any
 unsupported OOXML part instead of assuming it is harmless.
 
+Every parsed OPC relationship part MUST have exactly one `Relationships` root
+in the OPC relationships namespace, with only direct `Relationship` children
+in that same namespace. A `Relationship` MAY use either an empty element or
+matching start/end tags. Wrappers, nested relationships, an absent or wrong
+root, and meaningful character data are invalid-package errors rather than a
+source of relationship metadata. This structural admission is independent of
+feature support: a structurally direct relationship on an unconsumed part
+remains eligible for the profile's ordinary treatment of incomplete or
+unsupported metadata.
+
 Before resolving workbook sheet relationships, an XLSX importer MUST reject a
 `sheet` with a missing, malformed, zero, or duplicate `sheetId`, or a duplicate
 sheet relationship ID. A `sheetId` is a nonzero OOXML unsigned integer and both

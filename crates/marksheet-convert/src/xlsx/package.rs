@@ -6,7 +6,11 @@ use std::{
     path::Component,
 };
 
-use quick_xml::{NsReader, Reader, XmlVersion, events::Event, name::ResolveResult};
+use quick_xml::{
+    NsReader, Reader, XmlVersion,
+    events::{BytesDecl, BytesStart, Event},
+    name::ResolveResult,
+};
 use zip::{CompressionMethod, ZipArchive};
 
 use crate::{ConversionLimits, ConvertError, ConvertErrorCode};
@@ -363,6 +367,7 @@ impl Package {
         tolerate_malformed: bool,
     ) -> Result<Vec<Relationship>, ConvertError> {
         let bytes = self.xml_part(rels_part, limits)?;
+        validate_relationship_hierarchy(bytes, rels_part)?;
         let mut reader = NsReader::from_reader(bytes);
         let mut relationships = Vec::new();
         loop {
@@ -469,6 +474,302 @@ impl Package {
         }
         Ok(relationships)
     }
+}
+
+/// Admits an OPC relationships part before its metadata is read.
+///
+/// The metadata parser below intentionally tolerates a missing `Id` or
+/// `Target` on relationships belonging to an unconsumed part. That fidelity
+/// policy must not also make the XML tree permissive: otherwise a
+/// `Relationship` nested below arbitrary markup is indistinguishable from a
+/// direct OPC relationship to the streaming parser. Every relationship part
+/// therefore has exactly one OPC `Relationships` root and only direct OPC
+/// `Relationship` children. Both XML spellings of an empty relationship are
+/// accepted.
+fn validate_relationship_hierarchy(bytes: &[u8], part: &str) -> Result<(), ConvertError> {
+    let mut reader = NsReader::from_reader(bytes);
+    let mut saw_root = false;
+    let mut closed_root = false;
+    let mut relationship_open = false;
+    let mut declaration_allowed = true;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Decl(declaration)) => {
+                if !declaration_allowed {
+                    return Err(invalid(
+                        part,
+                        "XML declaration must appear once before relationships content",
+                    ));
+                }
+                validate_relationship_declaration(&declaration, part)?;
+                declaration_allowed = false;
+            }
+            Ok(Event::Start(element)) => {
+                declaration_allowed = false;
+                if !saw_root {
+                    require_relationships_root(&reader, element.name(), part)?;
+                    saw_root = true;
+                } else if closed_root {
+                    return Err(invalid(
+                        part,
+                        "relationships XML has an element outside its root",
+                    ));
+                } else if relationship_open {
+                    return Err(invalid(
+                        part,
+                        "Relationship elements must not contain nested markup",
+                    ));
+                } else {
+                    require_direct_relationship(&reader, element.name(), part)?;
+                    relationship_open = true;
+                }
+            }
+            Ok(Event::Empty(element)) => {
+                declaration_allowed = false;
+                if !saw_root {
+                    require_relationships_root(&reader, element.name(), part)?;
+                    saw_root = true;
+                    closed_root = true;
+                } else if closed_root {
+                    return Err(invalid(
+                        part,
+                        "relationships XML has an element outside its root",
+                    ));
+                } else if relationship_open {
+                    return Err(invalid(
+                        part,
+                        "Relationship elements must not contain nested markup",
+                    ));
+                } else {
+                    require_direct_relationship(&reader, element.name(), part)?;
+                }
+            }
+            Ok(Event::End(element)) => {
+                declaration_allowed = false;
+                if !saw_root || closed_root {
+                    return Err(invalid(
+                        part,
+                        "relationships XML closes an element that was not open",
+                    ));
+                }
+                if relationship_open {
+                    require_direct_relationship(&reader, element.name(), part)?;
+                    relationship_open = false;
+                } else {
+                    require_relationships_root(&reader, element.name(), part)?;
+                    closed_root = true;
+                }
+            }
+            Ok(Event::Text(text)) => {
+                declaration_allowed = false;
+                if !saw_root || closed_root {
+                    if contains_non_xml_whitespace(text.as_ref()) {
+                        return Err(invalid(
+                            part,
+                            "relationships XML has text outside its root element",
+                        ));
+                    }
+                } else if contains_non_xml_whitespace(text.as_ref()) {
+                    return Err(invalid(
+                        part,
+                        "relationships XML has meaningful text content",
+                    ));
+                }
+            }
+            Ok(Event::CData(text)) => {
+                declaration_allowed = false;
+                if !saw_root || closed_root {
+                    // XML permits whitespace character data around a document
+                    // element, but not a CDATA section in its prolog or
+                    // epilog.
+                    return Err(invalid(
+                        part,
+                        "relationships XML has text outside its root element",
+                    ));
+                }
+                if contains_non_xml_whitespace(text.as_ref()) {
+                    return Err(invalid(
+                        part,
+                        "relationships XML has meaningful text content",
+                    ));
+                }
+            }
+            Ok(Event::GeneralRef(reference)) => {
+                declaration_allowed = false;
+                if !saw_root || closed_root {
+                    return Err(invalid(
+                        part,
+                        "relationships XML has text outside its root element",
+                    ));
+                }
+                if !reference_is_xml_whitespace(&reference, part)? {
+                    return Err(invalid(
+                        part,
+                        "relationships XML has meaningful text content",
+                    ));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => declaration_allowed = false,
+            Err(error) => {
+                return Err(invalid(
+                    part,
+                    &format!("malformed relationships XML: {error}"),
+                ));
+            }
+        }
+    }
+
+    if relationship_open {
+        return Err(invalid(part, "Relationship ended before its closing tag"));
+    }
+    if !saw_root || !closed_root {
+        return Err(invalid(
+            part,
+            "relationships XML is missing its Relationships root element",
+        ));
+    }
+    Ok(())
+}
+
+fn require_relationships_root(
+    reader: &NsReader<&[u8]>,
+    name: quick_xml::name::QName<'_>,
+    part: &str,
+) -> Result<(), ConvertError> {
+    let (namespace, local) = reader.resolver().resolve_element(name);
+    if local.as_ref() != b"Relationships"
+        || !matches!(
+            namespace,
+            ResolveResult::Bound(namespace) if namespace.0 == OPC_RELATIONSHIPS_NS
+        )
+    {
+        return Err(invalid(
+            part,
+            "relationships XML must have an OPC Relationships root element",
+        ));
+    }
+    Ok(())
+}
+
+fn require_direct_relationship(
+    reader: &NsReader<&[u8]>,
+    name: quick_xml::name::QName<'_>,
+    part: &str,
+) -> Result<(), ConvertError> {
+    let (namespace, local) = reader.resolver().resolve_element(name);
+    if local.as_ref() != b"Relationship"
+        || !matches!(
+            namespace,
+            ResolveResult::Bound(namespace) if namespace.0 == OPC_RELATIONSHIPS_NS
+        )
+    {
+        return Err(invalid(
+            part,
+            "relationships XML permits only direct OPC Relationship children",
+        ));
+    }
+    Ok(())
+}
+
+fn contains_non_xml_whitespace(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .any(|byte| !matches!(*byte, b' ' | b'\t' | b'\r' | b'\n'))
+}
+
+fn reference_is_xml_whitespace(
+    reference: &quick_xml::events::BytesRef<'_>,
+    part: &str,
+) -> Result<bool, ConvertError> {
+    let character = if let Some(character) = reference
+        .resolve_char_ref()
+        .map_err(|error| invalid(part, &format!("invalid XML character reference: {error}")))?
+    {
+        character
+    } else {
+        let name = reference
+            .decode()
+            .map_err(|error| invalid(part, &format!("invalid XML entity encoding: {error}")))?;
+        match name.as_ref() {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "apos" => '\'',
+            "quot" => '"',
+            _ => return Err(invalid(part, &format!("unknown XML entity &{name};"))),
+        }
+    };
+    Ok(matches!(character, ' ' | '\t' | '\r' | '\n'))
+}
+
+/// Validates the narrow XML 1.0 declaration profile the relationship parser
+/// supports. `quick_xml` exposes declaration fields lazily, so its streaming
+/// event alone is not evidence that an XML declaration is well formed.
+fn validate_relationship_declaration(
+    declaration: &BytesDecl<'_>,
+    part: &str,
+) -> Result<(), ConvertError> {
+    let version = declaration.version().map_err(|error| {
+        invalid(
+            part,
+            &format!("relationships XML declaration is invalid: {error}"),
+        )
+    })?;
+    if version.as_ref() != b"1.0" {
+        return Err(invalid(
+            part,
+            "relationships XML declaration must use XML 1.0",
+        ));
+    }
+
+    let raw = std::str::from_utf8(declaration.as_ref())
+        .map_err(|_| invalid(part, "relationships XML declaration is not valid UTF-8"))?;
+    let element = BytesStart::from_content(raw, b"xml".len());
+    let mut stage = 0_u8;
+    for attribute in element.attributes().with_checks(true) {
+        let attribute = attribute.map_err(|error| {
+            invalid(
+                part,
+                &format!("relationships XML declaration is invalid: {error}"),
+            )
+        })?;
+        match (stage, attribute.key.as_ref()) {
+            (0, b"version") => stage = 1,
+            (1, b"encoding") => {
+                if !attribute.value.as_ref().eq_ignore_ascii_case(b"utf-8") {
+                    return Err(invalid(
+                        part,
+                        "relationships XML declaration must declare UTF-8 encoding",
+                    ));
+                }
+                stage = 2;
+            }
+            (1 | 2, b"standalone") => {
+                if !matches!(attribute.value.as_ref(), b"yes" | b"no") {
+                    return Err(invalid(
+                        part,
+                        "relationships XML declaration standalone value must be yes or no",
+                    ));
+                }
+                stage = 3;
+            }
+            _ => {
+                return Err(invalid(
+                    part,
+                    "relationships XML declaration attributes are invalid or out of order",
+                ));
+            }
+        }
+    }
+    if stage == 0 {
+        return Err(invalid(
+            part,
+            "relationships XML declaration is missing version",
+        ));
+    }
+    Ok(())
 }
 
 /// Reads one of the OPC `Relationship` element's unqualified attributes.
@@ -856,6 +1157,49 @@ mod tests {
         ]
     }
 
+    fn relationship_xml(id: &str, kind: &str, target: &str) -> String {
+        format!(r#"<Relationship Id="{id}" Type="{kind}" Target="{target}"/>"#)
+    }
+
+    fn relationships_xml(children: &str) -> String {
+        format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{children}</Relationships>"#
+        )
+    }
+
+    fn valid_relationship_for(rels_part: &str) -> String {
+        if rels_part == "_rels/.rels" {
+            relationship_xml(
+                "rId1",
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+                "xl/workbook.xml",
+            )
+        } else {
+            relationship_xml(
+                "rIdMetadata",
+                "https://example.test/metadata",
+                "metadata.xml",
+            )
+        }
+    }
+
+    fn package_with_relationship_part(rels_part: &str, relationships: &str) -> Vec<u8> {
+        if rels_part == "_rels/.rels" {
+            package(&[
+                ("[Content_Types].xml", CONTENT_TYPES),
+                ("_rels/.rels", relationships),
+                ("xl/workbook.xml", "<workbook/>"),
+            ])
+        } else {
+            package(&[
+                ("[Content_Types].xml", CONTENT_TYPES),
+                ("_rels/.rels", ROOT_RELS),
+                ("xl/workbook.xml", "<workbook/>"),
+                (rels_part, relationships),
+            ])
+        }
+    }
+
     #[test]
     fn discovers_a_root_level_workbook_and_its_relationship_part() {
         let content_types = "<Types><Override PartName=\"/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/></Types>";
@@ -980,6 +1324,226 @@ mod tests {
                 "{relationships}"
             );
         }
+    }
+
+    #[test]
+    fn relationship_parts_require_one_opc_root_with_direct_relationship_children() {
+        const OPC_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let nested = relationship_xml("rIdNested", "https://example.test/nested", "nested.xml");
+
+        for rels_part in [
+            "_rels/.rels",
+            "xl/_rels/workbook.xml.rels",
+            "xl/worksheets/_rels/sheet1.xml.rels",
+        ] {
+            let direct = valid_relationship_for(rels_part);
+            let wrapped = format!(
+                r#"<Relationships xmlns="{OPC_NS}"><wrapper>{direct}</wrapper></Relationships>"#
+            );
+            let outer = direct
+                .strip_suffix("/>")
+                .expect("test relationship must use an empty-element spelling");
+            let nested_relationship = format!(
+                r#"<Relationships xmlns="{OPC_NS}">{outer}>{nested}</Relationship></Relationships>"#
+            );
+            let wrong_root = format!(r#"<wrapper xmlns="{OPC_NS}">{direct}</wrapper>"#);
+            let wrong_namespace = format!(
+                r#"<Relationships xmlns="https://example.test/relationships">{direct}</Relationships>"#
+            );
+            let external_text = format!("unexpected{}", relationships_xml(&direct));
+            let external_whitespace_reference = format!("&#x20;{}", relationships_xml(&direct));
+            let declaration_inside_root = format!(
+                r#"<Relationships xmlns="{OPC_NS}">{direct}<?xml version="1.0"?></Relationships>"#
+            );
+            let declaration_after_root =
+                format!(r#"{}<?xml version="1.0"?>"#, relationships_xml(&direct));
+            let duplicate_declaration = format!(
+                r#"<?xml version="1.0"?><?xml version="1.0"?>{}"#,
+                relationships_xml(&direct)
+            );
+            let missing_declaration_version = format!(r"<?xml?>{}", relationships_xml(&direct));
+            let xml_11_declaration =
+                format!(r#"<?xml version="1.1"?>{}"#, relationships_xml(&direct));
+            let duplicate_declaration_attribute = format!(
+                r#"<?xml version="1.0" version="1.1"?>{}"#,
+                relationships_xml(&direct)
+            );
+            let unknown_declaration_attribute = format!(
+                r#"<?xml version="1.0" feature="future"?>{}"#,
+                relationships_xml(&direct)
+            );
+            let invalid_standalone = format!(
+                r#"<?xml version="1.0" standalone="maybe"?>{}"#,
+                relationships_xml(&direct)
+            );
+            let non_utf8_declaration = format!(
+                r#"<?xml version="1.0" encoding="UTF-16"?>{}"#,
+                relationships_xml(&direct)
+            );
+
+            for (description, relationships, expected_message) in [
+                (
+                    "missing root",
+                    String::new(),
+                    "missing its Relationships root",
+                ),
+                (
+                    "wrong root",
+                    wrong_root,
+                    "must have an OPC Relationships root",
+                ),
+                (
+                    "wrong root namespace",
+                    wrong_namespace,
+                    "must have an OPC Relationships root",
+                ),
+                (
+                    "wrapped relationship",
+                    wrapped,
+                    "permits only direct OPC Relationship children",
+                ),
+                (
+                    "nested relationship",
+                    nested_relationship,
+                    "must not contain nested markup",
+                ),
+                ("text outside root", external_text, "text outside its root"),
+                (
+                    "character reference outside root",
+                    external_whitespace_reference,
+                    "text outside its root",
+                ),
+                (
+                    "declaration inside root",
+                    declaration_inside_root,
+                    "XML declaration must appear once before",
+                ),
+                (
+                    "declaration after root",
+                    declaration_after_root,
+                    "XML declaration must appear once before",
+                ),
+                (
+                    "duplicate declaration",
+                    duplicate_declaration,
+                    "XML declaration must appear once before",
+                ),
+                (
+                    "declaration without version",
+                    missing_declaration_version,
+                    "relationships XML declaration is invalid",
+                ),
+                (
+                    "XML 1.1 declaration",
+                    xml_11_declaration,
+                    "declaration must use XML 1.0",
+                ),
+                (
+                    "duplicate declaration attribute",
+                    duplicate_declaration_attribute,
+                    "relationships XML declaration is invalid",
+                ),
+                (
+                    "unknown declaration attribute",
+                    unknown_declaration_attribute,
+                    "declaration attributes are invalid or out of order",
+                ),
+                (
+                    "invalid standalone declaration",
+                    invalid_standalone,
+                    "standalone value must be yes or no",
+                ),
+                (
+                    "non-UTF-8 declaration",
+                    non_utf8_declaration,
+                    "must declare UTF-8 encoding",
+                ),
+            ] {
+                let error = Package::open(
+                    &package_with_relationship_part(rels_part, &relationships),
+                    ConversionLimits::default(),
+                )
+                .unwrap_err();
+                assert_eq!(
+                    error.code,
+                    ConvertErrorCode::InvalidPackage,
+                    "{rels_part}: {description}"
+                );
+                assert!(
+                    error.message.contains(expected_message),
+                    "{rels_part}: {description}: {}",
+                    error.message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn relationship_hierarchy_accepts_start_and_empty_forms() {
+        const OFFICE_DOCUMENT: &str =
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+        for relationship in [
+            relationship_xml("rId1", OFFICE_DOCUMENT, "xl/workbook.xml"),
+            format!(
+                r#"<Relationship Id="rId1" Type="{OFFICE_DOCUMENT}" Target="xl/workbook.xml"></Relationship>"#
+            ),
+        ] {
+            Package::open(
+                &package_with_relationship_part("_rels/.rels", &relationships_xml(&relationship)),
+                ConversionLimits::default(),
+            )
+            .unwrap();
+        }
+
+        let prefixed = format!(
+            r#"<opc:Relationships xmlns:opc="http://schemas.openxmlformats.org/package/2006/relationships"><opc:Relationship Id="rId1" Type="{OFFICE_DOCUMENT}" Target="xl/workbook.xml"></opc:Relationship></opc:Relationships>"#
+        );
+        Package::open(
+            &package_with_relationship_part("_rels/.rels", &prefixed),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+
+        let referenced_whitespace = relationships_xml(&format!(
+            "&#x20;{}&#x9;",
+            relationship_xml("rId1", OFFICE_DOCUMENT, "xl/workbook.xml")
+        ));
+        Package::open(
+            &package_with_relationship_part("_rels/.rels", &referenced_whitespace),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+
+        for relationships in [
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>"
+                .to_owned(),
+            relationships_xml(""),
+        ] {
+            Package::open(
+                &package_with_relationship_part("custom/_rels/metadata.xml.rels", &relationships),
+                ConversionLimits::default(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn unconsumed_relationships_still_tolerate_missing_import_metadata() {
+        let relationships = relationships_xml(
+            r#"<Relationship Type="https://example.test/metadata" Target="metadata.xml"/><Relationship Type="https://example.test/metadata"/>"#,
+        );
+        Package::open(
+            &package_with_relationship_part("custom/_rels/metadata.xml.rels", &relationships),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn relationship_hierarchy_uses_xml_whitespace_rules() {
+        assert!(!contains_non_xml_whitespace(b" \t\r\n"));
+        assert!(contains_non_xml_whitespace(b"\x0b"));
+        assert!(contains_non_xml_whitespace(b"\x0c"));
     }
 
     #[test]
