@@ -21,3 +21,9 @@ test("ships the repository MIT license with the extension", () => {
   assert.match(license, /^MIT License$/m);
   assert.match(license, /Copyright \(c\) 2026 Marksheet project contributors/);
 });
+
+test("excludes development tests from the VSIX", () => {
+  const ignore = fs.readFileSync(path.join(extensionDirectory, ".vscodeignore"), "utf8");
+  assert.match(ignore, /^test\/\*\*$/m);
+  assert.match(ignore, /^\*\.vsix$/m);
+});
