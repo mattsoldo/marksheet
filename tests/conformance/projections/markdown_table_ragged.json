@@ -1,0 +1,79 @@
+{
+  "completeness": {
+    "calculation_complete": true,
+    "rendering_complete": true
+  },
+  "diagnostics": [
+    {
+      "code": "MS1204",
+      "severity": "error",
+      "span": [
+        0,
+        10
+      ]
+    }
+  ],
+  "schema": "marksheet.conformance-projection@1",
+  "source": {
+    "byte_length": 30,
+    "physical_lines": [
+      {
+        "content_span": [
+          0,
+          10
+        ],
+        "ending": "lf",
+        "span": [
+          0,
+          11
+        ]
+      },
+      {
+        "content_span": [
+          11,
+          20
+        ],
+        "ending": "lf",
+        "span": [
+          11,
+          21
+        ]
+      },
+      {
+        "content_span": [
+          21,
+          29
+        ],
+        "ending": "lf",
+        "span": [
+          21,
+          30
+        ]
+      }
+    ],
+    "sha256": "4be2c135baf51547ca1101c8ed22d47f76d65fa90d5949e62417eebedc8af9b0"
+  },
+  "workbook": {
+    "book": null,
+    "capabilities": [],
+    "extensions": [],
+    "names": [],
+    "settings": {
+      "formula_profile": "portable-a1@1",
+      "locale": "en-US",
+      "timezone": "UTC"
+    },
+    "sheets": [
+      {
+        "id": "sheet1",
+        "items": [],
+        "label": "Sheet 1",
+        "span": [
+          0,
+          30
+        ]
+      }
+    ],
+    "styles": []
+  }
+}

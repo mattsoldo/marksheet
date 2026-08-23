@@ -609,6 +609,11 @@ class MarksheetProjection:
         if first.start == 0 and self.data.startswith(b"\xef\xbb\xbf"):
             probe_start = 3
         probe = self.data[probe_start:]
+        # A valid first CSV record with an actual comma is ordinary CSV rather
+        # than aligned-grid input. This check belongs only to the aligned
+        # probe: a later Markdown-table signature may still select Markdown.
+        if self._first_csv_record_has_comma(probe):
+            return False
         raw = probe[:first.content_end - probe_start]
         # The initial bare-CSV-compatible line pass retains lone CR as data;
         # aligned selection, like Rust's scanner, treats it as a physical row
@@ -635,6 +640,51 @@ class MarksheetProjection:
             csv_field_start = raw[cursor] == 0x2C
             cursor += 1
         return False
+
+    @staticmethod
+    def _first_csv_record_has_comma(raw: bytes) -> bool:
+        """Return whether the first complete CSV record is valid and multi-field."""
+
+        cursor = 0
+        has_comma = False
+        while True:
+            if cursor >= len(raw):
+                return has_comma
+            if raw[cursor] == 0x22:
+                cursor += 1
+                closed = False
+                while cursor < len(raw):
+                    if raw[cursor] == 0x22 and cursor + 1 < len(raw) and raw[cursor + 1] == 0x22:
+                        cursor += 2
+                    elif raw[cursor] == 0x22:
+                        cursor += 1
+                        closed = True
+                        break
+                    elif raw[cursor] == 0x0D and (
+                        cursor + 1 == len(raw) or raw[cursor + 1] != 0x0A
+                    ):
+                        return False
+                    else:
+                        cursor += 1
+                if not closed:
+                    return False
+            else:
+                while cursor < len(raw) and raw[cursor] not in (0x2C, 0x0A, 0x0D):
+                    if raw[cursor] == 0x22:
+                        return False
+                    cursor += 1
+
+            if cursor >= len(raw):
+                return has_comma
+            if raw[cursor] == 0x2C:
+                has_comma = True
+                cursor += 1
+            elif raw[cursor] == 0x0A:
+                return has_comma
+            elif cursor + 1 < len(raw) and raw[cursor:cursor + 2] == b"\r\n":
+                return has_comma
+            else:
+                return False
 
     @staticmethod
     def _valid_rfc_quoted_field_end(raw: bytes, start: int) -> int | None:
@@ -1030,7 +1080,10 @@ class MarksheetProjection:
 
         width = len(header)
         if delimiter_count != width or width < 2 or any(len(row) != width for row in rows):
-            self.diagnostics.append(Diagnostic("MS1204", "error", 0, len(self.data)))
+            # The public projection normalizes implicit-grid structural errors
+            # to the first physical record, matching the Rust reference
+            # projection's source-link policy.
+            self.diagnostic("MS1204", self.lines[0])
             return
         sheet["items"].append({
             "kind": "block",

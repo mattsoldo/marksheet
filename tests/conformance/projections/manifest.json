@@ -82,6 +82,11 @@
       "source": "tests/conformance/invalid/malformed_version.ms"
     },
     {
+      "id": "tests/conformance/invalid/markdown_table_ragged",
+      "projection": "markdown_table_ragged.json",
+      "source": "tests/conformance/invalid/markdown_table_ragged.ms"
+    },
+    {
       "id": "tests/conformance/invalid/nonrectangular_block",
       "projection": "nonrectangular_block.json",
       "source": "tests/conformance/invalid/nonrectangular_block.ms"

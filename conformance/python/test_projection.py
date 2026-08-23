@@ -401,11 +401,33 @@ class AlignedGridTests(unittest.TestCase):
             {"kind": "number", "value": "2"},
         ])
 
-    def test_visible_aligned_delimiter_precedes_ordinary_commas(self) -> None:
+    def test_valid_csv_record_with_a_comma_declines_only_aligned_selection(self) -> None:
         projection = project_bytes("Last, First │ Age\nDoe, Jane │ 30\n".encode())
         self.assertEqual(projection["diagnostics"], [], dump_projection(projection))
         row = projection["workbook"]["sheets"][0]["items"][0]["rows"][0]
         self.assertEqual([cell["value"] for cell in row], [
+            {"kind": "text", "value": "Last"},
+            {"kind": "text", "value": " First │ Age"},
+        ])
+
+        quoted_aligned = project_bytes(
+            '"Last, First" │ Age\n"Doe, Jane" │ 30\n'.encode()
+        )
+        self.assertEqual(
+            quoted_aligned["diagnostics"], [], dump_projection(quoted_aligned)
+        )
+        quoted_row = quoted_aligned["workbook"]["sheets"][0]["items"][0]["rows"][0]
+        self.assertEqual([cell["value"] for cell in quoted_row], [
+            {"kind": "text", "value": "Last, First"},
+            {"kind": "text", "value": "Age"},
+        ])
+
+        markdown = project_bytes(
+            "Last, First | Age\n--- | ---\nDoe | 30\n".encode()
+        )
+        self.assertEqual(markdown["diagnostics"], [], dump_projection(markdown))
+        markdown_row = markdown["workbook"]["sheets"][0]["items"][0]["rows"][0]
+        self.assertEqual([cell["value"] for cell in markdown_row], [
             {"kind": "text", "value": "Last, First"},
             {"kind": "text", "value": "Age"},
         ])
