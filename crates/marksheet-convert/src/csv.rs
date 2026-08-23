@@ -540,12 +540,9 @@ pub(crate) fn scalar_spelling(value: &Value) -> Result<String, ConvertError> {
 /// Where a field sits in the exported artifact, which decides whether an
 /// otherwise unquoted spelling must be quoted so the bytes keep selecting the
 /// bare CSV source form. This mirrors `FieldContext` in `marksheet-edit` and
-/// the canonical formatter's record-position guards in `marksheet-syntax`,
-/// with one deliberate divergence: the Markdown-row decision here judges the
-/// actually emitted first record, while the formatter's
-/// `bare_records_would_select_markdown` judges the unforced spelling. Do not
-/// "restore parity": the formatter side carries the defect — it can drop
-/// protective quotes when the header is force-quoted.
+/// the canonical formatter's record-position guards in `marksheet-syntax`;
+/// like the formatter's `bare_records_would_select_markdown`, the
+/// Markdown-row decision judges the actually emitted first record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CsvFieldPosition {
     /// A field that cannot influence source-form selection.

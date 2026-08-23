@@ -73,6 +73,8 @@ pub fn canonicalize(document: &ParsedDocument) -> Result<Vec<u8>, Vec<Diagnostic
     // always writes the canonical terminating newline for a non-empty bare
     // document, so preserve that complete record sequence as-is.
     if document.is_bare_csv() || document.is_aligned_grid() || document.is_markdown_table() {
+        #[cfg(debug_assertions)]
+        assert_markerless_output_readmits(document, &output, canonicalize_formulas);
         return Ok(output);
     }
     while output.last() == Some(&b'\n') {
@@ -80,6 +82,76 @@ pub fn canonicalize(document: &ParsedDocument) -> Result<Vec<u8>, Vec<Diagnostic
     }
     output.push(b'\n');
     Ok(output)
+}
+
+/// Re-admits markerless canonical output and checks that it re-opens as the
+/// same source form carrying the same cell values.
+///
+/// `marksheet-convert`'s CSV exporter and the CLI's format gate both re-admit
+/// their artifacts; this is the canonicalizer's equivalent. It is
+/// `debug_assertions`-only on purpose. The check costs a second full parse and
+/// lowering of the output, which would roughly double the release cost of
+/// `fmt` on its hot path, and a violated invariant has no correct release
+/// recovery: quoting is the only lever the formatter has, so once the emitted
+/// bytes select another grammar there is no other spelling to fall back to,
+/// and `canonicalize` must not report a formatter defect as a document
+/// diagnostic the document does not have. A failure here is a defect in this
+/// module, so a debug panic is the honest outcome.
+#[cfg(debug_assertions)]
+fn assert_markerless_output_readmits(
+    document: &ParsedDocument,
+    output: &[u8],
+    canonicalize_formulas: bool,
+) {
+    if !(document.is_bare_csv() || document.is_aligned_grid() || document.is_markdown_table()) {
+        return;
+    }
+    let reparsed = crate::parse(output);
+    let printed = String::from_utf8_lossy(output);
+    assert_eq!(
+        reparsed.source_form(),
+        document.source_form(),
+        "canonical formatting changed the source form of {:?} into {printed:?}",
+        String::from_utf8_lossy(document.source_bytes())
+    );
+    assert_eq!(
+        markerless_canonical_values(document, canonicalize_formulas),
+        markerless_canonical_values(&reparsed, canonicalize_formulas),
+        "canonical formatting changed the cell values of {:?} into {printed:?}",
+        String::from_utf8_lossy(document.source_bytes())
+    );
+}
+
+/// Returns the canonical scalar spelling of every cell in the single implicit
+/// block a markerless document lowers to, or `None` when it did not lower to
+/// exactly that shape.
+///
+/// Canonical spelling, not the raw `Value`, is the content this rewrite must
+/// preserve: canonicalizing a formula deliberately rewrites the source
+/// spelling a `Value::Formula` carries.
+#[cfg(debug_assertions)]
+fn markerless_canonical_values(
+    document: &ParsedDocument,
+    canonicalize_formulas: bool,
+) -> Option<Vec<Vec<String>>> {
+    let workbook = document.workbook.as_ref()?;
+    let [sheet] = workbook.sheets.as_slice() else {
+        return None;
+    };
+    let [marksheet_model::SheetItem::Block(block)] = sheet.items.as_slice() else {
+        return None;
+    };
+    Some(
+        block
+            .cells
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| canonical_scalar(&cell.value, canonicalize_formulas))
+                    .collect()
+            })
+            .collect(),
+    )
 }
 
 fn format_markdown_table(
@@ -377,20 +449,10 @@ fn format_csv_records(
                 canonicalize_formulas,
             );
             let must_quote_end = protect_end && record.fields.len() == 1 && scalar == "@end";
-            // The grammar is selected from byte zero.  A canonical text scalar
-            // can lose its apostrophe escape, so protect a bare document from
-            // silently becoming a rich document when it is formatted.
-            let must_quote_rich_marker = protect_rich_marker
+            let must_quote_source_form_marker = protect_rich_marker
                 && row_index == 0
                 && index == 0
-                && (scalar.starts_with("#!marksheet") || scalar.starts_with('\u{feff}'));
-            // A first-row one-field bare CSV record is otherwise eligible for
-            // aligned-grid selection. Keep a delimiter-shaped scalar quoted so
-            // canonicalization cannot split one cell into an aligned row.
-            let must_quote_aligned_signature = protect_rich_marker
-                && row_index == 0
-                && record.fields.len() == 1
-                && contains_qualified_aligned_delimiter(&scalar);
+                && first_field_selects_other_source_form(&scalar, record.fields.len() == 1);
             let must_quote_markdown_signature = protect_markdown_signature
                 && row_index == 1
                 && index == 0
@@ -399,8 +461,7 @@ fn format_csv_records(
                 csv_quote(
                     &scalar,
                     must_quote_end
-                        || must_quote_rich_marker
-                        || must_quote_aligned_signature
+                        || must_quote_source_form_marker
                         || must_quote_markdown_signature,
                 )
                 .as_bytes(),
@@ -410,6 +471,29 @@ fn format_csv_records(
     }
 }
 
+/// Reports whether the first field of a bare document's first record must be
+/// quoted so the emitted bytes keep selecting the bare CSV grammar.
+///
+/// The grammar is selected from byte zero.  A canonical text scalar can lose
+/// its apostrophe escape, so a bare document must not silently become a rich
+/// document when it is formatted.  A first-row one-field record is otherwise
+/// eligible for aligned-grid selection too, so a delimiter-shaped scalar stays
+/// quoted rather than being split into an aligned row.
+fn first_field_selects_other_source_form(scalar: &str, sole_field: bool) -> bool {
+    scalar.starts_with("#!marksheet")
+        || scalar.starts_with('\u{feff}')
+        || (sole_field && contains_qualified_aligned_delimiter(scalar))
+}
+
+/// Reports whether leaving the second record's sole field unquoted would make
+/// the emitted document re-open as a Markdown table.
+///
+/// Markdown selection reads physical lines rather than CSV records, so the
+/// candidate must carry the header spelling the formatter is actually about to
+/// emit: force-quoting the header changes the raw pipe count of its line, and
+/// judging the unforced spelling instead both drops quotes the emitted bytes
+/// still need and adds quotes they no longer need. `field_position` in
+/// `marksheet-convert`'s CSV exporter makes the same emitted-prefix judgement.
 fn bare_records_would_select_markdown(records: &[CsvRecord], canonicalize_formulas: bool) -> bool {
     let [header, delimiter, ..] = records else {
         return false;
@@ -427,10 +511,26 @@ fn bare_records_would_select_markdown(records: &[CsvRecord], canonicalize_formul
         &Value::from_csv_field(&delimiter_field.decoded),
         canonicalize_formulas,
     );
-    let mut candidate = Vec::with_capacity(header.len() + delimiter.len() + 2);
-    candidate.extend_from_slice(csv_quote(&header, false).as_bytes());
+    let emitted_header = csv_quote(
+        &header,
+        first_field_selects_other_source_form(&header, true),
+    );
+
+    // Force quoting only where it actually withdraws the signature: a
+    // spelling that already declines Markdown selection needs no protection.
+    // The second clause is defensive symmetry with the mirrored guards in
+    // `marksheet-convert` and `marksheet-edit`: a quoted delimiter row always
+    // starts its physical line with a quote, which no alignment token
+    // admits, so today it cannot be the deciding factor.
+    markdown_candidate_selects(&emitted_header, &csv_quote(&delimiter, false))
+        && !markdown_candidate_selects(&emitted_header, &csv_quote(&delimiter, true))
+}
+
+fn markdown_candidate_selects(emitted_header: &str, delimiter_field: &str) -> bool {
+    let mut candidate = Vec::with_capacity(emitted_header.len() + delimiter_field.len() + 2);
+    candidate.extend_from_slice(emitted_header.as_bytes());
     candidate.push(b'\n');
-    candidate.extend_from_slice(csv_quote(&delimiter, false).as_bytes());
+    candidate.extend_from_slice(delimiter_field.as_bytes());
     candidate.push(b'\n');
     crate::scanner::is_markdown_table_document(&candidate)
 }
@@ -701,6 +801,8 @@ fn text(source: &[u8], span: crate::cst::Span) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use marksheet_model::{SheetItem, Value};
+
     use super::{canonical_property_value, canonicalize};
     use crate::parse;
 
@@ -920,5 +1022,192 @@ mod tests {
 
         assert!(canonicalize(&document).is_err());
         assert_eq!(document.source_bytes(), source);
+    }
+
+    /// Header spellings crossing every first-field force-quote trigger (rich
+    /// marker, byte-order mark, qualified aligned delimiter, none) with the
+    /// raw pipe counts that decide Markdown-table selection.
+    const MARKDOWN_SIGNATURE_HEADERS: &[&str] = &[
+        "a|b",
+        "x|y|z",
+        "#!marksheet|a|b",
+        "#!marksheet|a|b|",
+        "|#!marksheet|a|b|",
+        "\u{feff}a|b",
+        "\u{feff}a|b|",
+        "\u{feff}a|",
+        "|a|",
+        "|a \u{2502} b|",
+        "a \u{2502} b|c",
+        "a \u{2502} b|c|",
+        "#!marksheet a \u{2502} b|c|d",
+    ];
+
+    /// Second-record spellings, both delimiter-shaped and not, at the widths
+    /// that can match or miss each header candidate above.
+    const MARKDOWN_SIGNATURE_DELIMITERS: &[&str] = &[
+        "---|---",
+        "---|---|---",
+        ":---|---:|:---:",
+        "--- | ---",
+        "---",
+        "a|b",
+        "not-a-delimiter",
+    ];
+
+    /// Builds a bare CSV document whose records carry exactly `values`. Every
+    /// field is RFC-quoted, which keeps the source itself out of the
+    /// Markdown-table and aligned-grid signatures without changing any value.
+    fn quoted_bare_source(values: &[&str]) -> Vec<u8> {
+        let mut source = String::new();
+        for value in values {
+            source.push('"');
+            source.push_str(&value.replace('"', "\"\""));
+            source.push_str("\"\n");
+        }
+        source.into_bytes()
+    }
+
+    /// Cell values of the single implicit block a markerless document lowers
+    /// to. This is the semantic content canonical formatting must preserve.
+    fn implicit_values(source: &[u8]) -> Vec<Vec<Value>> {
+        let document = parse(source);
+        assert!(
+            !document.has_errors(),
+            "expected a valid document: {:?}",
+            document.diagnostics
+        );
+        let workbook = document.workbook.as_ref().expect("valid workbook");
+        let [sheet] = workbook.sheets.as_slice() else {
+            panic!("expected one implicit sheet");
+        };
+        let [SheetItem::Block(block)] = sheet.items.as_slice() else {
+            panic!("expected one implicit block");
+        };
+        block
+            .cells
+            .iter()
+            .map(|row| row.iter().map(|cell| cell.value.clone()).collect())
+            .collect()
+    }
+
+    /// Rebuilds canonical output with the second record's protective quotes
+    /// removed, or `None` when that record is unquoted or its quoting is
+    /// intrinsic to RFC 4180 rather than a source-form guard.
+    fn without_delimiter_row_quotes(canonical: &[u8]) -> Option<Vec<u8>> {
+        let text = std::str::from_utf8(canonical).ok()?;
+        let mut lines = text.split_inclusive('\n');
+        let header = lines.next()?;
+        let second = lines.next()?;
+        let rest = lines.collect::<String>();
+        let inner = second
+            .strip_suffix('\n')?
+            .strip_prefix('"')?
+            .strip_suffix('"')?;
+        if inner
+            .bytes()
+            .any(|byte| matches!(byte, b',' | b'"' | b'\n' | b'\r'))
+        {
+            return None;
+        }
+        Some(format!("{header}{inner}\n{rest}").into_bytes())
+    }
+
+    #[test]
+    fn force_quoted_bare_header_keeps_the_markdown_delimiter_row_protected() {
+        // A1 carries the qualified aligned delimiter that force-quotes the
+        // header, so the emitted header exposes two raw pipes that the
+        // unforced spelling hides inside Markdown's border columns.
+        let source = "\"|a \u{2502} b|\"\n\"---|---|---\"\n".as_bytes();
+        let document = parse(source);
+        assert!(document.is_bare_csv());
+        assert!(!document.has_errors(), "{:?}", document.diagnostics);
+
+        let once = canonicalize(&document).expect("valid document");
+        assert_eq!(once, "\"|a \u{2502} b|\"\n\"---|---|---\"\n".as_bytes());
+
+        let reparsed = parse(&once);
+        assert!(
+            reparsed.is_bare_csv(),
+            "canonical bare CSV must not become a Markdown table: {}",
+            String::from_utf8_lossy(&once)
+        );
+        assert_eq!(implicit_values(source), implicit_values(&once));
+        assert_eq!(canonicalize(&reparsed).expect("valid document"), once);
+    }
+
+    #[test]
+    fn force_quoted_bare_header_that_withdraws_the_signature_needs_no_extra_quoting() {
+        // Forcing the rich-marker quotes exposes the trailing border pipe as a
+        // fourth Markdown column, so the three-column delimiter row no longer
+        // completes the signature and must stay unquoted.
+        let source = b"\"#!marksheet|a|b|\"\n\"---|---|---\"\n";
+        let document = parse(source);
+        assert!(document.is_bare_csv());
+        assert!(!document.has_errors(), "{:?}", document.diagnostics);
+
+        let once = canonicalize(&document).expect("valid document");
+        assert_eq!(once, b"\"#!marksheet|a|b|\"\n---|---|---\n");
+
+        let reparsed = parse(&once);
+        assert!(reparsed.is_bare_csv(), "{}", String::from_utf8_lossy(&once));
+        assert_eq!(implicit_values(source), implicit_values(&once));
+        assert_eq!(canonicalize(&reparsed).expect("valid document"), once);
+    }
+
+    // The matrix compares raw scalar values, which is exact for the
+    // text/number spellings it holds today; a formula entry would be
+    // rewritten by canonicalization and needs `canonical_scalar`
+    // comparison instead.
+    #[test]
+    fn bare_csv_markdown_signature_quoting_is_value_form_and_quote_stable() {
+        for header in MARKDOWN_SIGNATURE_HEADERS {
+            for delimiter in MARKDOWN_SIGNATURE_DELIMITERS {
+                for trailing in [None, Some("z")] {
+                    let mut values = vec![*header, *delimiter];
+                    values.extend(trailing);
+                    let source = quoted_bare_source(&values);
+                    let document = parse(&source);
+                    assert!(document.is_bare_csv(), "{values:?}");
+                    assert!(
+                        !document.has_errors(),
+                        "{values:?}: {:?}",
+                        document.diagnostics
+                    );
+
+                    let once = canonicalize(&document).expect("valid document");
+                    let printed = String::from_utf8_lossy(&once).into_owned();
+                    let reparsed = parse(&once);
+                    assert!(
+                        reparsed.is_bare_csv(),
+                        "canonical formatting changed source form for {values:?}: {printed:?}"
+                    );
+                    assert!(
+                        !reparsed.has_errors(),
+                        "canonical formatting invalidated {values:?}: {:?}",
+                        reparsed.diagnostics
+                    );
+                    assert_eq!(
+                        implicit_values(&source),
+                        implicit_values(&once),
+                        "canonical formatting changed values for {values:?}: {printed:?}"
+                    );
+                    assert_eq!(
+                        canonicalize(&reparsed).expect("valid document"),
+                        once,
+                        "canonical formatting is not idempotent for {values:?}: {printed:?}"
+                    );
+
+                    let Some(unquoted) = without_delimiter_row_quotes(&once) else {
+                        continue;
+                    };
+                    let relaxed = parse(&unquoted);
+                    assert!(
+                        !relaxed.is_bare_csv() || relaxed.has_errors(),
+                        "protective quoting was not needed for {values:?}: {printed:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -231,7 +231,11 @@ first decoded field begins with that text MUST CSV-quote that field. A first
 decoded field beginning U+FEFF MUST likewise be quoted so its UTF-8 spelling
 cannot become a forbidden byte-order mark. When the first record has one field,
 a canonicalizer or focused editor MUST also quote a decoded spelling whose raw
-form would contain a qualified U+2502 delimiter. A canonicalizer MUST retain
+form would contain a qualified U+2502 delimiter. When the second record has one
+field, a canonicalizer or focused editor MUST likewise quote it whenever its
+unquoted raw form would complete the two-row Markdown-table signature of
+section 5.3; that signature is decided against the first record exactly as
+emitted, including any quotes the rules above force. A canonicalizer MUST retain
 or add these quotes even when ordinary CSV syntax would not otherwise require
 them, so canonicalization cannot change the selected source form or introduce
 a byte-order mark.
