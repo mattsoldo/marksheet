@@ -1,0 +1,84 @@
+{
+  "name": "marksheet",
+  "displayName": "Marksheet",
+  "description": "Validate and preview CSV, aligned-grid, Markdown-table, and extended Marksheet workbooks.",
+  "version": "0.1.0",
+  "publisher": "marksheet",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": ["Programming Languages", "Visualization"],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:marksheet",
+    "onCommand:marksheet.validate",
+    "onCommand:marksheet.preview",
+    "workspaceContains:**/*.ms"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "marksheet",
+        "aliases": ["Marksheet", "marksheet"],
+        "extensions": [".ms"],
+        "firstLine": "^#!marksheet(?:[ \\t]|$)",
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "marksheet",
+        "scopeName": "source.marksheet",
+        "path": "./syntaxes/marksheet.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      { "command": "marksheet.validate", "title": "Marksheet: Validate Workbook" },
+      { "command": "marksheet.preview", "title": "Marksheet: Open Grid Preview" }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "marksheet.preview",
+          "when": "resourceExtname == .ms || resourceExtname == .csv || resourceExtname == .md",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Marksheet",
+      "properties": {
+        "marksheet.executablePath": {
+          "type": "string",
+          "default": "marksheet",
+          "description": "Path to the Marksheet CLI executable."
+        },
+        "marksheet.validationDelay": {
+          "type": "number",
+          "default": 300,
+          "minimum": 0,
+          "maximum": 5000,
+          "description": "Milliseconds to debounce validation after an edit."
+        },
+        "marksheet.previewRows": {
+          "type": "number",
+          "default": 30,
+          "minimum": 1,
+          "maximum": 200,
+          "description": "Maximum rows requested for the grid preview."
+        },
+        "marksheet.previewColumns": {
+          "type": "number",
+          "default": 12,
+          "minimum": 1,
+          "maximum": 100,
+          "description": "Maximum columns requested for the grid preview."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

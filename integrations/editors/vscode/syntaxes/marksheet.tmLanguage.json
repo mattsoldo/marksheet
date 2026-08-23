@@ -1,0 +1,17 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Marksheet",
+  "scopeName": "source.marksheet",
+  "patterns": [
+    { "match": "^#!marksheet(?:[ \\t]+.*)?$", "name": "meta.preprocessor.marksheet" },
+    { "match": "^#.*$", "name": "comment.line.number-sign.marksheet" },
+    { "match": "^@(book|sheet|block|table|end|name|style|apply|column|row|fill|use|require|extension)\\b", "captures": { "1": { "name": "keyword.control.marksheet" } } },
+    { "match": "(?<!')=(?=[^,│|]*(?:[,│|]|$))", "name": "keyword.operator.assignment.marksheet" },
+    { "match": "\\b(TRUE|FALSE)\\b", "name": "constant.language.boolean.marksheet" },
+    { "match": "(?<![A-Za-z0-9_])-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", "name": "constant.numeric.marksheet" },
+    { "match": "#(?:REF|DIV/0|VALUE|NAME\\?|N/A|NUM|NULL|CIRC|SPILL)!?", "name": "constant.language.error.marksheet" },
+    { "match": "\\b[A-Z]+[1-9][0-9]*\\b", "name": "variable.other.cell-reference.marksheet" },
+    { "begin": "\"", "end": "\"", "name": "string.quoted.double.marksheet", "patterns": [{ "match": "\"\"|\\\\.", "name": "constant.character.escape.marksheet" }] },
+    { "match": "│|\\|", "name": "punctuation.separator.table.marksheet" }
+  ]
+}
