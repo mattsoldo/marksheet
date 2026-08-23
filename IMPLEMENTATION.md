@@ -181,8 +181,10 @@ diagnostics and editor protocols.
 
 ### 5.2 Concrete syntax tree
 
-The CST stores every byte of the input through tokens and trivia. Important
-nodes include:
+For a fully scanned document, the CST stores every byte of the input through
+tokens and trivia. Scanner resource-limit recovery may retain only the prefix
+described in section 5.4; the exact source bytes remain separately available.
+Important nodes include:
 
 ```text
 Document
@@ -239,12 +241,26 @@ an individual cap; `SyntaxLimits::unbounded()` disables all of them.
 The legacy `parse` and `parse_with_options` entry points remain explicitly
 unbounded for API compatibility. Hosts opening untrusted input should call
 `parse_with_options_and_limits`. A resource-limited result retains the exact
-source and bounded CST/source-map container spans but never exposes a semantic
-workbook. CSV limit recovery still locates the outer `@end` before declining to
-allocate decoded fields. A finite diagnostic cap reserves its final retained
-slot for an explicit resource-limit marker. Footprint overlap validation uses
-row and column interval indexes rather than pairwise scans; the 100,000
-reservations-per-sheet default bounds retained index state, while the aggregate
+source and full-document CST span, may expose only a recovered CST/source-map
+prefix, and never exposes a semantic workbook. Finite source, line, field, and
+cell caps work in combination to bound scanner structural allocation; no
+individual optional cap is a standalone global allocation guarantee. CSV limit
+recovery still locates the outer `@end` before declining to allocate decoded
+fields. A finite diagnostic cap reserves its final retained slot for an
+explicit resource-limit marker. When scanning itself exhausts that cap, the
+CST and source map retain only top-level constructs fully admitted before the
+diagnostic that triggered the marker; the triggering construct and
+the remaining suffix are omitted while the exact source bytes and full CST
+span remain available. A CSV field- or cell-limit failure is the deliberate
+exception: after locating the outer boundary without decoding fields, the
+scanner retains that one empty, bounded container through its `@end`, then
+stops without diagnosing or scanning later constructs. A diagnostic ceiling
+reached during semantic lowering prevents work on later top-level constructs
+but cannot retroactively shrink the already-built CST or source map. The
+diagnostic cap therefore bounds retained diagnostics, not parser memory by
+itself. Footprint overlap validation uses row and column interval indexes
+rather than pairwise scans; the 100,000 reservations-per-sheet default bounds
+retained index state, while the aggregate
 2,000,000-cell default also bounds the total accepted footprint area. The
 reservation ceiling includes headroom above the largest checked-in XLSX corpus
 import without restoring unbounded overlap work.

@@ -758,6 +758,7 @@ impl<'a> Builder<'a> {
     }
 
     fn finish_insertions(&mut self) {
+        let safe_eof = self.safe_eof();
         let header_is_valid = self.cst.nodes.first().is_some_and(|node| match node {
             Node::Header(line) => self.text(line.content) == Some("#!marksheet 0.1"),
             _ => false,
@@ -768,10 +769,7 @@ impl<'a> Builder<'a> {
                 .sheets
                 .first()
                 .map(|location| ByteSpan::empty(location.directive.line.start))
-                .or_else(|| {
-                    self.safe_eof()
-                        .then(|| ByteSpan::empty(self.source.len() as u64))
-                });
+                .or_else(|| safe_eof.then(|| ByteSpan::empty(self.source.len() as u64)));
         }
 
         for position in 0..self.sheet_indexes.len() {
@@ -781,10 +779,7 @@ impl<'a> Builder<'a> {
                 .sheets
                 .get(sheet_index + 1)
                 .map(|location| ByteSpan::empty(location.directive.line.start))
-                .or_else(|| {
-                    self.safe_eof()
-                        .then(|| ByteSpan::empty(self.source.len() as u64))
-                });
+                .or_else(|| safe_eof.then(|| ByteSpan::empty(self.source.len() as u64)));
             if let Some(location) = self.map.sheets.get_mut(sheet_index) {
                 location.insertion = insertion;
             }
@@ -823,13 +818,27 @@ impl<'a> Builder<'a> {
     }
 
     fn safe_eof(&self) -> bool {
-        self.source
+        if !self
+            .source
             .last()
             .is_some_and(|byte| matches!(byte, b'\n' | b'\r'))
-            && !self.cst.nodes.iter().any(|node| {
-                matches!(node, Node::CsvBlock(block) if block.terminator.is_none())
-                    || matches!(node, Node::Extension(extension) if extension.terminator.is_none())
-            })
+            || self.cst.span != Span::new(0, self.source.len())
+        {
+            return false;
+        }
+
+        let mut covered_end = 0;
+        for node in &self.cst.nodes {
+            let span = node.span();
+            if span.start != covered_end
+                || matches!(node, Node::CsvBlock(block) if block.terminator.is_none())
+                || matches!(node, Node::Extension(extension) if extension.terminator.is_none())
+            {
+                return false;
+            }
+            covered_end = span.end;
+        }
+        covered_end == self.source.len()
     }
 
     fn text(&self, span: Span) -> Option<&str> {

@@ -249,6 +249,10 @@ impl DiagnosticCollector {
         self.resource_limit_exceeded
     }
 
+    fn is_terminal(&self) -> bool {
+        self.terminal
+    }
+
     #[cfg(test)]
     fn attempts_after_terminal(&self) -> usize {
         self.attempts_after_terminal
@@ -370,8 +374,11 @@ pub fn parse_with_options(source: &[u8], options: &ParseOptions) -> ParsedDocume
 /// limits.
 ///
 /// Exceeding any limit emits `MS1101` (outer syntax) or `MS1102` (CSV), keeps
-/// the exact source and bounded CST/source-map containers, and returns no
-/// semantic workbook. No limited parse exposes a silently truncated workbook.
+/// the exact source and full-document CST span, may retain only a recovered
+/// CST/source-map prefix, and returns no semantic workbook. No limited parse
+/// exposes a silently truncated workbook. The input, line, field, and cell
+/// limits work together to bound structural scanning; the diagnostic limit by
+/// itself bounds retained diagnostics rather than all parser allocation.
 #[must_use]
 pub fn parse_with_options_and_limits(
     source: &[u8],
@@ -1953,7 +1960,7 @@ mod tests {
 
     #[test]
     fn diagnostic_flood_uses_the_reserved_final_slot_for_a_marker() {
-        let source = b"#!marksheet 0.1\nbad one\nbad two\nbad three\nbad four\n";
+        let source = b"#!marksheet 0.1\nbad one\nbad two\nbad terminal\n@sheet suffix \"Suffix\"\n";
         let limits = SyntaxLimits {
             max_diagnostics: Some(3),
             ..SyntaxLimits::unbounded()
@@ -1969,6 +1976,15 @@ mod tests {
         );
         assert_eq!(document.diagnostics.last().unwrap().code.as_str(), "MS1101");
         assert_eq!(document.cst.span, cst::Span::new(0, source.len()));
+        assert_eq!(document.cst.nodes.len(), 3);
+        assert!(matches!(document.cst.nodes[0], cst::Node::Header(_)));
+        assert!(matches!(document.cst.nodes[1], cst::Node::Recovery(_)));
+        assert!(matches!(document.cst.nodes[2], cst::Node::Recovery(_)));
+        assert_eq!(
+            document.cst.nodes[2].span().end,
+            usize::try_from(offset(source, b"bad terminal")).expect("test offset fits usize")
+        );
+        assert!(document.source_map.sheets().is_empty());
 
         let zero_budget = parse_with_options_and_limits(
             source,
@@ -1984,6 +2000,156 @@ mod tests {
             "syntax diagnostic limit exceeded"
         );
         assert!(zero_budget.workbook.is_none());
+        assert_eq!(zero_budget.cst.nodes.len(), 1);
+        assert!(matches!(zero_budget.cst.nodes[0], cst::Node::Header(_)));
+        assert!(zero_budget.source_map.sheets().is_empty());
+        assert_eq!(zero_budget.source_map.top_level_insertion(), None);
+    }
+
+    #[test]
+    fn scanner_terminal_paths_never_attempt_a_later_diagnostic() {
+        let cases = [
+            (
+                b"\xef\xbb\xbf#!marksheet 0.1\n\xff\n".as_slice(),
+                SyntaxLimits {
+                    max_diagnostics: Some(1),
+                    ..SyntaxLimits::unbounded()
+                },
+            ),
+            (
+                b"A \xe2\x94\x82 B\n\"bad \xe2\x94\x82 C\n".as_slice(),
+                SyntaxLimits {
+                    max_diagnostics: Some(1),
+                    ..SyntaxLimits::unbounded()
+                },
+            ),
+            (
+                b"A | B\n--- | ---\n1 | 2\r3 | 4\n".as_slice(),
+                SyntaxLimits {
+                    max_diagnostics: Some(1),
+                    ..SyntaxLimits::unbounded()
+                },
+            ),
+            (
+                b"bad\"one\nbad\"two\n".as_slice(),
+                SyntaxLimits {
+                    max_diagnostics: Some(2),
+                    ..SyntaxLimits::unbounded()
+                },
+            ),
+        ];
+
+        for (source, limits) in cases {
+            let mut diagnostics = DiagnosticCollector::new(limits.max_diagnostics);
+            let scanned = scanner::scan(source, &limits, &mut diagnostics);
+            assert!(diagnostics.is_terminal());
+            assert_eq!(diagnostics.attempts_after_terminal(), 0, "{source:?}");
+            assert!(scanned.cst.nodes.is_empty(), "{source:?}");
+            assert_eq!(scanned.cst.span, cst::Span::new(0, source.len()));
+        }
+    }
+
+    #[test]
+    fn top_level_cr_terminal_omits_the_triggering_line_and_suffix() {
+        let source =
+            b"#!marksheet 0.1\n# retained\n@sheet trigger \"Trigger\"\r@sheet suffix \"Suffix\"\n";
+        let limits = SyntaxLimits {
+            max_diagnostics: Some(1),
+            ..SyntaxLimits::unbounded()
+        };
+        let mut diagnostics = DiagnosticCollector::new(limits.max_diagnostics);
+        let scanned = scanner::scan(source, &limits, &mut diagnostics);
+        let source_map = SourceMap::from_cst(source, &scanned.cst);
+
+        assert!(diagnostics.is_terminal());
+        assert_eq!(diagnostics.attempts_after_terminal(), 0);
+        assert_eq!(scanned.cst.nodes.len(), 2);
+        assert!(matches!(scanned.cst.nodes[0], cst::Node::Header(_)));
+        assert!(matches!(scanned.cst.nodes[1], cst::Node::Comment(_)));
+        assert_eq!(
+            scanned.cst.nodes[1].span().end,
+            usize::try_from(offset(source, b"@sheet trigger")).expect("test offset fits usize")
+        );
+        assert!(source_map.sheets().is_empty());
+        assert!(source_map.directives().is_empty());
+        assert_eq!(source_map.top_level_insertion(), None);
+    }
+
+    #[test]
+    fn csv_diagnostic_terminal_omits_its_container_and_suffix() {
+        let source = b"#!marksheet 0.1\n@sheet first \"First\"\n@block A1 csv\nbad\"one\nbad\"two\n@end\n@sheet suffix \"Suffix\"\n";
+        let limits = SyntaxLimits {
+            max_diagnostics: Some(2),
+            ..SyntaxLimits::unbounded()
+        };
+        let mut diagnostics = DiagnosticCollector::new(limits.max_diagnostics);
+        let scanned = scanner::scan(source, &limits, &mut diagnostics);
+        let source_map = SourceMap::from_cst(source, &scanned.cst);
+
+        assert!(diagnostics.is_terminal());
+        assert_eq!(diagnostics.attempts_after_terminal(), 0);
+        assert_eq!(scanned.cst.nodes.len(), 2);
+        assert!(matches!(scanned.cst.nodes[0], cst::Node::Header(_)));
+        assert!(matches!(scanned.cst.nodes[1], cst::Node::Directive(_)));
+        assert!(source_map.csv_blocks().is_empty());
+        assert_eq!(source_map.sheets().len(), 1);
+        assert_eq!(
+            span_bytes(
+                source,
+                source_map.sheets()[0].id.expect("valid retained sheet ID"),
+            ),
+            b"first"
+        );
+        assert_eq!(
+            source_map.sheet_insertion(&SheetId::parse("first").unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn csv_grid_limit_retains_only_its_bounded_container() {
+        let source = b"#!marksheet 0.1\n@sheet first \"First\"\n@block A1 csv\nlong\n@end\r@sheet suffix \"Suffix\"\n";
+        let limits = SyntaxLimits {
+            max_csv_field_bytes: Some(1),
+            ..SyntaxLimits::unbounded()
+        };
+        let mut diagnostics = DiagnosticCollector::new(limits.max_diagnostics);
+        let scanned = scanner::scan(source, &limits, &mut diagnostics);
+        let source_map = SourceMap::from_cst(source, &scanned.cst);
+
+        assert!(diagnostics.is_terminal());
+        assert_eq!(diagnostics.attempts_after_terminal(), 0);
+        assert_eq!(scanned.cst.nodes.len(), 3);
+        let cst::Node::CsvBlock(block) = &scanned.cst.nodes[2] else {
+            panic!("expected retained bounded CSV container");
+        };
+        assert!(block.records.is_empty());
+        assert!(block.terminator.is_some());
+        assert_eq!(source_map.csv_blocks().len(), 1);
+        assert_eq!(source_map.sheets().len(), 1);
+        assert_eq!(
+            source_map.sheet_insertion(&SheetId::parse("first").unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn extension_missing_terminator_terminal_omits_the_container_and_suffix() {
+        let source = b"#!marksheet 0.1\n@extension charts@1 \"chart\"\npayload\n@end\r@sheet suffix \"Suffix\"\n";
+        let limits = SyntaxLimits {
+            max_diagnostics: Some(1),
+            ..SyntaxLimits::unbounded()
+        };
+        let mut diagnostics = DiagnosticCollector::new(limits.max_diagnostics);
+        let scanned = scanner::scan(source, &limits, &mut diagnostics);
+        let source_map = SourceMap::from_cst(source, &scanned.cst);
+
+        assert!(diagnostics.is_terminal());
+        assert_eq!(diagnostics.attempts_after_terminal(), 0);
+        assert_eq!(scanned.cst.nodes.len(), 1);
+        assert!(matches!(scanned.cst.nodes[0], cst::Node::Header(_)));
+        assert!(source_map.extensions().is_empty());
+        assert!(source_map.sheets().is_empty());
     }
 
     #[test]

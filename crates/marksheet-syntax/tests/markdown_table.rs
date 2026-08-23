@@ -369,12 +369,8 @@ fn markdown_form_survives_limits_and_lone_carriage_return_recovery() {
     );
     assert!(diagnostic_limited.resource_limit_exceeded());
     assert!(diagnostic_limited.workbook.is_none());
-    let marksheet_syntax::cst::Node::MarkdownTable(table) = &diagnostic_limited.cst.nodes[0] else {
-        panic!("expected Markdown-table CST")
-    };
-    assert!(table.header.is_none());
-    assert!(table.delimiter.is_none());
-    assert!(table.records.is_empty());
+    assert!(diagnostic_limited.cst.nodes.is_empty());
+    assert!(diagnostic_limited.source_map.markdown_table().is_none());
 }
 
 #[test]

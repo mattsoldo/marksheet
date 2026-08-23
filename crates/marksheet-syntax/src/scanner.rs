@@ -63,23 +63,27 @@ pub(crate) fn scan(
             Span::new(0, 3),
         ));
     }
-    if let Err(utf8_error) = std::str::from_utf8(source) {
-        let start = utf8_error.valid_up_to();
-        let end = utf8_error
-            .error_len()
-            .map_or(source.len(), |len| start + len);
-        scanner.diagnostics.push(error(
-            "MS1003",
-            "document is not valid UTF-8",
-            Span::new(start, end),
-        ));
+    if !scanner.diagnostics.is_terminal() {
+        if let Err(utf8_error) = std::str::from_utf8(source) {
+            let start = utf8_error.valid_up_to();
+            let end = utf8_error
+                .error_len()
+                .map_or(source.len(), |len| start + len);
+            scanner.diagnostics.push(error(
+                "MS1003",
+                "document is not valid UTF-8",
+                Span::new(start, end),
+            ));
+        }
     }
 
-    match source_form {
-        SourceForm::Extended => scanner.run(),
-        SourceForm::AlignedGrid => scanner.scan_aligned_grid(),
-        SourceForm::MarkdownTable => scanner.scan_markdown_table(),
-        SourceForm::BareCsv => scanner.scan_bare_csv(),
+    if !scanner.diagnostics.is_terminal() {
+        match source_form {
+            SourceForm::Extended => scanner.run(),
+            SourceForm::AlignedGrid => scanner.scan_aligned_grid(),
+            SourceForm::MarkdownTable => scanner.scan_markdown_table(),
+            SourceForm::BareCsv => scanner.scan_bare_csv(),
+        }
     }
     ScanResult {
         cst: Cst {
@@ -313,9 +317,11 @@ struct Scanner<'source, 'diagnostics> {
 impl Scanner<'_, '_> {
     fn run(&mut self) {
         let mut first = true;
-        while self.offset < self.source.len() {
+        while self.offset < self.source.len() && !self.diagnostics.is_terminal() {
             let line = physical_line(self.source, self.offset);
-            self.diagnose_line_ending(line);
+            if !self.diagnose_line_ending(line) {
+                break;
+            }
             let content = &self.source[line.content.range()];
 
             if first && content.starts_with(b"#!marksheet") {
@@ -346,12 +352,15 @@ impl Scanner<'_, '_> {
                     self.offset = line.span.end;
                 }
             } else {
-                self.nodes.push(Node::Recovery(line));
                 self.diagnostics.push(error(
                     "MS1101",
                     "expected a directive, comment, or blank line",
                     line.content,
                 ));
+                if self.diagnostics.is_terminal() {
+                    break;
+                }
+                self.nodes.push(Node::Recovery(line));
                 self.offset = line.span.end;
             }
             first = false;
@@ -360,19 +369,23 @@ impl Scanner<'_, '_> {
 
     fn scan_bare_csv(&mut self) {
         let body = Span::new(0, self.source.len());
-        let records = if self.diagnostics.resource_limit_exceeded() {
-            Vec::new()
-        } else if self.limits.max_csv_field_bytes.is_none() && self.limits.max_csv_cells.is_none() {
-            parse_csv(self.source, body, self.diagnostics).0
-        } else if let Err(limit) =
-            check_csv_limits(self.source, body, self.limits, &mut self.csv_cells)
-        {
-            self.diagnostics
-                .resource_limit("MS1102", limit.message, limit.span);
-            Vec::new()
-        } else {
-            parse_csv(self.source, body, self.diagnostics).0
-        };
+        let mut retain_limited_container = false;
+        let records =
+            if self.limits.max_csv_field_bytes.is_none() && self.limits.max_csv_cells.is_none() {
+                parse_csv(self.source, body, self.diagnostics).0
+            } else if let Err(limit) =
+                check_csv_limits(self.source, body, self.limits, &mut self.csv_cells)
+            {
+                self.diagnostics
+                    .resource_limit("MS1102", limit.message, limit.span);
+                retain_limited_container = true;
+                Vec::new()
+            } else {
+                parse_csv(self.source, body, self.diagnostics).0
+            };
+        if self.diagnostics.is_terminal() && !retain_limited_container {
+            return;
+        }
         self.nodes.push(Node::BareCsv(BareCsv {
             body,
             records,
@@ -383,19 +396,23 @@ impl Scanner<'_, '_> {
 
     fn scan_aligned_grid(&mut self) {
         let body = Span::new(0, self.source.len());
-        let records = if self.diagnostics.resource_limit_exceeded() {
-            Vec::new()
-        } else if self.limits.max_csv_field_bytes.is_none() && self.limits.max_csv_cells.is_none() {
-            parse_aligned_grid(self.source, body, self.diagnostics)
-        } else if let Err(limit) =
-            check_aligned_grid_limits(self.source, body, self.limits, &mut self.csv_cells)
-        {
-            self.diagnostics
-                .resource_limit("MS1102", limit.message, limit.span);
-            Vec::new()
-        } else {
-            parse_aligned_grid(self.source, body, self.diagnostics)
-        };
+        let mut retain_limited_container = false;
+        let records =
+            if self.limits.max_csv_field_bytes.is_none() && self.limits.max_csv_cells.is_none() {
+                parse_aligned_grid(self.source, body, self.diagnostics)
+            } else if let Err(limit) =
+                check_aligned_grid_limits(self.source, body, self.limits, &mut self.csv_cells)
+            {
+                self.diagnostics
+                    .resource_limit("MS1102", limit.message, limit.span);
+                retain_limited_container = true;
+                Vec::new()
+            } else {
+                parse_aligned_grid(self.source, body, self.diagnostics)
+            };
+        if self.diagnostics.is_terminal() && !retain_limited_container {
+            return;
+        }
         self.nodes.push(Node::AlignedGrid(AlignedGrid {
             body,
             records,
@@ -406,19 +423,23 @@ impl Scanner<'_, '_> {
 
     fn scan_markdown_table(&mut self) {
         let body = Span::new(0, self.source.len());
-        let parsed = if self.diagnostics.resource_limit_exceeded() {
-            None
-        } else if self.limits.max_csv_field_bytes.is_none() && self.limits.max_csv_cells.is_none() {
-            parse_markdown_table(self.source, body, self.diagnostics)
-        } else if let Err(limit) =
-            check_markdown_table_limits(self.source, body, self.limits, &mut self.csv_cells)
-        {
-            self.diagnostics
-                .resource_limit("MS1102", limit.message, limit.span);
-            None
-        } else {
-            parse_markdown_table(self.source, body, self.diagnostics)
-        };
+        let mut retain_limited_container = false;
+        let parsed =
+            if self.limits.max_csv_field_bytes.is_none() && self.limits.max_csv_cells.is_none() {
+                parse_markdown_table(self.source, body, self.diagnostics)
+            } else if let Err(limit) =
+                check_markdown_table_limits(self.source, body, self.limits, &mut self.csv_cells)
+            {
+                self.diagnostics
+                    .resource_limit("MS1102", limit.message, limit.span);
+                retain_limited_container = true;
+                None
+            } else {
+                parse_markdown_table(self.source, body, self.diagnostics)
+            };
+        if self.diagnostics.is_terminal() && !retain_limited_container {
+            return;
+        }
         let (header, delimiter, records) = parsed.map_or((None, None, Vec::new()), |parsed| {
             (Some(parsed.0), Some(parsed.1), parsed.2)
         });
@@ -435,7 +456,7 @@ impl Scanner<'_, '_> {
     /// Only LF and CRLF are valid line endings, so a lone carriage return is an
     /// error rather than a third spelling that canonical output would silently
     /// rewrite. The CSV layer reports the same problem for records.
-    fn diagnose_line_ending(&mut self, line: Line) {
+    fn diagnose_line_ending(&mut self, line: Line) -> bool {
         if &self.source[line.newline.range()] == b"\r" {
             self.diagnostics.push(error(
                 "MS1004",
@@ -443,6 +464,7 @@ impl Scanner<'_, '_> {
                 line.newline,
             ));
         }
+        !self.diagnostics.is_terminal()
     }
 
     fn scan_csv(&mut self, directive: Directive, kind: CsvKind) {
@@ -460,28 +482,39 @@ impl Scanner<'_, '_> {
             find_csv_terminator(self.source, body_start)
         };
         let body = Span::new(body_start, body_end);
-        let (records, malformed_csv) = if self.diagnostics.resource_limit_exceeded() {
-            (Vec::new(), false)
-        } else if self.limits.max_csv_field_bytes.is_none() && self.limits.max_csv_cells.is_none() {
-            parse_csv(self.source, body, self.diagnostics)
-        } else if let Err(limit) =
-            check_csv_limits(self.source, body, self.limits, &mut self.csv_cells)
-        {
-            self.diagnostics
-                .resource_limit("MS1102", limit.message, limit.span);
-            (Vec::new(), false)
-        } else {
-            parse_csv(self.source, body, self.diagnostics)
-        };
-        if terminator.is_none() && !malformed_csv {
+        let mut retain_limited_container = false;
+        let (records, malformed_csv) =
+            if self.limits.max_csv_field_bytes.is_none() && self.limits.max_csv_cells.is_none() {
+                parse_csv(self.source, body, self.diagnostics)
+            } else if let Err(limit) =
+                check_csv_limits(self.source, body, self.limits, &mut self.csv_cells)
+            {
+                self.diagnostics
+                    .resource_limit("MS1102", limit.message, limit.span);
+                retain_limited_container = true;
+                (Vec::new(), false)
+            } else {
+                parse_csv(self.source, body, self.diagnostics)
+            };
+        if self.diagnostics.is_terminal() && !retain_limited_container {
+            return;
+        }
+        if !self.diagnostics.is_terminal() && terminator.is_none() && !malformed_csv {
             self.diagnostics.push(error(
                 "MS1102",
                 "CSV block is missing its @end terminator",
                 directive.line.content,
             ));
         }
-        if let Some(terminator) = terminator {
-            self.diagnose_line_ending(terminator);
+        if self.diagnostics.is_terminal() && !retain_limited_container {
+            return;
+        }
+        if !self.diagnostics.is_terminal() {
+            if let Some(terminator) = terminator {
+                if !self.diagnose_line_ending(terminator) {
+                    return;
+                }
+            }
         }
         let end = terminator.map_or(self.source.len(), |line| line.span.end);
         self.nodes.push(Node::CsvBlock(CsvBlock {
@@ -510,8 +543,13 @@ impl Scanner<'_, '_> {
                 directive.line.content,
             ));
         }
+        if self.diagnostics.is_terminal() {
+            return;
+        }
         if let Some(terminator) = terminator {
-            self.diagnose_line_ending(terminator);
+            if !self.diagnose_line_ending(terminator) {
+                return;
+            }
         }
         let end = terminator.map_or(self.source.len(), |line| line.span.end);
         self.nodes.push(Node::Extension(ExtensionBlock {
