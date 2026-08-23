@@ -5851,13 +5851,13 @@ fn resolve_name_target(
         if skipped_sheets.contains(&sheet_ids[sheet_index]) {
             return Err(format!("it targets omitted sheet {sheet:?}"));
         }
-        let range = if source.local_sheet.is_some() {
-            parse_xlsx_fully_absolute_range(&area)
-                .ok_or_else(|| "it is not a fully absolute finite A1 target".to_owned())?
-        } else {
-            Range::parse(&area.replace('$', ""))
-                .map_err(|_| "it is not a finite A1 target".to_owned())?
-        };
+        // An explicitly qualified global name is still relative to the
+        // caller when either A1 axis lacks `$`. A Marksheet name target is
+        // fixed, so the scope does not make a relative or mixed A1 target
+        // safe to promote: only a fully absolute target preserves Excel's
+        // meaning for both local and global names.
+        let range = parse_xlsx_fully_absolute_range(&area)
+            .ok_or_else(|| "it is not a fully absolute finite A1 target".to_owned())?;
         if !coordinate_in_xlsx_grid(range.start) || !coordinate_in_xlsx_grid(range.end) {
             return Err("its target exceeds the XLSX grid".to_owned());
         }
@@ -16979,6 +16979,56 @@ mod tests {
     }
 
     #[test]
+    fn omitted_relative_global_name_does_not_shadow_a_promoted_local_name() {
+        let package = local_name_package("'Data'!$A$1");
+        let workbook =
+            package_text(&package, "xl/workbook.xml").replace("'Other'!$A$1", "'Other'!A1");
+        assert!(workbook.contains("'Other'!A1"), "{workbook}");
+        let bytes = rewrite_package(&package, &[("xl/workbook.xml", &workbook)], &[]);
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+
+        // The global `local_note` is omitted, while the Data-scoped spelling
+        // remains a distinct promoted name. Calls in Data and explicit Data
+        // qualifiers elsewhere must keep reaching that local name.
+        assert_eq!(imported.value.names.len(), 1);
+        assert_ne!(imported.value.names[0].id.as_str(), "local_note");
+        assert_eq!(omitted_name_details(&imported.report).len(), 1);
+        let engine = ReferenceCalcEngine;
+        let prepared = engine.prepare(&imported.value, CalcLimits::default());
+        assert!(
+            prepared.diagnostics.is_empty(),
+            "{:?}",
+            prepared.diagnostics
+        );
+        let mut calculation = prepared.calculation.unwrap();
+        for (sheet, cell, expected) in [
+            ("data", "B1", CalcValue::Number(20.0)),
+            ("other", "B1", CalcValue::Error(CellError::Name)),
+            ("other", "C1", CalcValue::Number(50.0)),
+            ("other", "D1", CalcValue::Number(60.0)),
+        ] {
+            let result = engine.calculate(
+                &mut calculation,
+                &CalculationRequest::new(
+                    SheetId::parse(sheet).unwrap(),
+                    Range::parse(cell).unwrap(),
+                ),
+            );
+            assert_eq!(result.cells[0].value, expected, "{sheet}!{cell}");
+        }
+
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        let reimported = import_xlsx(&reexported.value, ConversionLimits::default()).unwrap();
+        assert_eq!(reimported.value.names.len(), 1);
+        let prepared = engine.prepare(&reimported.value, CalcLimits::default());
+        assert!(
+            prepared.diagnostics.is_empty(),
+            "{:?}",
+            prepared.diagnostics
+        );
+    }
+
+    #[test]
     fn generated_local_id_never_captures_an_unresolved_name_on_another_sheet() {
         let package = local_name_package("'Data'!$A$1");
         let other = package_text(&package, "xl/worksheets/sheet2.xml").replace(
@@ -17144,6 +17194,10 @@ mod tests {
         let headers =
             BTreeMap::from([(sales_id, TableHeaderIndex::from_iter(["Amount".to_owned()]))]);
         let unsupported = [
+            ("qualified_relative", "Data!A1"),
+            ("qualified_column_relative", "Data!$A1"),
+            ("qualified_row_relative", "Data!A$1"),
+            ("qualified_mixed_range", "Data!$A$1:B$2"),
             ("whole_column", "Data!$A:$A"),
             ("multi_area", "Data!$A$1,Data!$C$3"),
             ("unknown_sheet", "Missing!$A$1"),
@@ -17261,6 +17315,56 @@ mod tests {
         // The substitution keeps the artifact exportable; an unresolved name
         // reference would not survive the XLSX writer.
         export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+    }
+
+    #[test]
+    fn relative_or_mixed_global_name_targets_are_omitted_and_references_replaced() {
+        // Even with a sheet qualifier, Excel resolves any A1 axis without a
+        // `$` from the calling cell. None of these may become a fixed
+        // Marksheet name target.
+        for target in ["'Data'!A1", "'Data'!$A1", "'Data'!A$1", "'Data'!A1:$A$2"] {
+            let imported =
+                import_with_name_target(target).unwrap_or_else(|error| panic!("{target}: {error}"));
+
+            assert!(imported.value.names.is_empty(), "{target}");
+            let values: Vec<_> = imported.value.sheets[0]
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    SheetItem::Block(block) => Some(&block.cells),
+                    _ => None,
+                })
+                .flat_map(|rows| rows.iter())
+                .flat_map(|row| row.iter())
+                .map(|cell| cell.value.clone())
+                .collect();
+            assert!(
+                values.contains(&Value::Error(CellError::Name)),
+                "{target}: {values:?}"
+            );
+            let outcomes = formula_outcomes_at(
+                &imported.report,
+                &ConversionLocation::cell(
+                    SheetId::parse("data").unwrap(),
+                    Coordinate::parse("A3").unwrap(),
+                ),
+            );
+            assert_eq!(outcomes.len(), 1, "{target}: {outcomes:?}");
+            assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+            assert!(
+                outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("omitted defined name"))
+            );
+            assert!(
+                omitted_name_details(&imported.report).iter().any(|detail| {
+                    detail.contains("fully absolute") && detail.contains("total")
+                })
+            );
+            export_xlsx(&imported.value, ConversionLimits::default())
+                .unwrap_or_else(|error| panic!("{target}: {error}"));
+        }
     }
 
     /// A translated formula the importer later destroys must not leave its
