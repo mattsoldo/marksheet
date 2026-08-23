@@ -118,19 +118,22 @@ prototype validates the design.
 
 Before outer scanning, the parser selects a source form from content. A source
 beginning with the reserved `#!marksheet` marker uses the extended scanner. A
-remaining source whose first physical row contains a whitespace-qualified
-U+2502 delimiter outside a valid whole-cell JSON string or complete RFC 4180
-quoted CSV field uses the aligned-grid scanner. Otherwise, a valid two-row
-Markdown header/delimiter signature uses the Markdown-table scanner. All other
-source uses the bare CSV scanner. The three implicit forms lower to the
-`sheet1`, `"Sheet 1"`, A1 block defined by the format specification. Filename
-extensions do not participate in this decision.
+remaining valid first logical CSV record containing an actual comma delimiter
+rules out aligned-grid selection. If it is not ruled out this way, a source
+whose first physical row contains a whitespace-qualified U+2502 delimiter
+outside a valid whole-cell JSON string or complete RFC 4180 quoted CSV field
+uses the aligned-grid scanner. A remaining valid two-row Markdown
+header/delimiter signature uses the Markdown-table scanner. All other source
+uses the bare CSV scanner. RFC 4180 quoted-field shielding applies only while
+deciding whether to select the aligned-grid scanner. The three implicit forms
+lower to the `sheet1`, `"Sheet 1"`, A1 block defined by the format
+specification. Filename extensions do not participate in this decision.
 
 Input-byte and physical-line limits are admitted before exact markerless
 classification, so a rejected markerless input retains only the neutral bare
-CSV recovery profile and never exposes a semantic workbook. Exact CSV-record
-and aligned-signature probes are allocation-free after those global limits
-admit the source.
+CSV recovery profile and never exposes a semantic workbook. Exact CSV-record,
+aligned-signature, and Markdown-signature probes are allocation-free after
+those global limits admit the source.
 
 The extended scanner recognizes the first physical line as the version-header
 position; later column-one `#` lines are comments even when their text begins
@@ -425,6 +428,16 @@ No parse error should require throwing away successfully recovered structure.
 `EditResult` contains minimal text edits as ordered nonoverlapping byte ranges,
 the updated semantic view, and new diagnostics. Language-server and browser
 clients can apply the same patch representation.
+
+### 9.1 Source-form API migration
+
+`SourceForm` and the public `cst::Node` enum are intentionally exhaustive.
+Consumers upgrading to this Draft 0.1 surface must handle the `AlignedGrid` and
+`MarkdownTable` variants alongside `Extended` and `BareCsv`. `CellLocation`
+also exposes `field`, `token`, `segment`, and edge-padding spans so focused
+editors can distinguish a grid cell's semantic token from its authored layout;
+clients that constructed or destructured this public struct must account for
+those fields.
 
 The WebAssembly API should expose owned handles and batched calls rather than a
 fine-grained getter for every cell. Crossing the JavaScript/Wasm boundary once

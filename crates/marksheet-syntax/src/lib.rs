@@ -54,7 +54,7 @@ pub enum SourceForm {
 /// Why a bare CSV document cannot be promoted to rich Marksheet source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PromoteBareCsvError {
-    /// The parsed input was selected as the rich Marksheet profile.
+    /// The parsed input was selected as a source form other than bare CSV.
     NotBareCsv,
     /// The bare CSV source has diagnostics, so wrapping it would give a
     /// malformed document a misleading new representation.
@@ -133,9 +133,12 @@ pub struct SyntaxLimits {
     pub max_physical_lines: Option<usize>,
     /// Maximum raw bytes in one grid field. For CSV this includes CSV quotes
     /// and embedded newlines; for aligned-grid source it includes the complete
-    /// padded segment. It excludes the following delimiter or record newline.
+    /// padded segment; for Markdown tables it includes each complete padded
+    /// header, delimiter-row, or body-cell segment. It excludes the following
+    /// structural delimiter or record newline.
     pub max_csv_field_bytes: Option<usize>,
-    /// Maximum grid fields decoded across the complete document.
+    /// Maximum grid fields admitted across the complete document, including
+    /// nonsemantic Markdown delimiter-row segments.
     pub max_csv_cells: Option<usize>,
     /// Maximum retained diagnostics. A finite value reserves its final slot
     /// for a visible resource-limit marker; zero is treated as one so the
@@ -423,9 +426,9 @@ pub fn lossless_bytes(document: &ParsedDocument) -> &[u8] {
 ///
 /// # Errors
 ///
-/// Returns [`PromoteBareCsvError::NotBareCsv`] for an already-rich document
-/// and [`PromoteBareCsvError::InvalidDocument`] when the bare source has
-/// diagnostics.
+/// Returns [`PromoteBareCsvError::NotBareCsv`] when the document selected a
+/// source form other than bare CSV and [`PromoteBareCsvError::InvalidDocument`]
+/// when the bare source has diagnostics.
 pub fn promote_bare_csv(document: &ParsedDocument) -> Result<Vec<u8>, PromoteBareCsvError> {
     if !document.is_bare_csv() {
         return Err(PromoteBareCsvError::NotBareCsv);

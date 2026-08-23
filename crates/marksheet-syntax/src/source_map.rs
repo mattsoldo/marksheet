@@ -27,7 +27,12 @@ pub struct DirectiveLocation {
     pub arguments: ByteSpan,
 }
 
-/// The exact CSV field that authored a cell.
+/// Exact source spans for the grid cell that authored a workbook cell.
+///
+/// This covers CSV fields in explicit and bare CSV source, plus the semantic
+/// header and body cells of markerless aligned-grid and Markdown-table source.
+/// Markdown's delimiter row is table metadata and therefore has no cell
+/// location.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CellLocation {
     /// Field spelling, including CSV quotes when present, or the trimmed token
@@ -45,8 +50,8 @@ pub struct CellLocation {
     pub trailing_padding: ByteSpan,
     /// Record spelling, excluding its record-ending newline.
     pub record: ByteSpan,
-    /// The enclosing `@block` or `@table` construct, or the complete bare CSV
-    /// payload for a bare-CSV document.
+    /// The enclosing `@block` or `@table` construct, or the complete implicit
+    /// bare-CSV, aligned-grid, or Markdown-table payload.
     pub container: ByteSpan,
 }
 
@@ -204,7 +209,9 @@ struct CellKey {
 /// a keyed lookup returns `None` for duplicate authored keys, because choosing
 /// one declaration would be a guess.  The ordered location collections still
 /// expose every syntactically recognized occurrence for diagnostics and repair
-/// tooling.
+/// tooling. For markerless tables, [`Self::aligned_grid`] and
+/// [`Self::markdown_table`] identify the implicit payload while
+/// [`Self::cell`] exposes authored header and body cells.
 #[derive(Clone, Debug, Default)]
 pub struct SourceMap {
     directives: Vec<DirectiveLocation>,

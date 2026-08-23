@@ -47,10 +47,14 @@ whose first physical line begins with that prefix is parsed as extended
 Marksheet and MUST satisfy the version-header rules; an unsupported or malformed
 header MUST NOT fall back to another source form.
 
-Otherwise, a document whose first physical line contains an aligned-grid
-delimiter as defined in section 5.2 is parsed as aligned-grid Marksheet. The
-delimiter MUST occur outside a valid whole-cell JSON string or a complete RFC
-4180 quoted CSV field.
+Otherwise, a valid first logical CSV record containing an actual comma
+delimiter rules out aligned-grid selection. If aligned-grid selection is not
+ruled out this way, a document whose first physical line contains an
+aligned-grid delimiter as defined in section 5.2 is parsed as aligned-grid
+Marksheet. The delimiter MUST occur outside a valid whole-cell JSON string or a
+complete RFC 4180 quoted CSV field. This CSV rule declines only aligned-grid
+selection; a document that did not select aligned-grid is still eligible for
+Markdown-table selection.
 
 Otherwise, a document whose first two physical lines form the Markdown-table
 signature defined in section 5.3 is parsed as Markdown-table Marksheet.
@@ -261,10 +265,12 @@ selects the aligned-grid source form. An invalid quoted span does not shield a
 qualified delimiter during detection and is diagnosed after the form is
 selected.
 
-During source-form selection only, a complete RFC 4180 quoted CSV field also
-shields candidate delimiters, including when it spans physical lines. This
-keeps valid rectangular CSV in the bare form. Once aligned-grid is selected,
-only the whole-cell JSON rule defines quoted aligned cells.
+During aligned-grid source-form selection only, a complete RFC 4180 quoted CSV
+field also shields candidate delimiters, including when it spans physical
+lines. A valid first logical CSV record containing a comma delimiter declines
+aligned-grid selection before this signature is considered. Once aligned-grid
+is selected, only the whole-cell JSON rule defines quoted aligned cells; RFC
+4180 quoting has no aligned-cell meaning.
 
 Every structural delimiter separates cells, including at a row edge:
 
@@ -292,9 +298,11 @@ literal spelling.
 Writers MUST JSON-quote a cell when preserving significant leading or trailing
 ASCII space or tab, a physical newline or control character, a leading quote,
 or a literal `│` that could become structural. Writers SHOULD conservatively
-quote any scalar containing `│`. The first cell MUST also be quoted when its
-decoded spelling begins with `#!marksheet` or U+FEFF, so serialization cannot
-select the extended form or introduce a byte-order mark.
+quote any scalar containing `│`. To preserve aligned-grid selection, writers
+MUST JSON-quote a comma-containing scalar in the first row. The first cell
+MUST also be quoted when its decoded spelling begins with `#!marksheet` or
+U+FEFF, so serialization cannot select the extended form or introduce a
+byte-order mark.
 
 An aligned-grid document MUST contain at least one record, and every record
 MUST have the same positive field count. A blank physical row is therefore a
