@@ -3116,9 +3116,19 @@ fn normalize_combined_patches(
     Ok(normalized)
 }
 
+/// Compares two authored scalars for the exact equality a no-op edit needs.
+///
+/// `Value`'s derived equality is too coarse for two variants: `f64` makes
+/// `-0.0` equal `0.0` and every NaN unequal to itself, and `time` compares
+/// `DateTime`s by instant alone.
 fn values_equal(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Number(left), Value::Number(right)) => left.to_bits() == right.to_bits(),
+        // The stored offset is part of a DateTime's exact typed value, so the
+        // same instant spelled under a different offset is a real edit.
+        (Value::DateTime(left), Value::DateTime(right)) => {
+            left == right && left.offset() == right.offset()
+        }
         _ => left == right,
     }
 }
@@ -3254,6 +3264,7 @@ fn patch_error(error: &PatchError) -> EditError {
 mod tests {
     use super::*;
     use marksheet_model::FormulaSource;
+    use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
     fn coordinate(value: &str) -> Coordinate {
         Coordinate::parse(value).unwrap()
@@ -3572,6 +3583,52 @@ mod tests {
 
         assert!(!result.changed());
         assert!(result.patches.is_empty());
+        assert_undo(&result, source);
+    }
+
+    /// A `DateTime`'s stored offset is part of its value, so respelling the same
+    /// instant under a different offset is a real edit rather than a no-op.
+    /// `time::OffsetDateTime` compares instants alone, which would otherwise
+    /// let the planner drop the operation and commit an empty patch set.
+    #[test]
+    fn set_cell_rewrites_a_datetime_that_changes_only_its_stored_offset() {
+        let source =
+            b"#!marksheet 0.1\n@sheet data \"Data\"\n@block A1 csv\n2026-08-16T14:30:00Z\n@end\n";
+        let utc = OffsetDateTime::parse("2026-08-16T14:30:00Z", &Rfc3339).expect("valid datetime");
+        let shifted = utc.to_offset(UtcOffset::from_hms(-4, 0, 0).expect("valid offset"));
+        assert_eq!(utc, shifted, "time compares instants");
+
+        let authored = Value::parse_strict("2026-08-16T14:30:00Z");
+        assert!(
+            matches!(
+                authored,
+                Ok(Value::DateTime(datetime))
+                    if datetime == utc && datetime.offset() == UtcOffset::UTC
+            ),
+            "the source scalar must author the UTC DateTime, not text: {authored:?}"
+        );
+        assert!(!values_equal(
+            &Value::DateTime(utc),
+            &Value::DateTime(shifted)
+        ));
+
+        let result = execute_one(
+            source,
+            EditOperation::SetCell {
+                sheet: sheet("data"),
+                coordinate: coordinate("A1"),
+                value: Value::DateTime(shifted),
+            },
+        );
+
+        assert!(result.changed());
+        assert_eq!(result.patches.patches().len(), 1);
+        assert!(
+            result
+                .source
+                .windows(25)
+                .any(|window| window == b"2026-08-16T10:30:00-04:00")
+        );
         assert_undo(&result, source);
     }
 
