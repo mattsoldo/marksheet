@@ -94,15 +94,23 @@ impl InverseTransaction {
     ///
     /// # Errors
     ///
-    /// Returns [`LimitedInverseEditError::ResourceLimit`] when the patched
-    /// candidate source exceeds a configured parser limit, without exposing a
-    /// partial result.
+    /// Returns [`LimitedInverseEditError::ResourceLimit`] when either the
+    /// exact base source or the patched candidate source exceeds a configured
+    /// parser limit, without exposing a partial result. A limited base takes
+    /// precedence over patch preconditions and application, because bounded
+    /// inverse execution does not operate on an unadmitted source snapshot.
     pub fn execute_with_parse_options_and_limits(
         &self,
         source: &[u8],
         options: &ParseOptions,
         limits: &SyntaxLimits,
     ) -> Result<InverseEditResult, LimitedInverseEditError> {
+        let base = parse_with_options_and_limits(source, options, limits);
+        if base.resource_limit_exceeded() {
+            return Err(LimitedInverseEditError::ResourceLimit(
+                EditResourceLimit::new(EditParsePhase::Base, base.diagnostics),
+            ));
+        }
         let (edited, reverse) = self
             .patches
             .apply_with_inverse(source)
@@ -200,7 +208,8 @@ impl std::error::Error for InverseEditError {}
 pub enum LimitedInverseEditError {
     /// The inverse failed for an existing inverse-edit reason.
     Inverse(InverseEditError),
-    /// The patched candidate source exceeded a configured parser limit.
+    /// The exact base or patched candidate source exceeded a configured parser
+    /// limit.
     ResourceLimit(EditResourceLimit),
 }
 

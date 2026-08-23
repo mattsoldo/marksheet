@@ -427,8 +427,11 @@ impl EditSession {
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryErrorKind::NothingToUndo`] for an empty history, or
-    /// [`HistoryErrorKind::PatchPrecondition`] when external bytes changed.
+    /// Returns [`HistoryErrorKind::NothingToUndo`] for an empty history,
+    /// [`HistoryErrorKind::InvalidSource`] when the current source exceeds the
+    /// fixed parser limits before inverse patch validation, or
+    /// [`HistoryErrorKind::PatchPrecondition`] when admitted external bytes
+    /// changed.
     pub fn undo_edit(&mut self) -> Result<InverseEditResult, HistoryError> {
         let mut entry = self
             .undo
@@ -474,8 +477,11 @@ impl EditSession {
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryErrorKind::NothingToRedo`] for an empty redo stack, or
-    /// [`HistoryErrorKind::PatchPrecondition`] when external bytes changed.
+    /// Returns [`HistoryErrorKind::NothingToRedo`] for an empty redo stack,
+    /// [`HistoryErrorKind::InvalidSource`] when the current source exceeds the
+    /// fixed parser limits before inverse patch validation, or
+    /// [`HistoryErrorKind::PatchPrecondition`] when admitted external bytes
+    /// changed.
     pub fn redo_edit(&mut self) -> Result<InverseEditResult, HistoryError> {
         let mut entry = self
             .redo
@@ -929,7 +935,11 @@ fn history_inverse_error(
     let error = match error {
         LimitedInverseEditError::Inverse(error) => error,
         LimitedInverseEditError::ResourceLimit(limit) => {
-            return HistoryError::from_resource_limit(HistoryErrorKind::Edit, limit);
+            let kind = match limit.phase() {
+                EditParsePhase::Base => HistoryErrorKind::InvalidSource,
+                EditParsePhase::Result => HistoryErrorKind::Edit,
+            };
+            return HistoryError::from_resource_limit(kind, limit);
         }
     };
     let kind = match error.kind {

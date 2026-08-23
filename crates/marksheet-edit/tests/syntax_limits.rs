@@ -114,6 +114,23 @@ fn limited_transaction_reports_base_and_candidate_parser_limits_without_partial_
     assert_eq!(diagnostic_codes(inverse_limit.diagnostics()), ["MS1102"]);
     assert!(inverse_error.inverse().is_none());
 
+    let committed = set_a1(Value::Text("long".to_owned()))
+        .execute(SOURCE)
+        .expect("legacy execution remains unbounded");
+    let inverse_base_error = committed
+        .inverse_transaction
+        .execute_with_parse_options_and_limits(&committed.source, &ParseOptions::default(), &limits)
+        .expect_err("inverse base field exceeds the configured field limit");
+    let inverse_base_limit = inverse_base_error
+        .resource_limit()
+        .expect("structured inverse base limit");
+    assert_eq!(inverse_base_limit.phase(), EditParsePhase::Base);
+    assert_eq!(
+        diagnostic_codes(inverse_base_limit.diagnostics()),
+        ["MS1102"]
+    );
+    assert!(inverse_base_error.inverse().is_none());
+
     let cell_limits = SyntaxLimits {
         max_csv_cells: Some(2),
         ..SyntaxLimits::unbounded()
@@ -385,8 +402,8 @@ fn limited_session_preserves_history_when_rebase_or_undo_hits_a_limit() {
     session.replace_source(LONG_FIELD_SOURCE);
     let undo_error = session
         .undo_edit()
-        .expect_err("changed source exceeds the session limit during undo diagnosis");
-    assert_eq!(undo_error.kind, HistoryErrorKind::PatchPrecondition);
+        .expect_err("changed source exceeds the session limit before undo patch validation");
+    assert_eq!(undo_error.kind, HistoryErrorKind::InvalidSource);
     assert_eq!(
         undo_error.resource_limit().map(EditResourceLimit::phase),
         Some(EditParsePhase::Base)
@@ -429,8 +446,8 @@ fn limited_rebase_candidate_and_redo_failures_leave_history_untouched() {
     session.replace_source(LONG_FIELD_SOURCE);
     let redo_error = session
         .redo_edit()
-        .expect_err("changed source exceeds the limit while diagnosing redo conflict");
-    assert_eq!(redo_error.kind, HistoryErrorKind::PatchPrecondition);
+        .expect_err("changed source exceeds the limit before redo patch validation");
+    assert_eq!(redo_error.kind, HistoryErrorKind::InvalidSource);
     assert_eq!(
         redo_error.resource_limit().map(EditResourceLimit::phase),
         Some(EditParsePhase::Base)

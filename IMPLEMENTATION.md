@@ -285,10 +285,12 @@ errors without extending its public session or wire contracts. The edit crate
 also exposes additive bounded transaction and inverse APIs plus
 `EditSession::new_with_parse_options_and_limits`; their fixed parser policy
 rejects a limited base or candidate atomically with an explicit parse phase and
-diagnostics. Existing edit APIs deliberately delegate with unbounded limits for
-compatibility, and `HistoryError` retains bounded-session limit details without
-adding a new history error kind. The legacy syntax-library wrappers remain
-unbounded as documented above.
+diagnostics. Bounded inverse execution admits its exact base before checking or
+applying its source-bound patches, so a base limit also takes precedence over a
+patch-precondition failure. Existing edit APIs deliberately delegate with
+unbounded limits for compatibility, and `HistoryError` retains bounded-session
+limit details without adding a new history error kind. The legacy
+syntax-library wrappers remain unbounded as documented above.
 
 ## 6. Workbook intermediate representation
 
