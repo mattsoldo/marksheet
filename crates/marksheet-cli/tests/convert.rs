@@ -426,6 +426,86 @@ fn strict_import_refuses_a_lossy_source() {
     );
 }
 
+/// A written CSV artifact is itself a bare Marksheet document, so the export
+/// must keep it selecting that source form and must refuse a value that bare
+/// CSV cannot spell at all.
+#[test]
+fn csv_export_artifacts_are_re_admitted_as_bare_csv() {
+    let temporary = TempDirectory::new("csv-readmission");
+    let source = temporary.path().join("hazard.ms");
+    // Only the aligned-grid form can author both a delimiter-shaped cell and a
+    // carriage return, so it is the source that exercises both guards.
+    fs::write(
+        &source,
+        "\"A \u{2502} B\" \u{2502} x\n\"line\\rnext\" \u{2502} y\n",
+    )
+    .expect("write source");
+
+    let artifact = temporary.path().join("cell.csv");
+    let exported = convert(
+        &source,
+        "csv",
+        &[
+            "--sheet",
+            "sheet1",
+            "--range",
+            "A1",
+            "--output",
+            out(&temporary, "cell.csv"),
+        ],
+    );
+    assert!(
+        exported.status.success(),
+        "stderr: {}",
+        text(&exported.stderr)
+    );
+    assert_eq!(
+        fs::read(&artifact).expect("CSV artifact exists"),
+        "\"A \u{2502} B\"\n".as_bytes(),
+        "the aligned-grid delimiter signature must stay quoted"
+    );
+
+    let reopened = marksheet()
+        .args(["get", artifact.to_str().expect("UTF-8 path"), "sheet1!A1"])
+        .output()
+        .expect("CLI executes");
+    assert!(
+        reopened.status.success(),
+        "stderr: {}",
+        text(&reopened.stderr)
+    );
+    let cells: serde_json::Value = serde_json::from_slice(&reopened.stdout).expect("query JSON");
+    assert_eq!(cells["cells"][0]["authored"]["value"], "A \u{2502} B");
+    assert!(cells["cells"][1].is_null(), "the artifact holds one cell");
+
+    let refused_output = temporary.path().join("carriage.csv");
+    let refused = convert(
+        &source,
+        "csv",
+        &[
+            "--sheet",
+            "sheet1",
+            "--range",
+            "A2",
+            "--output",
+            out(&temporary, "carriage.csv"),
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    let report = report(&refused);
+    assert_eq!(report["fidelity"], "unsupported");
+    assert_eq!(report["diagnostics"][0]["code"], "MS4105");
+    assert!(
+        report["diagnostics"][0]["message"]
+            .as_str()
+            .expect("message")
+            .contains("carriage return"),
+        "{}",
+        report["diagnostics"][0]["message"]
+    );
+    assert!(!refused_output.exists(), "a refused export writes nothing");
+}
+
 fn out(temporary: &TempDirectory, name: &str) -> &'static str {
     Box::leak(
         temporary

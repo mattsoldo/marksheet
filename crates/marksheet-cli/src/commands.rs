@@ -214,7 +214,11 @@ fn perform_conversion(
             let selection = csv_export_selection(options).map_err(|error| {
                 cli_conversion_failure(source_format, options.target, error, options)
             })?;
-            marksheet_convert::export_csv(&workbook, &selection, limits)
+            let conversion = marksheet_convert::export_csv(&workbook, &selection, limits)?;
+            validate_csv_export(&conversion.value).map_err(|error| {
+                cli_conversion_failure(source_format, options.target, error, options)
+            })?;
+            Ok(conversion)
         }
         (
             SourceFormat::Marksheet
@@ -461,6 +465,34 @@ fn grid_export_selection(
         }),
         _ => Err(invalid_grid_export_selection()),
     }
+}
+
+/// Bare CSV is itself a Marksheet source form, so a written CSV artifact must
+/// still be admitted as that form. The exporter keeps the rich, aligned-grid,
+/// and Markdown-table signatures out of the positions that select another
+/// form; this gate mirrors [`validate_visual_export`] and refuses an artifact
+/// that would nonetheless re-open as a different or invalid document.
+fn validate_csv_export(source: &[u8]) -> Result<(), marksheet_convert::ConvertError> {
+    let document = parse_with_extensions(source);
+    if document.parsed.is_bare_csv()
+        && document.parsed.workbook.is_some()
+        && !document.parsed.has_errors()
+        && document.capabilities_complete
+    {
+        return Ok(());
+    }
+    let codes = document
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .take(8)
+        .map(|diagnostic| diagnostic.code.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(conversion_error(
+        marksheet_convert::ConvertErrorCode::InvalidWorkbook,
+        format!("generated CSV did not reparse as a bare CSV document ({codes})"),
+    ))
 }
 
 fn validate_visual_export(

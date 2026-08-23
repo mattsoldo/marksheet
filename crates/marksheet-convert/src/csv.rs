@@ -181,9 +181,21 @@ fn export_csv_inner(
             )?;
             if let Some(value) = projected.value {
                 let spelling = scalar_spelling(&value)?;
+                // Bare CSV has no escape for a carriage return: a quoted CR is
+                // the literal byte, which SPEC section 2 rejects as a line
+                // ending (`MS1102`) and which `parse_csv` below refuses on the
+                // way back in. Reading the artifact would also silently rewrite
+                // the value, so refuse the export the way the canonical
+                // serializer (`MS2201`) and the focused editor already do.
+                if spelling.contains('\r') {
+                    return Err(
+                        invalid_workbook("a carriage return has no bare CSV spelling")
+                            .at(ConversionLocation::cell(sheet.id.clone(), coordinate)),
+                    );
+                }
                 let encoded = quote_csv(
                     &spelling,
-                    row == range.start.row && column == range.start.column,
+                    field_position(range, coordinate, width, &output, &spelling),
                 );
                 push_bounded(&mut output, encoded.as_bytes(), limits)?;
                 if let Value::Formula(formula) = value {
@@ -210,6 +222,21 @@ fn export_csv_inner(
     } else {
         ConversionLocation::range(sheet.id.clone(), range)
     };
+    // Post-export re-admission. The field guards in `quote_csv` keep the
+    // rich-profile marker, a byte-order mark, and the aligned-grid delimiter
+    // signature out of the positions that select another source form, and a
+    // record with a sibling field always carries the comma that declines
+    // aligned-grid selection. Markdown-table selection reads physical lines
+    // rather than CSV records, so a quoted multiline first record can still
+    // present the signature, and no quoting can withdraw it. Refuse rather
+    // than write an artifact that re-opens as a different workbook. The CLI
+    // additionally re-admits every artifact through the real parser.
+    if selects_markdown_table(&output) {
+        return Err(invalid_workbook(
+            "the exported CSV would re-open as a Markdown table rather than bare CSV",
+        )
+        .at(omission_location));
+    }
     record_csv_omissions(workbook, &mut report, omission_location);
     Ok(Conversion {
         value: output,
@@ -510,8 +537,85 @@ pub(crate) fn scalar_spelling(value: &Value) -> Result<String, ConvertError> {
     }
 }
 
-pub(crate) fn quote_csv(value: &str, protect_bare_marker: bool) -> String {
-    if (protect_bare_marker && (value.starts_with("#!marksheet") || value.starts_with('\u{feff}')))
+/// Where a field sits in the exported artifact, which decides whether an
+/// otherwise unquoted spelling must be quoted so the bytes keep selecting the
+/// bare CSV source form. This mirrors `FieldContext` in `marksheet-edit` and
+/// the canonical formatter's record-position guards in `marksheet-syntax`,
+/// with one deliberate divergence: the Markdown-row decision here judges the
+/// actually emitted first record, while the formatter's
+/// `bare_records_would_select_markdown` judges the unforced spelling. Do not
+/// "restore parity": the formatter side carries the defect — it can drop
+/// protective quotes when the header is force-quoted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CsvFieldPosition {
+    /// A field that cannot influence source-form selection.
+    Interior,
+    /// The first field of the selection's first record (`range.start`, not
+    /// necessarily A1) in an artifact whose first record has at least two
+    /// fields. That record's comma already declines aligned-grid selection,
+    /// so only the byte-zero markers need protection.
+    FirstRecordFirstField,
+    /// The sole field of the artifact's first record, which is additionally
+    /// eligible for the markerless aligned-grid signature of SPEC section 5.2.
+    FirstRecordSoleField,
+    /// The sole field of the artifact's second record where leaving it
+    /// unquoted would complete a Markdown-table signature (SPEC section 5.3).
+    MarkdownDelimiterRow,
+}
+
+/// Classifies one exported field, testing the emitted prefix for the
+/// Markdown-table signature exactly as the canonical formatter tests its own
+/// candidate records.
+fn field_position(
+    range: Range,
+    coordinate: Coordinate,
+    width: u64,
+    emitted: &[u8],
+    spelling: &str,
+) -> CsvFieldPosition {
+    if coordinate.column == range.start.column && coordinate.row == range.start.row {
+        return if width == 1 {
+            CsvFieldPosition::FirstRecordSoleField
+        } else {
+            CsvFieldPosition::FirstRecordFirstField
+        };
+    }
+    if width != 1 || coordinate.row.checked_sub(range.start.row) != Some(1) {
+        return CsvFieldPosition::Interior;
+    }
+    // The second physical line of the artifact carries the Markdown delimiter
+    // signature. Judge the real emitted bytes so a multiline first record is
+    // measured on its own physical lines, and force quoting only when quoting
+    // actually withdraws the signature; the export gate refuses the rest.
+    let plain = quote_csv(spelling, CsvFieldPosition::Interior);
+    if !selects_markdown_table(&markdown_candidate(emitted, &plain)) {
+        return CsvFieldPosition::Interior;
+    }
+    let quoted = quote_csv(spelling, CsvFieldPosition::MarkdownDelimiterRow);
+    if selects_markdown_table(&markdown_candidate(emitted, &quoted)) {
+        return CsvFieldPosition::Interior;
+    }
+    CsvFieldPosition::MarkdownDelimiterRow
+}
+
+fn markdown_candidate(emitted: &[u8], field: &str) -> Vec<u8> {
+    let mut candidate = Vec::with_capacity(emitted.len() + field.len() + 1);
+    candidate.extend_from_slice(emitted);
+    candidate.extend_from_slice(field.as_bytes());
+    candidate.push(b'\n');
+    candidate
+}
+
+pub(crate) fn quote_csv(value: &str, position: CsvFieldPosition) -> String {
+    let selects_other_form = match position {
+        CsvFieldPosition::Interior => false,
+        CsvFieldPosition::FirstRecordFirstField => starts_with_source_form_marker(value),
+        CsvFieldPosition::FirstRecordSoleField => {
+            starts_with_source_form_marker(value) || contains_qualified_aligned_delimiter(value)
+        }
+        CsvFieldPosition::MarkdownDelimiterRow => true,
+    };
+    if selects_other_form
         || value
             .bytes()
             .any(|byte| matches!(byte, b',' | b'"' | b'\r' | b'\n'))
@@ -520,6 +624,152 @@ pub(crate) fn quote_csv(value: &str, protect_bare_marker: bool) -> String {
     } else {
         value.to_owned()
     }
+}
+
+fn starts_with_source_form_marker(value: &str) -> bool {
+    value.starts_with("#!marksheet") || value.starts_with('\u{feff}')
+}
+
+/// Mirrors the aligned-grid delimiter rule of SPEC section 5.2, matching
+/// `marksheet-syntax`'s scanner and the identical guard in `marksheet-edit`.
+fn contains_qualified_aligned_delimiter(value: &str) -> bool {
+    const DELIMITER: &[u8] = &[0xe2, 0x94, 0x82];
+    let bytes = value.as_bytes();
+    let mut offset = 0;
+    while offset + DELIMITER.len() <= bytes.len() {
+        if bytes[offset..].starts_with(DELIMITER)
+            && (offset == 0 || matches!(bytes[offset - 1], b' ' | b'\t'))
+            && (offset + DELIMITER.len() == bytes.len()
+                || matches!(bytes[offset + DELIMITER.len()], b' ' | b'\t'))
+        {
+            return true;
+        }
+        offset += 1;
+    }
+    false
+}
+
+/// Mirrors `is_markdown_table_document` in `marksheet-syntax`'s scanner.
+///
+/// `marksheet-convert` does not depend on the syntax crate, so the content
+/// signature is duplicated here the way `marksheet-edit` duplicates the
+/// aligned-grid delimiter rule. `markdown_signature_matches_the_reference_parser`
+/// cross-checks this predicate against the real parser.
+fn selects_markdown_table(source: &[u8]) -> bool {
+    let start = usize::from(source.starts_with(&[0xef, 0xbb, 0xbf])) * 3;
+    if start >= source.len() {
+        return false;
+    }
+    let (header, header_end) = physical_line(source, start);
+    if header_end >= source.len() {
+        return false;
+    }
+    let (delimiter, _) = physical_line(source, header_end);
+    let Some(header_width) = visit_markdown_fields(header, |_| true) else {
+        return false;
+    };
+    if header_width < 2 {
+        return false;
+    }
+    visit_markdown_fields(delimiter, |field| {
+        is_markdown_alignment(trim_horizontal(field))
+    }) == Some(header_width)
+}
+
+/// Returns one physical line's content and the offset of the next line.
+fn physical_line(source: &[u8], start: usize) -> (&[u8], usize) {
+    let mut cursor = start;
+    while cursor < source.len() && source[cursor] != b'\n' && source[cursor] != b'\r' {
+        cursor += 1;
+    }
+    let content_end = cursor;
+    if cursor < source.len() {
+        if source[cursor] == b'\r' && source.get(cursor + 1) == Some(&b'\n') {
+            cursor += 2;
+        } else {
+            cursor += 1;
+        }
+    }
+    (&source[start..content_end], cursor)
+}
+
+/// Visits every Markdown cell of one line, returning the field count unless the
+/// visitor rejects a field. Optional edge pipes are structural, and `\|` and
+/// `\\` escape their following byte.
+fn visit_markdown_fields(line: &[u8], mut visitor: impl FnMut(&[u8]) -> bool) -> Option<usize> {
+    let (trimmed_start, trimmed_end) = trim_horizontal_bounds(line);
+    let mut content_start = 0;
+    let mut fields_end = line.len();
+    if trimmed_start < trimmed_end && line[trimmed_start] == b'|' {
+        content_start = trimmed_start + 1;
+    }
+    if trimmed_start < trimmed_end
+        && trimmed_end > content_start
+        && line[trimmed_end - 1] == b'|'
+        && !markdown_pipe_is_escaped(line, trimmed_start, trimmed_end - 1)
+    {
+        fields_end = trimmed_end - 1;
+    }
+
+    let mut count = 0_usize;
+    let mut field_start = content_start;
+    let mut cursor = content_start;
+    while cursor < fields_end {
+        if line[cursor] == b'\\'
+            && cursor + 1 < fields_end
+            && matches!(line[cursor + 1], b'\\' | b'|')
+        {
+            cursor += 2;
+            continue;
+        }
+        if line[cursor] == b'|' {
+            if !visitor(&line[field_start..cursor]) {
+                return None;
+            }
+            count = count.checked_add(1)?;
+            field_start = cursor + 1;
+        }
+        cursor += 1;
+    }
+    if !visitor(&line[field_start..fields_end]) {
+        return None;
+    }
+    count.checked_add(1)
+}
+
+fn markdown_pipe_is_escaped(line: &[u8], start: usize, pipe: usize) -> bool {
+    let mut cursor = pipe;
+    while cursor > start && line[cursor - 1] == b'\\' {
+        cursor -= 1;
+    }
+    (pipe - cursor) % 2 == 1
+}
+
+fn trim_horizontal(bytes: &[u8]) -> &[u8] {
+    let (start, end) = trim_horizontal_bounds(bytes);
+    &bytes[start..end]
+}
+
+fn trim_horizontal_bounds(bytes: &[u8]) -> (usize, usize) {
+    let mut start = 0;
+    while start < bytes.len() && matches!(bytes[start], b' ' | b'\t') {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    (start, end)
+}
+
+fn is_markdown_alignment(token: &[u8]) -> bool {
+    let left = token.first() == Some(&b':');
+    let right = token.last() == Some(&b':');
+    let start = usize::from(left);
+    let Some(end) = token.len().checked_sub(usize::from(right)) else {
+        return false;
+    };
+    end >= start + 3 && token[start..end].iter().all(|byte| *byte == b'-')
 }
 
 fn parse_csv(bytes: &[u8], limits: ConversionLimits) -> Result<Vec<Vec<Value>>, ConvertError> {
@@ -1166,6 +1416,13 @@ mod tests {
         SheetId::parse("data").unwrap()
     }
 
+    fn export_range(range: &str) -> CsvExportSelection {
+        CsvExportSelection::Range {
+            sheet: sheet_id(),
+            range: Range::parse(range).unwrap(),
+        }
+    }
+
     fn range_selection(range: &str) -> CsvImportSelection {
         CsvImportSelection::Range {
             sheet: sheet_id(),
@@ -1394,11 +1651,214 @@ mod tests {
         assert_eq!(converted.value, b"\"#!marksheet remains data\"\n");
         assert!(marksheet_syntax::parse(&converted.value).is_bare_csv());
 
-        let bom_text = quote_csv("\u{feff}still text", true);
+        let bom_text = quote_csv("\u{feff}still text", CsvFieldPosition::FirstRecordSoleField);
         assert_eq!(bom_text, "\"\u{feff}still text\"");
         let parsed = marksheet_syntax::parse(bom_text.as_bytes());
         assert!(parsed.is_bare_csv());
         assert!(!parsed.has_errors());
+    }
+
+    /// Re-opens an exported artifact and returns its bare CSV grid, asserting
+    /// the bytes are still admitted as the bare source form.
+    fn reopened_grid(bytes: &[u8]) -> Vec<Vec<Value>> {
+        let parsed = marksheet_syntax::parse(bytes);
+        assert!(parsed.is_bare_csv(), "{:?}", parsed.source_form());
+        assert!(!parsed.has_errors());
+        let workbook = parsed.workbook.expect("bare CSV lowers to a workbook");
+        let SheetItem::Block(block) = &workbook.sheets[0].items[0] else {
+            panic!("expected an implicit block")
+        };
+        block
+            .cells
+            .iter()
+            .map(|row| row.iter().map(|cell| cell.value.clone()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn csv_export_quotes_a_first_record_aligned_delimiter_signature() {
+        let workbook = export_workbook("A1", vec![vec![Value::Text("A \u{2502} B".to_owned())]]);
+        let converted =
+            export_csv(&workbook, &export_range("A1"), ConversionLimits::default()).unwrap();
+
+        assert_eq!(converted.value, "\"A \u{2502} B\"\n".as_bytes());
+        assert_eq!(
+            reopened_grid(&converted.value),
+            vec![vec![Value::Text("A \u{2502} B".to_owned())]]
+        );
+
+        // A row edge qualifies a delimiter just as a space or tab does, while
+        // an unqualified delimiter is ordinary cell data that must stay bare.
+        for spelling in [
+            "A \u{2502} B",
+            "\u{2502} B",
+            "A \u{2502}",
+            "\u{2502}",
+            "a\t\u{2502}\tb",
+        ] {
+            assert!(
+                quote_csv(spelling, CsvFieldPosition::FirstRecordSoleField).starts_with('"'),
+                "{spelling}"
+            );
+        }
+        for spelling in ["a\u{2502}b", "a\u{2502} b", "plain"] {
+            assert_eq!(
+                quote_csv(spelling, CsvFieldPosition::FirstRecordSoleField),
+                spelling
+            );
+        }
+    }
+
+    #[test]
+    fn csv_export_quotes_a_markdown_table_delimiter_signature() {
+        let workbook = export_workbook(
+            "A1",
+            vec![
+                vec![Value::Text("a|b".to_owned())],
+                vec![Value::Text("---|---".to_owned())],
+            ],
+        );
+        let converted = export_csv(
+            &workbook,
+            &export_range("A1:A2"),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+
+        assert_eq!(converted.value, b"a|b\n\"---|---\"\n");
+        assert_eq!(
+            reopened_grid(&converted.value),
+            vec![
+                vec![Value::Text("a|b".to_owned())],
+                vec![Value::Text("---|---".to_owned())],
+            ]
+        );
+
+        // Edge pipes and alignment colons are part of the same signature.
+        let edged = export_workbook(
+            "A1",
+            vec![
+                vec![Value::Text("|a|b|".to_owned())],
+                vec![Value::Text("|:---|---:|".to_owned())],
+            ],
+        );
+        let converted =
+            export_csv(&edged, &export_range("A1:A2"), ConversionLimits::default()).unwrap();
+        assert_eq!(converted.value, b"|a|b|\n\"|:---|---:|\"\n");
+        assert_eq!(
+            reopened_grid(&converted.value),
+            vec![
+                vec![Value::Text("|a|b|".to_owned())],
+                vec![Value::Text("|:---|---:|".to_owned())],
+            ]
+        );
+    }
+
+    #[test]
+    fn csv_export_keeps_form_neutral_spellings_unquoted() {
+        // A sibling field supplies the comma that declines aligned-grid
+        // selection, and a lone alignment-shaped record completes no
+        // Markdown-table signature. Neither may acquire defensive quotes.
+        let wide = export_workbook(
+            "A1",
+            vec![vec![
+                Value::Text("A \u{2502} B".to_owned()),
+                Value::Text("x".to_owned()),
+            ]],
+        );
+        let converted =
+            export_csv(&wide, &export_range("A1:B1"), ConversionLimits::default()).unwrap();
+        assert_eq!(converted.value, "A \u{2502} B,x\n".as_bytes());
+        assert_eq!(
+            reopened_grid(&converted.value),
+            vec![vec![
+                Value::Text("A \u{2502} B".to_owned()),
+                Value::Text("x".to_owned()),
+            ]]
+        );
+
+        let narrow = export_workbook(
+            "A1",
+            vec![
+                vec![Value::Text("x".to_owned())],
+                vec![Value::Text("---".to_owned())],
+            ],
+        );
+        let converted =
+            export_csv(&narrow, &export_range("A1:A2"), ConversionLimits::default()).unwrap();
+        assert_eq!(converted.value, b"x\n---\n");
+        assert_eq!(
+            reopened_grid(&converted.value),
+            vec![
+                vec![Value::Text("x".to_owned())],
+                vec![Value::Text("---".to_owned())],
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_signature_matches_the_reference_parser() {
+        // Every case avoids the higher-precedence rich and aligned-grid
+        // signatures, so the parser selects Markdown exactly when this
+        // duplicated predicate does.
+        for case in [
+            b"a|b\n---|---\n".as_slice(),
+            b"a|b\n\"---|---\"\n",
+            b"a|b\n---|---",
+            b"a|b\r\n---|---\r\n",
+            b"a|b\n---|--\n",
+            b"a|b|c\n---|---|---\n",
+            b"|a|b|\n|:---|---:|\n",
+            b"a|b\n:-:|---\n",
+            b"a|b\n:---:|:---:\n",
+            b"a\\|b|c\n---|---\n",
+            b"a|b\n--- | ---\n",
+            b"a|b\n",
+            b"a|b",
+            b"x\n---|---\n",
+            b"\"a|b\n---|---\n\"\n",
+            b"a,b\n---|---\n",
+            b"",
+            b"\n\n",
+        ] {
+            assert_eq!(
+                selects_markdown_table(case),
+                marksheet_syntax::parse(case).is_markdown_table(),
+                "{}",
+                String::from_utf8_lossy(case)
+            );
+        }
+    }
+
+    #[test]
+    fn csv_export_refuses_a_carriage_return_without_a_bare_csv_spelling() {
+        let workbook = export_workbook("A1", vec![vec![Value::Text("one\rtwo".to_owned())]]);
+        let error = export_csv(&workbook, &export_range("A1"), ConversionLimits::default())
+            .expect_err("bare CSV has no spelling for a carriage return");
+
+        assert_eq!(error.code, ConvertErrorCode::InvalidWorkbook);
+        assert!(
+            error.message.contains("carriage return"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            error.location,
+            Some(ConversionLocation::cell(
+                sheet_id(),
+                Coordinate::parse("A1").unwrap(),
+            ))
+        );
+    }
+
+    #[test]
+    fn csv_export_refuses_a_multiline_markdown_table_signature() {
+        let workbook = export_workbook("A1", vec![vec![Value::Text("a|b\n---|---\n".to_owned())]]);
+        let error = export_csv(&workbook, &export_range("A1"), ConversionLimits::default())
+            .expect_err("a quoted multiline field must not carry a Markdown-table signature");
+
+        assert_eq!(error.code, ConvertErrorCode::InvalidWorkbook);
+        assert!(error.message.contains("Markdown"), "{}", error.message);
     }
 
     #[test]

@@ -1162,6 +1162,19 @@ Opening bare CSV is ordinary Marksheet parsing and uses the specified implicit
 caller to select one sheet and range or one named table; there is no honest
 default that flattens an arbitrary multi-feature workbook into one CSV.
 
+A written CSV artifact is itself a bare CSV document, so the exporter keeps it
+selecting that form. It quotes the first record's first field when it begins
+`#!marksheet` or U+FEFF, a one-field first record whose spelling carries a
+qualified U+2502, and a one-field second record that would otherwise complete
+a Markdown-table signature — judged against the actually emitted first record
+and applied only when quoting withdraws the signature. It refuses a value
+containing a carriage return, for which bare CSV has no escape at all: a
+quoted carriage return is the literal byte, which is not a valid line ending.
+It also refuses an artifact whose first two physical lines still present the
+Markdown-table signature, which a quoted multiline first record can carry and
+no quoting can withdraw. The CLI additionally reparses every CSV artifact as
+bare CSV before atomic replacement, as it does for visual exports.
+
 The converter also exposes `GridExportSelection`, `export_aligned_grid`, and
 `export_markdown_table`. They share the bounded rectangle projection used by
 CSV export, materialize finite fills at their source coordinates, relocate
