@@ -1129,25 +1129,14 @@ fn import_xlsx_inner(
                 ));
             }
         }
-        for (coordinate, imported) in &worksheet.cells {
-            if imported.style > 0 || default_format_is_significant {
-                if let Some(style_id) =
-                    style_interner.intern(imported.style - style_index_offset, styles_part_name)?
-                {
-                    items.push(SheetItem::Apply(Apply {
-                        target: ApplyTarget::Range(Range::single(*coordinate)),
-                        styles: vec![style_id],
-                        origin: None,
-                    }));
-                }
-            }
-        }
-        for (coordinate, style) in &worksheet.style_only {
+        for (coordinate, style) in
+            styled_cells_in_grid_order(&worksheet, default_format_is_significant)
+        {
             if let Some(style_id) =
-                style_interner.intern(*style - style_index_offset, styles_part_name)?
+                style_interner.intern(style - style_index_offset, styles_part_name)?
             {
                 items.push(SheetItem::Apply(Apply {
-                    target: ApplyTarget::Range(Range::single(*coordinate)),
+                    target: ApplyTarget::Range(Range::single(coordinate)),
                     styles: vec![style_id],
                     origin: None,
                 }));
@@ -8223,6 +8212,46 @@ fn insert_style_only(
     Ok(())
 }
 
+/// Merges a worksheet's styled value cells with its style-only records into a
+/// single coordinate-ordered stream of `(coordinate, cell format index)`.
+/// Coordinate order is column-major (`Coordinate` orders column before row),
+/// matching every other `BTreeMap` walk in the importer.
+///
+/// The two maps are disjoint, but which one a styled blank lands in is a
+/// property of the OOXML spelling rather than of the grid: `<c r="A4" s="2"/>`
+/// is a style-only record, while `<c r="A4" s="2"><v/></c>` is an authored
+/// blank, and exporting a block or table re-materializes its blanks as the
+/// latter. Emitting `@apply` one map after the other would therefore reshuffle
+/// the directives on every round trip, so they follow the grid instead.
+fn styled_cells_in_grid_order(
+    worksheet: &WorksheetData,
+    default_format_is_significant: bool,
+) -> impl Iterator<Item = (Coordinate, usize)> {
+    let mut cells = worksheet
+        .cells
+        .iter()
+        .map(|(coordinate, imported)| (*coordinate, imported.style))
+        .filter(move |(_, style)| *style > 0 || default_format_is_significant)
+        .peekable();
+    let mut style_only = worksheet
+        .style_only
+        .iter()
+        .map(|(coordinate, style)| (*coordinate, *style))
+        .peekable();
+    std::iter::from_fn(move || {
+        let next_is_value_cell = match (cells.peek(), style_only.peek()) {
+            (Some((left, _)), Some((right, _))) => left <= right,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if next_is_value_cell {
+            cells.next()
+        } else {
+            style_only.next()
+        }
+    })
+}
+
 fn excel_serial(
     value: f64,
     force_datetime: bool,
@@ -12784,6 +12813,101 @@ mod tests {
                 .value,
             Value::Blank
         );
+    }
+
+    /// A producer may spell a styled empty table cell as a style-only
+    /// `<c r="A2" s="1"/>`, while this exporter re-materializes the same cell
+    /// as the table's authored blank `<c r="A2" s="1"><v/></c>`. Both describe
+    /// one grid, so the `@apply` directives must be emitted in coordinate
+    /// order either way; ordering them by which OOXML spelling they arrived in
+    /// reshuffles the document on every round trip.
+    #[test]
+    fn style_only_and_blank_table_cells_share_one_apply_order() {
+        let style_id = StyleId::parse("emphasis").unwrap();
+        let source = Workbook {
+            styles: vec![Style {
+                id: style_id.clone(),
+                properties: StyleProperties {
+                    bold: Some(true),
+                    ..StyleProperties::default()
+                },
+                origin: None,
+            }],
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "data".to_owned(),
+                items: vec![
+                    SheetItem::Table(Table {
+                        id: TableId::parse("sales").unwrap(),
+                        block: Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![
+                                vec![
+                                    Cell::new(Value::Text("Item".to_owned())),
+                                    Cell::new(Value::Text("Amount".to_owned())),
+                                ],
+                                vec![Cell::new(Value::Blank), Cell::new(Value::Number(1.0))],
+                            ],
+                        )
+                        .unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Apply(Apply {
+                        target: ApplyTarget::Range(Range::parse("A2:B2").unwrap()),
+                        styles: vec![style_id],
+                        origin: None,
+                    }),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml");
+        let start = worksheet
+            .find("<c r=\"A2\"")
+            .expect("exported worksheet holds the blank table cell");
+        let open_end = worksheet[start..]
+            .find('>')
+            .map(|offset| start + offset)
+            .expect("cell start tag closes");
+        let end = worksheet[start..]
+            .find("</c>")
+            .map(|offset| start + offset + "</c>".len())
+            .expect("cell element closes");
+        assert!(
+            worksheet[start..end].contains("<v/>"),
+            "blank table cell is exported as an authored blank: {worksheet}"
+        );
+        let mut style_only = worksheet.clone();
+        style_only.replace_range(start..end, &format!("{}/>", &worksheet[start..open_end]));
+        let package = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", &style_only)],
+            &[],
+        );
+
+        let imported = import_xlsx(&package, ConversionLimits::default()).unwrap();
+        let applied = imported.value.sheets[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SheetItem::Apply(Apply {
+                    target: ApplyTarget::Range(range),
+                    ..
+                }) => Some(range.start.to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(applied, ["A2", "B2"]);
+
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        let reimported = import_xlsx(&reexported.value, ConversionLimits::default()).unwrap();
+        let serialize = |workbook: &Workbook| {
+            String::from_utf8(marksheet_syntax::serialize_workbook(workbook).unwrap()).unwrap()
+        };
+        assert_eq!(serialize(&imported.value), serialize(&reimported.value));
     }
 
     #[test]

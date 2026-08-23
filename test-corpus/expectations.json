@@ -60,6 +60,7 @@
    "real-world/xlsx/gsheets/financial_statements.xlsx",
    "real-world/xlsx/gsheets/gantt_chart.xlsx",
    "real-world/xlsx/gsheets/gantt_dependencies.xlsx",
+   "real-world/xlsx/gsheets/inventory_simple.xlsx",
    "real-world/xlsx/gsheets/invoice_basic.xlsx",
    "real-world/xlsx/gsheets/invoice_discounts.xlsx",
    "real-world/xlsx/gsheets/invoice_smartsheet.xlsx",
@@ -153,9 +154,7 @@
    "real-world/xlsx/xlnt/4_every_style.xlsx",
    "real-world/xlsx/xlnt/9_unicode_\u039b_\ud83d\ude07.xlsx"
   ],
-  "converges": [
-   "real-world/xlsx/gsheets/inventory_simple.xlsx"
-  ],
+  "converges": [],
   "diverges": []
  }
 }
