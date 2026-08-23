@@ -51,13 +51,13 @@ fn handle_message(
     }
     if *lifecycle == Lifecycle::Uninitialized && method != "initialize" {
         if let Some(id) = id {
-            write_error(writer, id, -32002, "server not initialized")?;
+            write_error(writer, id, -32002, "Server not initialized")?;
         }
         return Ok(None);
     }
     if *lifecycle == Lifecycle::Shutdown {
         if let Some(id) = id {
-            write_error(writer, id, -32600, "server has shut down")?;
+            write_error(writer, id, -32600, "Server has shut down")?;
         }
         return Ok(None);
     }
@@ -102,10 +102,11 @@ fn handle_active_message(
             Ok(())
         }
         "shutdown" => {
+            let Some(id) = id else {
+                return Ok(());
+            };
             *lifecycle = Lifecycle::Shutdown;
-            if let Some(id) = id {
-                write_message(writer, &json!({"jsonrpc": "2.0", "id": id, "result": null}))?;
-            }
+            write_message(writer, &json!({"jsonrpc": "2.0", "id": id, "result": null}))?;
             Ok(())
         }
         "initialized" | "$/cancelRequest" => Ok(()),
@@ -123,31 +124,30 @@ fn initialize(
     writer: &mut impl Write,
     id: Option<&Value>,
 ) -> io::Result<()> {
+    let Some(id) = id else {
+        return Ok(());
+    };
     if *lifecycle != Lifecycle::Uninitialized {
-        if let Some(id) = id {
-            write_error(writer, id, -32600, "server is already initialized")?;
-        }
+        write_error(writer, id, -32600, "Server is already initialized")?;
         return Ok(());
     }
     *lifecycle = Lifecycle::Initialized;
-    if let Some(id) = id {
-        write_message(
-            writer,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "capabilities": {
-                        "textDocumentSync": 1
-                    },
-                    "serverInfo": {
-                        "name": "marksheet",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
+    write_message(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "capabilities": {
+                    "textDocumentSync": 1
+                },
+                "serverInfo": {
+                    "name": "marksheet",
+                    "version": env!("CARGO_PKG_VERSION")
                 }
-            }),
-        )?;
-    }
+            }
+        }),
+    )?;
     Ok(())
 }
 
@@ -206,84 +206,83 @@ enum Lifecycle {
 
 struct SourcePositions<'source> {
     source: &'source str,
-    lines: Vec<LinePosition>,
-}
-
-struct LinePosition {
-    byte_start: usize,
+    line_starts: Vec<u32>,
     checkpoints: Vec<Utf16Checkpoint>,
 }
 
 #[derive(Clone, Copy)]
 struct Utf16Checkpoint {
-    byte_offset: usize,
-    utf16_offset: usize,
+    byte_offset: u32,
+    line_index: u32,
+    utf16_offset: u32,
 }
 
 impl<'source> SourcePositions<'source> {
     fn new(source: &'source str) -> Self {
-        let mut lines = vec![LinePosition {
-            byte_start: 0,
-            checkpoints: vec![Utf16Checkpoint {
-                byte_offset: 0,
-                utf16_offset: 0,
-            }],
-        }];
+        let mut line_starts = vec![0];
+        let mut checkpoints = Vec::with_capacity(source.len() / POSITION_CHECKPOINT_BYTES);
+        let mut line_index = 0;
         let mut line_utf16_offset = 0;
+        let mut last_checkpoint_byte_offset = 0;
 
         for (byte_offset, character) in source.char_indices() {
             if character == '\n' {
                 let next_line_start = byte_offset + character.len_utf8();
-                lines.push(LinePosition {
-                    byte_start: next_line_start,
-                    checkpoints: vec![Utf16Checkpoint {
-                        byte_offset: next_line_start,
-                        utf16_offset: 0,
-                    }],
-                });
+                line_starts.push(to_position_offset(next_line_start));
+                line_index += 1;
                 line_utf16_offset = 0;
+                last_checkpoint_byte_offset = next_line_start;
                 continue;
             }
 
-            let line = lines
-                .last_mut()
-                .expect("source position index has one line");
-            if byte_offset - line.checkpoints.last().expect("one checkpoint").byte_offset
-                >= POSITION_CHECKPOINT_BYTES
-            {
-                line.checkpoints.push(Utf16Checkpoint {
-                    byte_offset,
-                    utf16_offset: line_utf16_offset,
+            if byte_offset - last_checkpoint_byte_offset >= POSITION_CHECKPOINT_BYTES {
+                checkpoints.push(Utf16Checkpoint {
+                    byte_offset: to_position_offset(byte_offset),
+                    line_index: to_position_offset(line_index),
+                    utf16_offset: to_position_offset(line_utf16_offset),
                 });
+                last_checkpoint_byte_offset = byte_offset;
             }
             line_utf16_offset += character.len_utf16();
         }
 
-        Self { source, lines }
+        Self {
+            source,
+            line_starts,
+            checkpoints,
+        }
     }
 
     fn position(&self, byte_offset: u64) -> Value {
         let offset = usize::try_from(byte_offset)
             .unwrap_or(self.source.len())
             .min(self.source.len());
+        let offset = to_position_offset(offset);
         let line_index = self
-            .lines
-            .partition_point(|line| line.byte_start <= offset)
+            .line_starts
+            .partition_point(|line_start| *line_start <= offset)
             .saturating_sub(1);
-        let line = &self.lines[line_index];
-        let checkpoint_index = line
+        let checkpoint_count = self
             .checkpoints
-            .partition_point(|checkpoint| checkpoint.byte_offset <= offset)
-            .saturating_sub(1);
-        let checkpoint = line.checkpoints[checkpoint_index];
-        let mut character = checkpoint.utf16_offset;
+            .partition_point(|checkpoint| checkpoint.byte_offset <= offset);
+        let checkpoint = checkpoint_count
+            .checked_sub(1)
+            .and_then(|index| self.checkpoints.get(index))
+            .filter(|checkpoint| from_position_offset(checkpoint.line_index) == line_index);
+        let (start, mut character) = checkpoint.map_or_else(
+            || (from_position_offset(self.line_starts[line_index]), 0),
+            |checkpoint| {
+                (
+                    from_position_offset(checkpoint.byte_offset),
+                    from_position_offset(checkpoint.utf16_offset),
+                )
+            },
+        );
 
-        for (relative_offset, next_character) in
-            self.source[checkpoint.byte_offset..].char_indices()
-        {
-            let character_start = checkpoint.byte_offset + relative_offset;
+        for (relative_offset, next_character) in self.source[start..].char_indices() {
+            let character_start = start + relative_offset;
             let character_end = character_start + next_character.len_utf8();
-            if character_end > offset || next_character == '\n' {
+            if character_end > from_position_offset(offset) || next_character == '\n' {
                 break;
             }
             character += next_character.len_utf16();
@@ -291,6 +290,14 @@ impl<'source> SourcePositions<'source> {
 
         json!({"line": line_index, "character": character})
     }
+}
+
+fn to_position_offset(value: usize) -> u32 {
+    u32::try_from(value).expect("language-server messages are bounded below 4 GiB")
+}
+
+fn from_position_offset(value: u32) -> usize {
+    usize::try_from(value).expect("position index uses u32 offsets")
 }
 
 fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
@@ -356,6 +363,12 @@ fn read_header_line(
 ) -> io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     loop {
+        if *header_bytes == MAX_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "language-server headers exceed 8 KiB",
+            ));
+        }
         let buffer = reader.fill_buf()?;
         if buffer.is_empty() {
             return if line.is_empty() {
@@ -492,6 +505,20 @@ mod tests {
     }
 
     #[test]
+    fn rejects_headers_that_reach_the_limit_before_the_terminator() {
+        let mut input = b"Content-Length: 0\r\nX:".to_vec();
+        input.extend(std::iter::repeat_n(
+            b'x',
+            MAX_HEADER_BYTES - input.len() - b"\r\n".len(),
+        ));
+        input.extend(b"\r\n\r\n");
+
+        let error = read_message(&mut Cursor::new(input)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("headers exceed 8 KiB"));
+    }
+
+    #[test]
     fn parse_errors_are_reported_and_do_not_end_the_session() {
         let mut input = framed_payload(br#"{"jsonrpc":"2.0","method":]"#);
         input.extend(framed(
@@ -522,6 +549,9 @@ mod tests {
         let mut without_shutdown = Vec::new();
         without_shutdown.extend(framed(
             &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        ));
+        without_shutdown.extend(framed(
+            &json!({"jsonrpc":"2.0","method":"shutdown","params":null}),
         ));
         without_shutdown.extend(framed(
             &json!({"jsonrpc":"2.0","method":"exit","params":null}),
@@ -565,7 +595,8 @@ mod tests {
         let ascii_prefix = "a".repeat(POSITION_CHECKPOINT_BYTES * 4);
         let source = format!("{ascii_prefix}😀");
         let positions = SourcePositions::new(&source);
-        assert!(positions.lines[0].checkpoints.len() > 1);
+        assert!(positions.checkpoints.len() > 1);
+        assert_eq!(positions.position(1), json!({"line": 0, "character": 1}));
         assert_eq!(
             positions.position(u64::try_from(ascii_prefix.len()).unwrap()),
             json!({"line": 0, "character": ascii_prefix.len()})
@@ -577,6 +608,18 @@ mod tests {
         assert_eq!(
             positions.position(u64::try_from(ascii_prefix.len() + 2).unwrap()),
             json!({"line": 0, "character": ascii_prefix.len()})
+        );
+    }
+
+    #[test]
+    fn positions_store_short_lines_without_per_line_checkpoint_allocations() {
+        let source = "\n".repeat(10_000);
+        let positions = SourcePositions::new(&source);
+        assert_eq!(positions.line_starts.len(), 10_001);
+        assert!(positions.checkpoints.is_empty());
+        assert_eq!(
+            positions.position(u64::try_from(source.len()).unwrap()),
+            json!({"line": 10_000, "character": 0})
         );
     }
 

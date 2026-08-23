@@ -5,13 +5,7 @@ const childProcess = require("node:child_process");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
-const { canPublishValidation, columnName, createUtf8ByteToUtf16Mapper, createValidationGeneration, parseProtocol, previewHtml } = require("./core");
-
-const candidateExtensions = new Set([".ms", ".csv", ".md"]);
-
-function isCandidate(document) {
-  return document.languageId === "marksheet" || candidateExtensions.has(path.extname(document.fileName).toLowerCase());
-}
+const { canPublishValidation, columnName, createValidationGeneration, isCandidateDocument, isCandidateFileName, parseProtocol, previewHtml, utf8ByteOffsetsToUtf16Offsets } = require("./core");
 
 function run(command, args) {
   return new Promise((resolve, reject) => {
@@ -27,7 +21,7 @@ function run(command, args) {
 
 async function withTemporarySource(fileName, text, operation) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "marksheet-editor-"));
-  const suffix = candidateExtensions.has(path.extname(fileName).toLowerCase())
+  const suffix = isCandidateFileName(fileName)
     ? path.extname(fileName)
     : ".ms";
   const sourcePath = path.join(directory, `workbook${suffix}`);
@@ -50,17 +44,17 @@ function diagnosticSeverity(severity) {
 }
 
 async function validate(document, collection, isCurrent) {
-  if (!isCandidate(document) || document.isClosed) return;
+  if (!isCandidateDocument(document) || document.isClosed) return;
   const version = document.version;
   const text = document.getText();
   try {
     const report = await withTemporarySource(document.fileName, text, async (sourcePath) =>
       parseProtocol(await run(executable(), ["check", "--format", "json", sourcePath]), "marksheet-check@1"));
     if (!canPublishValidation(document, version, isCurrent)) return;
-    const byteToUtf16 = createUtf8ByteToUtf16Mapper(text);
-    const diagnostics = report.diagnostics.map((item) => {
-      const start = document.positionAt(byteToUtf16(item.primary.start));
-      const end = document.positionAt(byteToUtf16(item.primary.end));
+    const utf16Offsets = utf8ByteOffsetsToUtf16Offsets(text, report.diagnostics.flatMap((item) => [item.primary.start, item.primary.end]));
+    const diagnostics = report.diagnostics.map((item, index) => {
+      const start = document.positionAt(utf16Offsets[index * 2]);
+      const end = document.positionAt(utf16Offsets[index * 2 + 1]);
       const diagnostic = new vscode.Diagnostic(new vscode.Range(start, end), `${item.code}: ${item.message}`, diagnosticSeverity(item.severity));
       diagnostic.code = item.code;
       diagnostic.source = "marksheet";
@@ -75,7 +69,7 @@ async function validate(document, collection, isCurrent) {
 }
 
 async function preview(document) {
-  if (!document || !isCandidate(document)) {
+  if (!document || !isCandidateDocument(document)) {
     throw new Error("open a .ms, .csv, or .md workbook first");
   }
   const fileName = document.fileName;
@@ -101,7 +95,7 @@ function activate(context) {
   const validationGeneration = createValidationGeneration();
   const documentKey = (document) => document.uri.toString();
   const queueValidation = (document, immediate = false) => {
-    if (!isCandidate(document)) return;
+    if (!isCandidateDocument(document)) return;
     const key = documentKey(document);
     const generation = validationGeneration.begin(key);
     clearTimeout(timers.get(key));
@@ -112,7 +106,7 @@ function activate(context) {
     }, delay));
   };
   const validateNow = (document) => {
-    if (!document || !isCandidate(document)) return undefined;
+    if (!document || !isCandidateDocument(document)) return undefined;
     const key = documentKey(document);
     const generation = validationGeneration.begin(key);
     clearTimeout(timers.get(key));
@@ -121,7 +115,7 @@ function activate(context) {
   };
   const closeDocument = (document) => {
     const key = documentKey(document);
-    validationGeneration.invalidate(key);
+    validationGeneration.close(key);
     clearTimeout(timers.get(key));
     timers.delete(key);
     diagnostics.delete(document.uri);

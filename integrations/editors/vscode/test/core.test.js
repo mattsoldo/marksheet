@@ -2,19 +2,21 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { canPublishValidation, columnName, createUtf8ByteToUtf16Mapper, createValidationGeneration, parseProtocol, previewGrid, previewHtml, utf8ByteToUtf16Offset } = require("../core");
+const { canPublishValidation, columnName, createValidationGeneration, isCandidateDocument, parseProtocol, previewGrid, previewHtml, utf8ByteOffsetsToUtf16Offsets, utf8ByteToUtf16Offset } = require("../core");
 
 test("maps multiple UTF-8 diagnostic spans to VS Code UTF-16 offsets", () => {
   const text = "α│😀\\né";
-  const byteToUtf16 = createUtf8ByteToUtf16Mapper(text);
-  assert.deepEqual([
-    [byteToUtf16(0), byteToUtf16(2)],
-    [byteToUtf16(2), byteToUtf16(5)],
-    [byteToUtf16(5), byteToUtf16(9)],
-    [byteToUtf16(10), byteToUtf16(12)],
-  ], [[0, 1], [1, 2], [2, 4], [5, 6]]);
+  assert.deepEqual(utf8ByteOffsetsToUtf16Offsets(text, []), []);
+  assert.deepEqual(utf8ByteOffsetsToUtf16Offsets(text, [0, 2, 2, 5, 5, 9, 10, 12]), [0, 1, 1, 2, 2, 4, 5, 6]);
+  assert.deepEqual(utf8ByteOffsetsToUtf16Offsets(text, [10, 12, 5, 9, 0, 2]), [5, 6, 2, 4, 0, 1]);
   assert.equal(utf8ByteToUtf16Offset("A│😀B", 4), 2);
   assert.equal(utf8ByteToUtf16Offset("A│😀B", 8), 4);
+});
+
+test("filters documents to Marksheet candidate file names or language mode", () => {
+  assert.equal(isCandidateDocument({ languageId: "plaintext", fileName: "book.csv" }), true);
+  assert.equal(isCandidateDocument({ languageId: "plaintext", fileName: "notes.txt" }), false);
+  assert.equal(isCandidateDocument({ languageId: "marksheet", fileName: "book.data" }), true);
 });
 
 test("invalidates superseded and closed document validations", () => {
@@ -24,7 +26,10 @@ test("invalidates superseded and closed document validations", () => {
   const replacement = generations.begin(key);
   assert.equal(generations.isCurrent(key, first), false);
   assert.equal(generations.isCurrent(key, replacement), true);
-  generations.invalidate(key);
+  generations.close(key);
+  assert.equal(generations.isCurrent(key, replacement), false);
+  const reopened = generations.begin(key);
+  assert.notEqual(reopened, replacement);
   assert.equal(generations.isCurrent(key, replacement), false);
 
   const document = { isClosed: false, version: 1 };

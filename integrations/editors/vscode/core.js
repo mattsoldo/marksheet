@@ -1,5 +1,9 @@
 "use strict";
 
+const path = require("node:path");
+
+const candidateExtensions = new Set([".ms", ".csv", ".md"]);
+
 function parseProtocol(stdout, version) {
   const value = JSON.parse(stdout);
   if (!value || value.version !== version) {
@@ -8,53 +12,57 @@ function parseProtocol(stdout, version) {
   return value;
 }
 
-function createUtf8ByteToUtf16Mapper(text) {
-  const source = String(text);
-  const nonAsciiSpans = [];
-  let byteLength = 0;
+function isCandidateFileName(fileName) {
+  return candidateExtensions.has(path.extname(fileName).toLowerCase());
+}
 
+function isCandidateDocument(document) {
+  return document.languageId === "marksheet" || isCandidateFileName(document.fileName);
+}
+
+function normalizeByteOffset(byteOffset, byteLength) {
+  const numericOffset = Number(byteOffset);
+  const truncated = Number.isNaN(numericOffset) ? 0 : Math.trunc(numericOffset);
+  return Math.max(0, Math.min(truncated, byteLength));
+}
+
+function utf8ByteOffsetsToUtf16Offsets(text, byteOffsets) {
+  const source = String(text);
+  const requestedOffsets = Array.from(byteOffsets);
+  if (requestedOffsets.length === 0) return [];
+  const byteLength = Buffer.byteLength(source, "utf8");
+  const offsetsByByte = new Map();
+  const results = Array.from(requestedOffsets, () => 0);
+  for (let index = 0; index < results.length; index += 1) {
+    const byteOffset = normalizeByteOffset(requestedOffsets[index], byteLength);
+    const indexes = offsetsByByte.get(byteOffset);
+    if (indexes) indexes.push(index);
+    else offsetsByByte.set(byteOffset, [index]);
+  }
+
+  const setOffsets = (byteOffset, utf16Offset) => {
+    const indexes = offsetsByByte.get(byteOffset);
+    if (indexes) {
+      for (const index of indexes) results[index] = utf16Offset;
+    }
+  };
+  let byteOffset = 0;
   for (let utf16Offset = 0; utf16Offset < source.length;) {
     const codePoint = source.codePointAt(utf16Offset);
     const utf16Width = codePoint > 0xffff ? 2 : 1;
     const byteWidth = codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
-    if (byteWidth !== utf16Width) {
-      nonAsciiSpans.push({
-        byteStart: byteLength,
-        byteEnd: byteLength + byteWidth,
-        utf16Start: utf16Offset,
-        offsetAfter: utf16Offset + utf16Width - (byteLength + byteWidth),
-      });
+    for (let offset = byteOffset; offset < byteOffset + byteWidth; offset += 1) {
+      setOffsets(offset, utf16Offset);
     }
-    byteLength += byteWidth;
+    byteOffset += byteWidth;
     utf16Offset += utf16Width;
   }
-
-  return (byteOffset) => {
-    const numericOffset = Number(byteOffset);
-    const bounded = Number.isFinite(numericOffset)
-      ? Math.max(0, Math.min(Math.trunc(numericOffset), byteLength))
-      : 0;
-    let low = 0;
-    let high = nonAsciiSpans.length - 1;
-    let span = undefined;
-    while (low <= high) {
-      const middle = low + Math.floor((high - low) / 2);
-      const candidate = nonAsciiSpans[middle];
-      if (candidate.byteStart <= bounded) {
-        span = candidate;
-        low = middle + 1;
-      } else {
-        high = middle - 1;
-      }
-    }
-    if (!span) return bounded;
-    if (bounded < span.byteEnd) return span.utf16Start;
-    return bounded + span.offsetAfter;
-  };
+  setOffsets(byteLength, source.length);
+  return results;
 }
 
 function utf8ByteToUtf16Offset(text, byteOffset) {
-  return createUtf8ByteToUtf16Mapper(text)(byteOffset);
+  return utf8ByteOffsetsToUtf16Offsets(text, [byteOffset])[0];
 }
 
 function createValidationGeneration() {
@@ -67,7 +75,7 @@ function createValidationGeneration() {
   };
   return {
     begin: advance,
-    invalidate: advance,
+    close: (key) => generations.delete(key),
     isCurrent: (key, generation) => generations.get(key) === generation,
   };
 }
@@ -138,10 +146,12 @@ function previewHtml(fileName, sheet, range, calculation) {
 module.exports = {
   columnName,
   canPublishValidation,
-  createUtf8ByteToUtf16Mapper,
   createValidationGeneration,
+  isCandidateDocument,
+  isCandidateFileName,
   parseProtocol,
   previewGrid,
   previewHtml,
+  utf8ByteOffsetsToUtf16Offsets,
   utf8ByteToUtf16Offset,
 };
