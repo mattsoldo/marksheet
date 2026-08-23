@@ -895,15 +895,28 @@ same ordinary formula path. It admits only `shared`, `array`, and `dataTable`
 as additional modes; any other mode is malformed package input. `ca` on every
 recognized mode and `aca` on an array are parsed as Boolean recalculate hints
 and are report-neutral because the calculator always recomputes formulas.
-`xml:space` is accepted only as `default` or `preserve`, with formula text kept
-verbatim. Mode-specific storage attributes (`si` shared-only; `ref` for shared,
+`xml:space` is validated by one shared rule rather than a formula-only one:
+`default` and `preserve` are accepted and anything else is malformed package
+input, on `<f>` bodies and on worksheet and shared-string `<t>` text runs
+alike. Neither value changes what is stored, because both formula bodies and
+text content are read verbatim. A bare unqualified `space` attribute is a
+foreign attribute that merely shares the local name, so it is never accepted as
+the XML declaration and reports `unsupported_worksheet_attributes`, or
+`xlsx_shared_string_unsupported_attributes` in the shared-strings part.
+Mode-specific storage attributes (`si` shared-only; `ref` for shared,
 array, and dataTable; `dt2D`/`dtr`/`r1`/`r2`/`del1`/`del2` dataTable-only) are
 allowlisted under their own mode, where formula-level outcomes rather than
 generic attribute losses carry their fidelity; an out-of-mode occurrence still
 reports `unsupported_worksheet_attributes`. `bx` is deliberately not
 allowlisted: assigning a value to a name is
 outside the core formula model, so it remains an `unsupported_worksheet_attributes`
-loss rather than silently becoming exact metadata.
+loss rather than silently becoming exact metadata. The hard rejections on a
+formula record — an unrecognized mode, a non-Boolean `ca`/`aca`, a non-lexical
+`xml:space` — carry the enclosing cell's reference, as the scalar-cell arms
+do; the attribute losses above stay at part granularity.
+The mode is decided once, by the element recorder that also inventories the
+element's fidelity, and handed to the cell path, so the mode rules have a
+single site rather than two that can drift apart.
 
 The calculator never consumes XLSX formula caches. As an import-only recovery,
 the XLSX reader may materialize an explicitly present direct `<v>` on an

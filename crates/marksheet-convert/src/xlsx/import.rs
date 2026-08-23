@@ -1387,7 +1387,14 @@ fn parse_workbook(
                     relationship,
                 });
             }
+            // A defined name cannot contain another one. Rejecting the nested
+            // open, rather than silently overwriting the outer declaration and
+            // failing later on the unbalanced close, keeps the self-closing and
+            // expanded spellings answering for nesting alike.
             Ok(Event::Start(element)) if local_name(element.name().as_ref()) == b"definedName" => {
+                if current_name.is_some() {
+                    return Err(invalid(part, "nested definedName elements are invalid"));
+                }
                 let (name, local_sheet) = parse_defined_name_header(&reader, &element, part)?;
                 current_name_scope = local_sheet;
                 current_name = Some(name);
@@ -1398,6 +1405,9 @@ fn parse_workbook(
             // reach the name importer, which reports the unrepresentable
             // target, rather than dropping the declaration unreported.
             Ok(Event::Empty(element)) if local_name(element.name().as_ref()) == b"definedName" => {
+                if current_name.is_some() {
+                    return Err(invalid(part, "nested definedName elements are invalid"));
+                }
                 let (name, local_sheet) = parse_defined_name_header(&reader, &element, part)?;
                 info.names.push(DefinedName {
                     name,
@@ -1533,13 +1543,22 @@ fn parse_shared_strings(
     let mut phonetic_run_depth = 0_usize;
     loop {
         match reader.read_event() {
+            // A shared string cannot contain another one. Rejecting the nested
+            // open, rather than only the unbalanced close it used to produce,
+            // keeps `<si/>` and `<si></si>` answering for nesting alike.
             Ok(Event::Start(element)) if local_name(element.name().as_ref()) == b"si" => {
+                if current.is_some() {
+                    return Err(invalid(part, "nested shared string elements are invalid"));
+                }
                 current = Some(String::new());
             }
             // `<si/>` is a valid empty shared string. It still occupies an
             // index, so skipping it would shift every later string onto the
             // wrong cell.
             Ok(Event::Empty(element)) if local_name(element.name().as_ref()) == b"si" => {
+                if current.is_some() {
+                    return Err(invalid(part, "nested shared string elements are invalid"));
+                }
                 push_shared_string(&mut strings, "", &mut unsupported, part, limits)?;
             }
             Ok(Event::Start(element)) if local_name(element.name().as_ref()) == b"t" => {
@@ -1647,6 +1666,11 @@ fn scan_shared_string_unsupported(
                     b"t" => &[b"space"],
                     _ => &[],
                 };
+                // `<t>` is the shared-string part's `xml:space` carrier, and it
+                // answers to the same rule as a worksheet `<t>` or `<f>`.
+                if name == b"t" {
+                    validate_xml_space(&reader, &element, part)?;
+                }
                 match name {
                     b"r" | b"rPr" | b"b" | b"i" | b"u" | b"strike" | b"sz" | b"color"
                     | b"rFont" | b"family" | b"scheme" | b"vertAlign" => {
@@ -3019,9 +3043,10 @@ fn parse_worksheet(
                     cell_content_depth += 1;
                 }
                 let direct_cell_child = cell.is_some() && cell_content_depth == 1;
-                record_unsupported_worksheet_element(
+                let formula_kind = record_unsupported_worksheet_element(
                     &reader,
                     &element,
+                    enclosing_cell(cell.as_ref(), name),
                     part,
                     &mut worksheet.omitted_features,
                 )?;
@@ -3051,7 +3076,7 @@ fn parse_worksheet(
                         if let Some(cell) = &mut cell {
                             cell.has_formula = true;
                             cell.source_has_formula = true;
-                            cell.formula_kind = worksheet_formula_kind(&reader, &element, part)?;
+                            cell.formula_kind = formula_kind;
                             cell.shared_formula_index = shared_formula_index(
                                 &reader,
                                 &element,
@@ -3183,13 +3208,16 @@ fn parse_worksheet(
                     .checked_add(1)
                     .ok_or_else(|| resource(part, "XML depth overflow"))?;
                 let direct_cell_child = cell.is_some() && cell_content_depth == 0;
-                record_unsupported_worksheet_element(
+                let qualified_name = element.name();
+                let name = local_name(qualified_name.as_ref());
+                let formula_kind = record_unsupported_worksheet_element(
                     &reader,
                     &element,
+                    enclosing_cell(cell.as_ref(), name),
                     part,
                     &mut worksheet.omitted_features,
                 )?;
-                match local_name(element.name().as_ref()) {
+                match name {
                     b"c" => {
                         let coordinate =
                             Coordinate::parse(&required_attribute(&reader, &element, b"r", part)?)
@@ -3216,7 +3244,7 @@ fn parse_worksheet(
                         if let Some(cell) = &mut cell {
                             cell.has_formula = true;
                             cell.source_has_formula = true;
-                            cell.formula_kind = worksheet_formula_kind(&reader, &element, part)?;
+                            cell.formula_kind = formula_kind;
                             cell.shared_formula_index = shared_formula_index(
                                 &reader,
                                 &element,
@@ -7355,6 +7383,20 @@ fn record_unsupported_dimension_attributes(
     Ok(())
 }
 
+/// The cell record an element sits inside. A `<c>` element opens its own
+/// record rather than sitting in one, so it never inherits the coordinate of
+/// a cell that is still open around it.
+fn enclosing_cell(cell: Option<&CellBuilder>, name: &[u8]) -> Option<Coordinate> {
+    cell.filter(|_| name != b"c")
+        .and_then(|cell| cell.coordinate)
+}
+
+/// Locates a worksheet rejection at the cell whose record contains it,
+/// falling back to the part alone when the element sits outside any cell.
+fn worksheet_cell_location(part: &str, cell: Option<Coordinate>) -> ConversionLocation {
+    xlsx_location(part, cell.map(|cell| cell.to_string()).as_deref())
+}
+
 /// Normalizes the default OOXML formula mode away, while refusing a mode whose
 /// storage semantics the importer does not understand. `t="normal"` is
 /// explicitly equivalent to an absent `t`; retaining that spelling as a
@@ -7362,22 +7404,26 @@ fn record_unsupported_dimension_attributes(
 fn worksheet_formula_kind(
     reader: &Reader<&[u8]>,
     element: &quick_xml::events::BytesStart<'_>,
+    cell: Option<Coordinate>,
     part: &str,
 ) -> Result<Option<String>, ConvertError> {
     let kind = attribute(reader, element, b"t", part)?;
     match kind.as_deref() {
         None | Some("normal") => Ok(None),
         Some("shared" | "array" | "dataTable") => Ok(kind),
-        Some(other) => Err(invalid(
-            part,
-            &format!("unsupported XLSX formula type {other:?}"),
-        )),
+        Some(other) => Err(ConvertError::new(
+            ConvertErrorCode::InvalidPackage,
+            format!("unsupported XLSX formula type {other:?}"),
+        )
+        .at(worksheet_cell_location(part, cell))),
     }
 }
 
 /// Validates formula metadata that has either no portable semantic effect
-/// (`ca`, array-only `aca`, `xml:space`) or is handled by the matching
-/// formula-mode path below.
+/// (`ca`, array-only `aca`) or is handled by the matching formula-mode path
+/// below. `xml:space` is deliberately absent: the attribute is shared with
+/// `<t>` text, so it belongs to [`validate_xml_space`], the single rule every
+/// element that accepts it uses.
 ///
 /// `bx` intentionally remains outside this inventory. Its assign-value-to-
 /// name side effect cannot be modeled as an ordinary Marksheet formula, so it
@@ -7386,29 +7432,35 @@ fn validate_worksheet_formula_metadata(
     reader: &Reader<&[u8]>,
     element: &quick_xml::events::BytesStart<'_>,
     formula_kind: Option<&str>,
+    cell: Option<Coordinate>,
     part: &str,
 ) -> Result<(), ConvertError> {
     if let Some(calculate) = attribute(reader, element, b"ca", part)? {
-        parse_bool(&calculate, part)?;
+        parse_bool(&calculate, part)
+            .map_err(|error| error.at(worksheet_cell_location(part, cell)))?;
     }
     if formula_kind == Some("array")
         && let Some(always_calculate) = attribute(reader, element, b"aca", part)?
     {
-        parse_bool(&always_calculate, part)?;
-    }
-    if let Some(space) = formula_xml_space_attribute(reader, element, part)?
-        && !matches!(space.as_str(), "default" | "preserve")
-    {
-        return Err(invalid(part, "xml:space must be default or preserve"));
+        parse_bool(&always_calculate, part)
+            .map_err(|error| error.at(worksheet_cell_location(part, cell)))?;
     }
     Ok(())
+}
+
+/// XML's standard `space` attribute must retain its namespace. An unqualified
+/// `space` only shares the local name, so `space="preserve"` is a foreign
+/// attribute rather than an interchangeable spelling of
+/// `xml:space="preserve"`. Every allowlist entry for `space` defers here.
+fn is_xml_space(key: &[u8]) -> bool {
+    key == b"xml:space"
 }
 
 /// Returns only the standard XML whitespace attribute. The generic
 /// `attribute` helper compares local names because that is appropriate for
 /// OOXML's unqualified attributes; accepting an unqualified `space` here
-/// would incorrectly bless a foreign formula attribute.
-fn formula_xml_space_attribute(
+/// would incorrectly bless a foreign attribute.
+fn xml_space_attribute(
     reader: &Reader<&[u8]>,
     element: &quick_xml::events::BytesStart<'_>,
     part: &str,
@@ -7416,7 +7468,7 @@ fn formula_xml_space_attribute(
     for candidate in element.attributes() {
         let candidate =
             candidate.map_err(|error| invalid(part, &format!("invalid XML attribute: {error}")))?;
-        if candidate.key.as_ref() == b"xml:space" {
+        if is_xml_space(candidate.key.as_ref()) {
             return candidate
                 .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, reader.decoder())
                 .map(|value| Some(value.into_owned()))
@@ -7424,6 +7476,25 @@ fn formula_xml_space_attribute(
         }
     }
     Ok(None)
+}
+
+/// Enforces the XML 1.0 (2.10) lexical space wherever an element's attribute
+/// inventory accepts `xml:space` -- `<f>` formula bodies and `<t>` text runs
+/// alike -- so one spelling cannot be strict on a formula and unchecked on the
+/// text beside it. Neither declared value changes what the importer stores:
+/// formula bodies and text content are taken verbatim either way, so the
+/// attribute is validated rather than acted on.
+fn validate_xml_space(
+    reader: &Reader<&[u8]>,
+    element: &quick_xml::events::BytesStart<'_>,
+    part: &str,
+) -> Result<(), ConvertError> {
+    if let Some(space) = xml_space_attribute(reader, element, part)?
+        && !matches!(space.as_str(), "default" | "preserve")
+    {
+        return Err(invalid(part, "xml:space must be default or preserve"));
+    }
+    Ok(())
 }
 
 /// Formula attributes have mode-specific meanings. Keep their allowlist
@@ -7445,10 +7516,7 @@ fn formula_has_unsupported_attributes(
         let local = local_name(key);
         let supported = match local {
             b"t" | b"ca" => true,
-            // XML's standard `space` attribute must retain its namespace;
-            // `space="preserve"` is not interchangeable with
-            // `xml:space="preserve"`.
-            b"space" => key == b"xml:space",
+            b"space" => is_xml_space(key),
             b"si" => formula_kind == Some("shared"),
             b"ref" => matches!(formula_kind, Some("shared" | "array" | "dataTable")),
             b"aca" => formula_kind == Some("array"),
@@ -7464,16 +7532,25 @@ fn formula_has_unsupported_attributes(
     Ok(false)
 }
 
+/// Records the fidelity of one worksheet element and validates the metadata
+/// the importer claims to understand.
+///
+/// `cell` is the record the element sits inside, so a rejection names the cell
+/// rather than only the part; a `<c>` element itself has no enclosing cell yet.
+/// The validated formula mode is returned instead of left to the caller to
+/// re-derive: `worksheet_formula_kind` is the sole gate on `<f t=...>`, and a
+/// second call there would be a second place for the mode rules to drift.
 fn record_unsupported_worksheet_element(
     reader: &Reader<&[u8]>,
     element: &quick_xml::events::BytesStart<'_>,
+    cell: Option<Coordinate>,
     part: &str,
     output: &mut BTreeSet<String>,
-) -> Result<(), ConvertError> {
+) -> Result<Option<String>, ConvertError> {
     let qualified_name = element.name();
     let name = local_name(qualified_name.as_ref());
     let formula_kind = if name == b"f" {
-        worksheet_formula_kind(reader, element, part)?
+        worksheet_formula_kind(reader, element, cell, part)?
     } else {
         None
     };
@@ -7542,7 +7619,12 @@ fn record_unsupported_worksheet_element(
         }
     }
     if name == b"f" {
-        validate_worksheet_formula_metadata(reader, element, formula_kind.as_deref(), part)?;
+        validate_worksheet_formula_metadata(reader, element, formula_kind.as_deref(), cell, part)?;
+    }
+    // `<f>` and `<t>` are the worksheet's two `xml:space`-bearing elements.
+    if matches!(name, b"f" | b"t") {
+        validate_xml_space(reader, element, part)
+            .map_err(|error| error.at(worksheet_cell_location(part, cell)))?;
     }
     if (name == b"f" && formula_has_unsupported_attributes(element, formula_kind.as_deref(), part)?)
         || (name != b"f" && element_has_unsupported_attributes(element, allowed_attributes, part)?)
@@ -7565,7 +7647,7 @@ fn record_unsupported_worksheet_element(
     {
         output.insert("column_attributes".to_owned());
     }
-    Ok(())
+    Ok(formula_kind)
 }
 
 fn element_has_unsupported_attributes(
@@ -7581,7 +7663,10 @@ fn element_has_unsupported_attributes(
             continue;
         }
         let local = local_name(key);
-        if !allowed.contains(&local) {
+        // An allowlisted `space` entry admits XML's own attribute only; an
+        // unqualified `space` is a foreign attribute that happens to share the
+        // local name, exactly as it is on a formula.
+        if !allowed.contains(&local) || (local == b"space" && !is_xml_space(key)) {
             return Ok(true);
         }
     }
@@ -13459,6 +13544,213 @@ mod tests {
                 "{name}: {error:?}"
             );
             assert!(error.message.contains(expected), "{name}: {error:?}");
+        }
+    }
+
+    /// Shared-string package scaffolding: the exported workbook rewritten so
+    /// its single cell reads shared string 0 from an added `sharedStrings`
+    /// part.
+    fn shared_string_package(exported: &[u8], shared_strings: &str) -> Vec<u8> {
+        let worksheet = package_text(exported, "xl/worksheets/sheet1.xml").replace(
+            "<c r=\"A1\"><v>1</v></c>",
+            "<c r=\"A1\" t=\"s\"><v>0</v></c>",
+        );
+        assert!(worksheet.contains("t=\"s\""), "{worksheet}");
+        let relationships = package_text(exported, "xl/_rels/workbook.xml.rels").replace(
+            "</Relationships>",
+            "<Relationship Id=\"rSharedStrings\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>",
+        );
+        let content_types = package_text(exported, "[Content_Types].xml").replace(
+            "</Types>",
+            "<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/></Types>",
+        );
+        rewrite_package(
+            exported,
+            &[
+                ("xl/worksheets/sheet1.xml", &worksheet),
+                ("xl/_rels/workbook.xml.rels", &relationships),
+                ("[Content_Types].xml", &content_types),
+            ],
+            &[("xl/sharedStrings.xml", shared_strings)],
+        )
+    }
+
+    #[test]
+    fn inline_text_xml_space_follows_the_formula_whitespace_policy() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let import_inline = |attributes: &str| {
+            let worksheet = format!(
+                "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t{attributes}> padded </t></is></c></row></sheetData></worksheet>"
+            );
+            let bytes = rewrite_package(
+                &exported.value,
+                &[("xl/worksheets/sheet1.xml", &worksheet)],
+                &[],
+            );
+            import_xlsx(&bytes, ConversionLimits::default())
+        };
+
+        // Both lexical values keep the text verbatim and claim no loss.
+        for attributes in ["", " xml:space=\"preserve\"", " xml:space=\"default\""] {
+            let imported = import_inline(attributes)
+                .unwrap_or_else(|failure| panic!("{attributes}: {failure:?}"));
+            assert_eq!(
+                imported_cell_value(&imported.value, "data", "A1"),
+                &Value::Text(" padded ".to_owned()),
+                "{attributes}"
+            );
+            assert!(
+                !imported
+                    .report
+                    .outcomes()
+                    .iter()
+                    .any(|outcome| { outcome.feature == "unsupported_worksheet_attributes" }),
+                "{attributes}: {:?}",
+                imported.report.outcomes()
+            );
+        }
+
+        // A value outside XML's own lexical space is malformed here exactly as
+        // it is on `<f>`, and names the cell the text belongs to.
+        let failure = import_inline(" xml:space=\"trim\"").unwrap_err();
+        assert_eq!(failure.error.code, ConvertErrorCode::InvalidPackage);
+        assert!(failure.error.message.contains("xml:space"), "{failure:?}");
+        assert_eq!(
+            failure.error.location,
+            Some(xlsx_location("xl/worksheets/sheet1.xml", Some("A1")))
+        );
+
+        // An unqualified `space` is a foreign attribute rather than XML's, so
+        // it is a reported loss instead of accepted metadata.
+        let imported = import_inline(" space=\"preserve\"").unwrap();
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "A1"),
+            &Value::Text(" padded ".to_owned())
+        );
+        assert!(
+            imported.report.outcomes().iter().any(|outcome| {
+                outcome.feature == "unsupported_worksheet_attributes"
+                    && outcome.outcome == crate::FeatureOutcome::Omitted
+            }),
+            "{:?}",
+            imported.report.outcomes()
+        );
+    }
+
+    #[test]
+    fn shared_string_text_xml_space_follows_the_formula_whitespace_policy() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let import_shared = |attributes: &str| {
+            let shared_strings = format!(
+                "<sst count=\"1\" uniqueCount=\"1\"><si><t{attributes}> padded </t></si></sst>"
+            );
+            let bytes = shared_string_package(&exported.value, &shared_strings);
+            import_xlsx(&bytes, ConversionLimits::default())
+        };
+
+        for attributes in ["", " xml:space=\"preserve\"", " xml:space=\"default\""] {
+            let imported = import_shared(attributes)
+                .unwrap_or_else(|failure| panic!("{attributes}: {failure:?}"));
+            assert_eq!(
+                imported_cell_value(&imported.value, "data", "A1"),
+                &Value::Text(" padded ".to_owned()),
+                "{attributes}"
+            );
+            assert!(
+                !imported.report.outcomes().iter().any(|outcome| {
+                    outcome.feature == "xlsx_shared_string_unsupported_attributes"
+                }),
+                "{attributes}: {:?}",
+                imported.report.outcomes()
+            );
+        }
+
+        let failure = import_shared(" xml:space=\"trim\"").unwrap_err();
+        assert_eq!(failure.error.code, ConvertErrorCode::InvalidPackage);
+        assert!(failure.error.message.contains("xml:space"), "{failure:?}");
+
+        let imported = import_shared(" space=\"preserve\"").unwrap();
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "A1"),
+            &Value::Text(" padded ".to_owned())
+        );
+        assert!(
+            imported.report.outcomes().iter().any(|outcome| {
+                outcome.feature == "xlsx_shared_string_unsupported_attributes"
+                    && outcome.outcome == crate::FeatureOutcome::Omitted
+            }),
+            "{:?}",
+            imported.report.outcomes()
+        );
+    }
+
+    #[test]
+    fn formula_metadata_rejections_name_the_offending_cell() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        for formula in [
+            "<f t=\"dynamicArray\">SUM(1,2)</f>",
+            "<f t=\"dynamicArray\"/>",
+            "<f t=\"normal\" ca=\"sometimes\">SUM(1,2)</f>",
+            "<f t=\"array\" ref=\"B2\" aca=\"sometimes\"/>",
+            "<f xml:space=\"trim\">SUM(1,2)</f>",
+        ] {
+            let worksheet = format!(
+                "<worksheet><sheetData><row r=\"2\"><c r=\"B2\">{formula}<v>3</v></c></row></sheetData></worksheet>"
+            );
+            let bytes = rewrite_package(
+                &exported.value,
+                &[("xl/worksheets/sheet1.xml", &worksheet)],
+                &[],
+            );
+            let failure = import_xlsx(&bytes, ConversionLimits::default()).unwrap_err();
+            assert_eq!(
+                failure.error.code,
+                ConvertErrorCode::InvalidPackage,
+                "{formula}: {failure:?}"
+            );
+            assert_eq!(
+                failure.error.location,
+                Some(xlsx_location("xl/worksheets/sheet1.xml", Some("B2"))),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn self_closing_shared_strings_and_defined_names_reject_nesting() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+
+        // A nested `<si>` is schema-invalid in either spelling.
+        for shared_strings in [
+            "<sst count=\"1\" uniqueCount=\"1\"><si><si/></si></sst>",
+            "<sst count=\"1\" uniqueCount=\"1\"><si><si></si></si></sst>",
+        ] {
+            let bytes = shared_string_package(&exported.value, shared_strings);
+            let failure = import_xlsx(&bytes, ConversionLimits::default()).unwrap_err();
+            assert_eq!(
+                failure.error.code,
+                ConvertErrorCode::InvalidPackage,
+                "{shared_strings}: {failure:?}"
+            );
+        }
+
+        let workbook = package_text(&exported.value, "xl/workbook.xml");
+        assert!(workbook.contains("<calcPr"), "{workbook}");
+        for spelling in [
+            "<definedName name=\"Outer\"><definedName name=\"Inner\"/></definedName>",
+            "<definedName name=\"Outer\"><definedName name=\"Inner\"></definedName></definedName>",
+        ] {
+            let patched = workbook.replace(
+                "<calcPr",
+                &format!("<definedNames>{spelling}</definedNames><calcPr"),
+            );
+            let bytes = rewrite_package(&exported.value, &[("xl/workbook.xml", &patched)], &[]);
+            let failure = import_xlsx(&bytes, ConversionLimits::default()).unwrap_err();
+            assert_eq!(
+                failure.error.code,
+                ConvertErrorCode::InvalidPackage,
+                "{spelling}: {failure:?}"
+            );
         }
     }
 

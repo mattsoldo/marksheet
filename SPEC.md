@@ -1872,6 +1872,14 @@ attribute is not neutral metadata: its side effect is not modeled and remains
 an explicit unsupported-worksheet-attribute loss rather than an exact formula
 claim.
 
+That `xml:space` rule is XML's, not the formula record's, so it binds every
+element an importer accepts the attribute on: an inline or shared-string `<t>`
+text run MUST accept only `default` or `preserve`, and neither value alters the
+importer's verbatim text treatment. An unqualified `space` attribute is a
+different, foreign attribute wherever it appears — it is never interchangeable
+with `xml:space` — and remains an unsupported-attribute loss rather than an
+accepted whitespace declaration.
+
 Calculators never rely on XLSX formula caches: a Marksheet formula has no
 authoritative cached result. During XLSX import only, an importer MAY materialize
 an explicitly present direct formula-cell `<v>` cache as a typed scalar snapshot
