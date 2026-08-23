@@ -334,8 +334,11 @@ jobs:
       - name: Check Zed extension for its Wasm target
         run: cargo check --manifest-path integrations/editors/zed/Cargo.toml --target wasm32-wasip2 --locked
 
-      - name: Check Neovim Lua syntax
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes lua5.4
-          luac -p integrations/editors/neovim/lua/marksheet/init.lua
+      - name: Set up minimum supported Neovim
+        uses: rhysd/action-setup-vim@febef33995d6649302e9d88dda81e071b68f16a7 # v1
+        with:
+          neovim: true
+          version: v0.10.4
+
+      - name: Test Neovim integration
+        run: nvim --headless -u NONE -l integrations/editors/neovim/tests/headless.lua

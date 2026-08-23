@@ -1,4 +1,8 @@
-local root = vim.fn.fnamemodify(vim.fn.expand("<sfile>:p"), ":h:h")
+local script = debug.getinfo(1, "S").source
+if script:sub(1, 1) ~= "@" then
+  error("could not locate the headless test script", 0)
+end
+local root = vim.fn.fnamemodify(script:sub(2), ":p:h:h")
 vim.opt.runtimepath:prepend(root)
 
 local function fail(message)
@@ -72,7 +76,7 @@ end, "second preview did not reuse and update the scratch buffer")
 
 local preview_count = 0
 for _, buffer in ipairs(vim.api.nvim_list_bufs()) do
-  if vim.api.nvim_buf_get_name(buffer) == "Marksheet Preview" then
+  if vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buffer), ":t") == "Marksheet Preview" then
     preview_count = preview_count + 1
   end
 end
