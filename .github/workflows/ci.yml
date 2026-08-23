@@ -290,3 +290,45 @@ jobs:
       - name: Smoke test real Wasm viewer flow
         working-directory: viewer
         run: npm run smoke:wasm
+
+  editors:
+    name: Editor integrations
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.97.1
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.1"
+          targets: wasm32-wasip2
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Cache Zed extension build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            integrations/editors/zed/target
+          key: ${{ runner.os }}-zed-rust-1.97.1-${{ hashFiles('integrations/editors/zed/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-zed-rust-1.97.1-
+
+      - name: Test Visual Studio Code extension helpers
+        working-directory: integrations/editors/vscode
+        run: npm test
+
+      - name: Check Zed extension for its Wasm target
+        run: cargo check --manifest-path integrations/editors/zed/Cargo.toml --target wasm32-wasip2 --locked
+
+      - name: Check Neovim Lua syntax
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes lua5.4
+          luac -p integrations/editors/neovim/lua/marksheet/init.lua
