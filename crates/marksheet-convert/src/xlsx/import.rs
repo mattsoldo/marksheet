@@ -5,7 +5,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-use marksheet_calc::formula::{Expr, ExprKind, ParseLimits, parse as parse_formula};
+use marksheet_calc::formula::{
+    A1Copy, Expr, ExprKind, FormulaRewrite, ParseLimits, parse as parse_formula, rewrite_formula,
+};
 use marksheet_model::{
     Apply, ApplyTarget, Block, Cell, CellError, Color, ColumnGeometry, ColumnRange, Coordinate,
     Fill, FillTarget, FormulaSource, HorizontalAlignment, Name, NameId, NameTarget, NumberFormat,
@@ -74,6 +76,38 @@ struct WorksheetData {
     table_relationships: Vec<String>,
     omitted_features: BTreeSet<String>,
     formula_count: u64,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum CellTextState {
+    #[default]
+    None,
+    Value,
+    Formula,
+    Inline,
+}
+
+#[derive(Default)]
+struct CellBuilder {
+    coordinate: Option<Coordinate>,
+    kind: Option<String>,
+    style: usize,
+    value: String,
+    formula: String,
+    inline_text: String,
+    has_value: bool,
+    has_formula: bool,
+    formula_kind: Option<String>,
+    shared_formula_index: Option<u32>,
+    shared_formula_range: Option<Range>,
+    text_state: CellTextState,
+}
+
+#[derive(Clone)]
+struct SharedFormulaMaster {
+    coordinate: Coordinate,
+    range: Range,
+    formula: FormulaSource,
 }
 
 #[derive(Clone, Debug)]
@@ -2173,27 +2207,6 @@ fn parse_worksheet(
     context: &WorksheetParseContext<'_>,
     report: &mut ConversionReport,
 ) -> Result<WorksheetData, ConvertError> {
-    #[derive(Clone, Copy, Default, Eq, PartialEq)]
-    enum CellTextState {
-        #[default]
-        None,
-        Value,
-        Formula,
-        Inline,
-    }
-    #[derive(Default)]
-    struct CellBuilder {
-        coordinate: Option<Coordinate>,
-        kind: Option<String>,
-        style: usize,
-        value: String,
-        formula: String,
-        inline_text: String,
-        has_value: bool,
-        has_formula: bool,
-        formula_kind: Option<String>,
-        text_state: CellTextState,
-    }
     let prepared = prepare_consumed_part(bytes, part)?;
     let bytes = prepared.bytes.as_ref();
     validate_consumed_part_namespaces(bytes, part)?;
@@ -2205,6 +2218,7 @@ fn parse_worksheet(
         &mut worksheet.omitted_features,
     );
     let mut cell: Option<CellBuilder> = None;
+    let mut shared_formula_cells = Vec::<CellBuilder>::new();
     loop {
         match reader.read_event() {
             Ok(Event::Start(element)) => {
@@ -2238,6 +2252,18 @@ fn parse_worksheet(
                         if let Some(cell) = &mut cell {
                             cell.has_formula = true;
                             cell.formula_kind = attribute(&reader, &element, b"t", part)?;
+                            cell.shared_formula_index = shared_formula_index(
+                                &reader,
+                                &element,
+                                cell.formula_kind.as_deref(),
+                                part,
+                            )?;
+                            cell.shared_formula_range = shared_formula_range(
+                                &reader,
+                                &element,
+                                cell.formula_kind.as_deref(),
+                                part,
+                            )?;
                             cell.text_state = CellTextState::Formula;
                         }
                     }
@@ -2343,6 +2369,18 @@ fn parse_worksheet(
                         if let Some(cell) = &mut cell {
                             cell.has_formula = true;
                             cell.formula_kind = attribute(&reader, &element, b"t", part)?;
+                            cell.shared_formula_index = shared_formula_index(
+                                &reader,
+                                &element,
+                                cell.formula_kind.as_deref(),
+                                part,
+                            )?;
+                            cell.shared_formula_range = shared_formula_range(
+                                &reader,
+                                &element,
+                                cell.formula_kind.as_deref(),
+                                part,
+                            )?;
                         }
                     }
                     b"row" => {
@@ -2474,6 +2512,19 @@ fn parse_worksheet(
                     let style_only = !builder.has_value
                         && !builder.has_formula
                         && matches!(builder.kind.as_deref(), None | Some("n"));
+                    // Shared-formula cells are deferred so followers can see
+                    // a master written later in the XML. Charge that bounded
+                    // staging area alongside already-materialized records;
+                    // otherwise a low `max_cells` limit would only fail after
+                    // retaining an unbounded number of builders.
+                    if !style_only || builder.style != 0 || context.default_format_is_significant {
+                        check_worksheet_record_capacity(
+                            &worksheet,
+                            shared_formula_cells.len(),
+                            part,
+                            context.limits,
+                        )?;
+                    }
                     if style_only {
                         insert_style_only(
                             &mut worksheet,
@@ -2484,6 +2535,13 @@ fn parse_worksheet(
                             part,
                             context.limits,
                         )?;
+                    } else if builder.formula_kind.as_deref() == Some("shared") {
+                        // OOXML permits a shared-formula follower to appear
+                        // before its master. Keep the complete cell record
+                        // until the part has been read, rather than treating
+                        // an empty follower body as a permanently missing
+                        // formula and collapsing it to Excel's cached value.
+                        shared_formula_cells.push(builder);
                     } else {
                         let value = cell_value(
                             builder.kind.as_deref(),
@@ -2526,7 +2584,340 @@ fn parse_worksheet(
     if cell.is_some() {
         return Err(invalid(part, "worksheet ended inside a cell"));
     }
+    resolve_shared_formulas(&mut worksheet, &shared_formula_cells, context, part, report)?;
     Ok(worksheet)
+}
+
+/// Extracts the finite OOXML shared-formula group identifier. A missing or
+/// malformed identifier leaves the cell available for a cached-value fallback
+/// rather than making the rest of an otherwise-readable worksheet unusable.
+fn shared_formula_index(
+    reader: &Reader<&[u8]>,
+    element: &BytesStart<'_>,
+    formula_kind: Option<&str>,
+    part: &str,
+) -> Result<Option<u32>, ConvertError> {
+    if formula_kind != Some("shared") {
+        return Ok(None);
+    }
+    Ok(attribute(reader, element, b"si", part)?.and_then(|index| index.parse().ok()))
+}
+
+/// Captures the master group's OOXML footprint. Shared-formula followers are
+/// valid only inside this rectangle, so an absent or malformed footprint is
+/// intentionally not broadened into a whole-sheet group.
+fn shared_formula_range(
+    reader: &Reader<&[u8]>,
+    element: &BytesStart<'_>,
+    formula_kind: Option<&str>,
+    part: &str,
+) -> Result<Option<Range>, ConvertError> {
+    if formula_kind != Some("shared") {
+        return Ok(None);
+    }
+    Ok(
+        attribute(reader, element, b"ref", part)?.and_then(|reference| {
+            parse_xlsx_absolute_range(&reference).filter(|range| {
+                coordinate_in_xlsx_grid(range.start) && coordinate_in_xlsx_grid(range.end)
+            })
+        }),
+    )
+}
+
+/// Parses the finite, optional-absolute A1 grammar OOXML uses for a shared
+/// formula master `ref`. Stripping every dollar sign would accidentally accept
+/// malformed spellings such as `A$$1` as a trusted footprint.
+fn parse_xlsx_absolute_range(reference: &str) -> Option<Range> {
+    let (start, end) = match reference.split_once(':') {
+        Some((start, end)) if !end.contains(':') => (start, end),
+        Some(_) => return None,
+        None => (reference, reference),
+    };
+    Some(Range::new(
+        parse_xlsx_absolute_coordinate(start)?,
+        parse_xlsx_absolute_coordinate(end)?,
+    ))
+}
+
+fn parse_xlsx_absolute_coordinate(reference: &str) -> Option<Coordinate> {
+    let reference = reference.strip_prefix('$').unwrap_or(reference);
+    let column_bytes = reference
+        .bytes()
+        .take_while(u8::is_ascii_alphabetic)
+        .count();
+    if column_bytes == 0 {
+        return None;
+    }
+    let (column, row) = reference.split_at(column_bytes);
+    let row = row.strip_prefix('$').unwrap_or(row);
+    if row.is_empty() || !row.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Coordinate::parse(&format!("{column}{row}")).ok()
+}
+
+/// Materializes OOXML's storage-only shared-formula compression into ordinary
+/// portable formulas. Both passes deliberately happen after the worksheet XML
+/// is read: a valid follower is allowed to precede its group master in the
+/// part, and each follower must be adjusted from the master's coordinate.
+fn resolve_shared_formulas(
+    worksheet: &mut WorksheetData,
+    shared_formula_cells: &[CellBuilder],
+    context: &WorksheetParseContext<'_>,
+    part: &str,
+    report: &mut ConversionReport,
+) -> Result<(), ConvertError> {
+    let mut masters = BTreeMap::<u32, SharedFormulaMaster>::new();
+    let mut unavailable_masters = BTreeSet::<u32>::new();
+
+    // A shared cell with a body is a group master. Import it first so every
+    // follower has the same translated portable source, independent of XML
+    // order. A repeated or unsupported master makes the group unavailable:
+    // retaining the cached follower values is safer than choosing one source
+    // formula and silently inventing a dependency graph.
+    for builder in shared_formula_cells
+        .iter()
+        .filter(|builder| !builder.formula.is_empty())
+    {
+        let coordinate = builder.coordinate.expect("cell builder has coordinate");
+        let value = cell_value(
+            builder.kind.as_deref(),
+            &builder.value,
+            &builder.formula,
+            true,
+            if builder.shared_formula_index.is_some() {
+                None
+            } else {
+                builder.formula_kind.as_deref()
+            },
+            &builder.inline_text,
+            context
+                .styles
+                .get(builder.style)
+                .unwrap_or(&StyleProperties::default()),
+            context.shared_strings,
+            context.sheet_id,
+            context.formula_names,
+            context.date_1904,
+            coordinate,
+            part,
+            context.limits,
+            report,
+        )?;
+        if let Some(shared_index) = builder.shared_formula_index {
+            let Some(formula) = (match &value {
+                Value::Formula(formula) => Some(formula.clone()),
+                _ => None,
+            }) else {
+                unavailable_masters.insert(shared_index);
+                masters.remove(&shared_index);
+                insert_cell(
+                    worksheet,
+                    coordinate,
+                    value,
+                    builder.style,
+                    context.styles,
+                    part,
+                    context.limits,
+                )?;
+                continue;
+            };
+            let Some(range) = builder
+                .shared_formula_range
+                .filter(|range| range.contains(coordinate))
+            else {
+                unavailable_masters.insert(shared_index);
+                masters.remove(&shared_index);
+                insert_cell(
+                    worksheet,
+                    coordinate,
+                    value,
+                    builder.style,
+                    context.styles,
+                    part,
+                    context.limits,
+                )?;
+                continue;
+            };
+            if !unavailable_masters.contains(&shared_index)
+                && masters
+                    .insert(
+                        shared_index,
+                        SharedFormulaMaster {
+                            coordinate,
+                            range,
+                            formula,
+                        },
+                    )
+                    .is_some()
+            {
+                unavailable_masters.insert(shared_index);
+                masters.remove(&shared_index);
+            }
+        }
+        insert_cell(
+            worksheet,
+            coordinate,
+            value,
+            builder.style,
+            context.styles,
+            part,
+            context.limits,
+        )?;
+    }
+
+    for builder in shared_formula_cells
+        .iter()
+        .filter(|builder| builder.formula.is_empty())
+    {
+        let coordinate = builder.coordinate.expect("cell builder has coordinate");
+        let mut fallback_reason = match builder.shared_formula_index {
+            None => "shared formula follower has no valid group identifier".to_owned(),
+            Some(shared_index) if unavailable_masters.contains(&shared_index) => {
+                "shared formula group has no supported unique master".to_owned()
+            }
+            Some(shared_index) if !masters.contains_key(&shared_index) => {
+                "shared formula group has no master body".to_owned()
+            }
+            Some(_) => String::new(),
+        };
+        let expanded = builder
+            .shared_formula_index
+            .filter(|shared_index| !unavailable_masters.contains(shared_index))
+            .and_then(|shared_index| masters.get(&shared_index))
+            .and_then(|master| {
+                if !master.range.contains(coordinate) {
+                    "shared formula follower lies outside the master footprint"
+                        .clone_into(&mut fallback_reason);
+                    return None;
+                }
+                let rewritten = rewrite_formula(
+                    &master.formula,
+                    &[FormulaRewrite::CopyA1 {
+                        copy: A1Copy {
+                            origin: master.coordinate,
+                            target: coordinate,
+                        },
+                    }],
+                );
+                match rewritten {
+                    Ok(rewritten)
+                        if rewritten.source.as_str().len() <= context.limits.max_string_bytes =>
+                    {
+                        Some(rewritten.source)
+                    }
+                    Ok(_) => {
+                        "shared formula expansion exceeds the configured string limit"
+                            .clone_into(&mut fallback_reason);
+                        None
+                    }
+                    Err(error) => {
+                        fallback_reason = format!(
+                            "shared formula cannot be safely expanded for this follower ({error})"
+                        );
+                        None
+                    }
+                }
+            });
+        let value = if let Some(formula) = expanded {
+            report.exact_event(
+                ConversionEvent::new(
+                    ConversionFeature::Formula,
+                    "shared formula follower was expanded from its group master",
+                )
+                .formula(FormulaDisposition::Translated)
+                .at(ConversionLocation::cell(
+                    context.sheet_id.clone(),
+                    coordinate,
+                )),
+            );
+            Value::Formula(formula)
+        } else {
+            shared_formula_cached_value(
+                builder,
+                context,
+                coordinate,
+                part,
+                &fallback_reason,
+                report,
+            )?
+        };
+        insert_cell(
+            worksheet,
+            coordinate,
+            value,
+            builder.style,
+            context.styles,
+            part,
+            context.limits,
+        )?;
+    }
+    Ok(())
+}
+
+/// Falls back to the cached scalar only after the shared group could not be
+/// expanded. This never fabricates a formula for a missing, invalid, or
+/// unrepresentable master, while keeping the loss visible at the follower.
+fn shared_formula_cached_value(
+    builder: &CellBuilder,
+    context: &WorksheetParseContext<'_>,
+    coordinate: Coordinate,
+    part: &str,
+    reason: &str,
+    report: &mut ConversionReport,
+) -> Result<Value, ConvertError> {
+    report.approximate(
+        ConversionEvent::new(
+            ConversionFeature::Formula,
+            format!("{reason}; formula was replaced by its cached scalar value"),
+        )
+        .formula(FormulaDisposition::Replaced)
+        .at(ConversionLocation::cell(
+            context.sheet_id.clone(),
+            coordinate,
+        )),
+    );
+    cell_value(
+        builder.kind.as_deref(),
+        &builder.value,
+        "",
+        false,
+        None,
+        &builder.inline_text,
+        context
+            .styles
+            .get(builder.style)
+            .unwrap_or(&StyleProperties::default()),
+        context.shared_strings,
+        context.sheet_id,
+        context.formula_names,
+        context.date_1904,
+        coordinate,
+        part,
+        context.limits,
+        report,
+    )
+}
+
+fn check_worksheet_record_capacity(
+    worksheet: &WorksheetData,
+    deferred_shared_cells: usize,
+    part: &str,
+    limits: ConversionLimits,
+) -> Result<(), ConvertError> {
+    let record_count = worksheet
+        .cells
+        .len()
+        .checked_add(worksheet.style_only.len())
+        .and_then(|count| count.checked_add(deferred_shared_cells))
+        .ok_or_else(|| resource(part, "worksheet cell record count overflow"))?;
+    if record_count >= usize::try_from(limits.max_cells).unwrap_or(usize::MAX) {
+        return Err(resource(
+            part,
+            "worksheet cell count exceeds the configured limit",
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4832,6 +5223,10 @@ mod tests {
     use super::*;
     use crate::export_xlsx;
     use crate::xlsx::package::relationships_part;
+    use marksheet_calc::{
+        CalcEngine, CalcLimits, CalculationRequest, ChangeSet, ReferenceCalcEngine,
+        eval::CalcValue, graph::CellKey,
+    };
     use marksheet_model::{Block, Cell, Fill, FormulaSource, Sheet, Table};
     use std::io::{Cursor, Read, Write};
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -4965,6 +5360,41 @@ mod tests {
             sheets: &NO_SHEET_LABELS,
             names: &NO_DEFINED_NAMES,
         }
+    }
+
+    fn parse_shared_formula_worksheet(
+        xml: &[u8],
+        limits: ConversionLimits,
+    ) -> (WorksheetData, ConversionReport) {
+        let styles = vec![StyleProperties::default()];
+        let sheet_id = SheetId::parse("data").unwrap();
+        let labels = BTreeMap::from([("data".to_owned(), sheet_id.clone())]);
+        let names = BTreeMap::new();
+        let context = WorksheetParseContext {
+            shared_strings: &[],
+            styles: &styles,
+            default_format_is_significant: false,
+            sheet_id: &sheet_id,
+            formula_names: FormulaNames {
+                sheets: &labels,
+                names: &names,
+            },
+            date_1904: false,
+            limits,
+        };
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        let worksheet =
+            parse_worksheet(xml, "xl/worksheets/sheet1.xml", &context, &mut report).unwrap();
+        (worksheet, report)
+    }
+
+    fn worksheet_value<'a>(worksheet: &'a WorksheetData, coordinate: &str) -> &'a Value {
+        &worksheet
+            .cells
+            .get(&Coordinate::parse(coordinate).unwrap())
+            .unwrap_or_else(|| panic!("missing {coordinate}"))
+            .value
     }
 
     /// Runs the two halves of defined-name import the way `import_xlsx` does:
@@ -6175,6 +6605,205 @@ mod tests {
         assert!(worksheet.omitted_features.contains("row_attributes"));
         assert!(worksheet.omitted_features.contains("data_validation"));
         assert!(!report.finish().is_lossless());
+    }
+
+    #[test]
+    fn shared_formula_followers_expand_mixed_axes_ranges_and_same_sheet_qualifiers() {
+        // The follower deliberately comes first in XML. OOXML's `si` group,
+        // not traversal order, identifies its master.
+        let (worksheet, report) = parse_shared_formula_worksheet(
+            b"<worksheet><sheetData><row r=\"3\"><c r=\"C3\"><f t=\"shared\" si=\"7\"/><v>0</v></c></row><row r=\"2\"><c r=\"B2\"><f t=\"shared\" si=\"7\" ref=\"B2:C3\">$A2+B$1+$C$3+data!D2:E$4</f><v>0</v></c></row></sheetData></worksheet>",
+            ConversionLimits::default(),
+        );
+
+        assert_eq!(
+            worksheet_value(&worksheet, "B2"),
+            &Value::Formula(FormulaSource::new("=$A2+B$1+$C$3+data!D2:E$4").unwrap())
+        );
+        assert_eq!(
+            worksheet_value(&worksheet, "C3"),
+            &Value::Formula(FormulaSource::new("=$A3+C$1+$C$3+data!E3:F$4").unwrap())
+        );
+        let report = report.finish();
+        let follower = ConversionLocation::cell(
+            SheetId::parse("data").unwrap(),
+            Coordinate::parse("C3").unwrap(),
+        );
+        assert!(report.outcomes().iter().any(|outcome| {
+            outcome.feature == "portable_formulas"
+                && outcome.outcome == crate::FeatureOutcome::Exact
+                && outcome.formula == Some(FormulaDisposition::Translated)
+                && outcome.locations == [follower.clone()]
+        }));
+    }
+
+    #[test]
+    fn unsupported_shared_master_keeps_follower_cache_with_explicit_loss() {
+        let (worksheet, report) = parse_shared_formula_worksheet(
+            b"<worksheet><sheetData><row r=\"2\"><c r=\"B2\"><f t=\"shared\" si=\"7\" ref=\"B2:B3\">XLOOKUP(A1,A1,A1)</f><v>3</v></c></row><row r=\"3\"><c r=\"B3\"><f t=\"shared\" si=\"7\"/><v>9</v></c></row></sheetData></worksheet>",
+            ConversionLimits::default(),
+        );
+
+        assert_eq!(
+            worksheet_value(&worksheet, "B2"),
+            &Value::Error(CellError::Name)
+        );
+        assert_eq!(worksheet_value(&worksheet, "B3"), &Value::Number(9.0));
+        let report = report.finish();
+        let follower = ConversionLocation::cell(
+            SheetId::parse("data").unwrap(),
+            Coordinate::parse("B3").unwrap(),
+        );
+        assert!(report.outcomes().iter().any(|outcome| {
+            outcome.feature == "portable_formulas"
+                && outcome.outcome == crate::FeatureOutcome::Approximated
+                && outcome.formula == Some(FormulaDisposition::Replaced)
+                && outcome.locations == [follower.clone()]
+                && outcome.detail.as_deref().is_some_and(|detail| {
+                    detail.contains("no supported unique master")
+                        && detail.contains("cached scalar value")
+                })
+        }));
+    }
+
+    #[test]
+    fn shared_formula_rewrite_or_budget_failure_keeps_the_cached_follower_value() {
+        let (underflow, underflow_report) = parse_shared_formula_worksheet(
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"shared\" si=\"2\"/><v>8</v></c></row><row r=\"2\"><c r=\"B2\"><f t=\"shared\" si=\"2\" ref=\"A1:B2\">A1</f><v>1</v></c></row></sheetData></worksheet>",
+            ConversionLimits::default(),
+        );
+        assert_eq!(worksheet_value(&underflow, "A1"), &Value::Number(8.0));
+        assert!(underflow_report.finish().outcomes().iter().any(|outcome| {
+            outcome.formula == Some(FormulaDisposition::Replaced)
+                && outcome
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("cannot be safely expanded"))
+        }));
+
+        let (oversized, oversized_report) = parse_shared_formula_worksheet(
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"shared\" si=\"3\" ref=\"A1:XFD1\">A1</f><v>1</v></c><c r=\"XFD1\"><f t=\"shared\" si=\"3\"/><v>9</v></c></row></sheetData></worksheet>",
+            ConversionLimits {
+                max_string_bytes: 3,
+                ..ConversionLimits::default()
+            },
+        );
+        assert_eq!(worksheet_value(&oversized, "XFD1"), &Value::Number(9.0));
+        assert!(oversized_report.finish().outcomes().iter().any(|outcome| {
+            outcome.formula == Some(FormulaDisposition::Replaced)
+                && outcome.detail.as_deref().is_some_and(|detail| {
+                    detail.contains("expansion exceeds the configured string limit")
+                })
+        }));
+    }
+
+    #[test]
+    fn shared_formula_follower_outside_the_master_footprint_uses_its_cache() {
+        let (worksheet, report) = parse_shared_formula_worksheet(
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"shared\" si=\"7\" ref=\"A1:A2\">B1</f><v>1</v></c></row><row r=\"99\"><c r=\"Z99\"><f t=\"shared\" si=\"7\"/><v>7</v></c></row></sheetData></worksheet>",
+            ConversionLimits::default(),
+        );
+        assert_eq!(worksheet_value(&worksheet, "Z99"), &Value::Number(7.0));
+        assert!(report.finish().outcomes().iter().any(|outcome| {
+            outcome.formula == Some(FormulaDisposition::Replaced)
+                && outcome.detail.as_deref().is_some_and(|detail| {
+                    detail.contains("outside the master footprint")
+                        && detail.contains("cached scalar value")
+                })
+        }));
+    }
+
+    #[test]
+    fn missing_or_duplicate_shared_master_footprint_never_selects_a_formula_source() {
+        for xml in [
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"shared\" si=\"7\">B1</f><v>1</v></c><c r=\"A2\"><f t=\"shared\" si=\"7\"/><v>7</v></c></row></sheetData></worksheet>".as_slice(),
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"shared\" si=\"7\" ref=\"A1:A3\">B1</f><v>1</v></c><c r=\"A2\"><f t=\"shared\" si=\"7\" ref=\"A1:A3\">B2</f><v>2</v></c><c r=\"A3\"><f t=\"shared\" si=\"7\"/><v>7</v></c></row></sheetData></worksheet>".as_slice(),
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"shared\" si=\"7\" ref=\"A$$1\">B1</f><v>1</v></c><c r=\"A2\"><f t=\"shared\" si=\"7\"/><v>7</v></c></row></sheetData></worksheet>".as_slice(),
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"shared\" si=\"7\" ref=\"A1:A2\">B1</f><v>1</v></c><c r=\"A2\"><f t=\"shared\" si=\"not-a-number\"/><v>7</v></c></row></sheetData></worksheet>".as_slice(),
+        ] {
+            let (worksheet, report) =
+                parse_shared_formula_worksheet(xml, ConversionLimits::default());
+            let follower = if worksheet.cells.contains_key(&Coordinate::parse("A3").unwrap()) {
+                "A3"
+            } else {
+                "A2"
+            };
+            assert_eq!(worksheet_value(&worksheet, follower), &Value::Number(7.0));
+            assert!(report.finish().outcomes().iter().any(|outcome| {
+                outcome.formula == Some(FormulaDisposition::Replaced)
+                    && outcome.detail.as_deref().is_some_and(|detail| {
+                        detail.contains("cached scalar value")
+                    })
+            }));
+        }
+    }
+
+    #[test]
+    fn deferred_shared_formula_cells_obey_the_worksheet_cell_limit() {
+        let styles = vec![StyleProperties::default()];
+        let sheet_id = SheetId::parse("data").unwrap();
+        let context = WorksheetParseContext {
+            shared_strings: &[],
+            styles: &styles,
+            default_format_is_significant: false,
+            sheet_id: &sheet_id,
+            formula_names: no_formula_names(),
+            date_1904: false,
+            limits: ConversionLimits {
+                max_cells: 1,
+                ..ConversionLimits::default()
+            },
+        };
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        let error = parse_worksheet(
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"shared\" si=\"7\"/><v>1</v></c><c r=\"B1\"><f t=\"shared\" si=\"7\"/><v>2</v></c></row></sheetData></worksheet>",
+            "xl/worksheets/sheet1.xml",
+            &context,
+            &mut report,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::ResourceLimit);
+    }
+
+    #[test]
+    fn real_inventory_shared_follower_remains_live_after_input_change() {
+        let imported = import_xlsx(
+            include_bytes!("../../../../test-corpus/real-world/xlsx/gsheets/inventory_simple.xlsx"),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        let sheet = imported.value.sheets.first().unwrap().id.clone();
+        let engine = ReferenceCalcEngine;
+        let prepared = engine.prepare(&imported.value, CalcLimits::default());
+        assert!(
+            prepared.diagnostics.is_empty(),
+            "{:?}",
+            prepared.diagnostics
+        );
+        let mut calculation = prepared.calculation.unwrap();
+        let h3 = CellKey::new(sheet.clone(), Coordinate::parse("H3").unwrap());
+        let initial = engine.calculate(
+            &mut calculation,
+            &CalculationRequest::new(sheet.clone(), Range::parse("H3").unwrap()),
+        );
+        assert_eq!(initial.cells[0].value, CalcValue::Number(30.0));
+
+        let dirty = engine
+            .apply_changes(
+                &mut calculation,
+                ChangeSet::new().with(
+                    CellKey::new(sheet.clone(), Coordinate::parse("C3").unwrap()),
+                    CalcValue::Number(12.0),
+                ),
+            )
+            .unwrap();
+        assert!(dirty.cells.contains(&h3));
+        let updated = engine.calculate(
+            &mut calculation,
+            &CalculationRequest::new(sheet, Range::parse("H3").unwrap()),
+        );
+        assert_eq!(updated.cells[0].value, CalcValue::Number(32.0));
     }
 
     #[test]
