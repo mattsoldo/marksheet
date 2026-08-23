@@ -44,6 +44,16 @@ struct FormulaSymbols {
     name_names: BTreeMap<String, String>,
 }
 
+/// Formula spellings that a generated XLSX table or defined-name alias must
+/// not capture. Store just the canonical numeric suffix rather than every
+/// formula name token: only these two generated alias families can change
+/// name resolution.
+#[derive(Default)]
+struct FallbackAliasReservations {
+    names: BTreeSet<usize>,
+    tables: BTreeSet<usize>,
+}
+
 /// Converts Marksheet IR to a deterministic, minimal OOXML workbook.
 ///
 /// # Errors
@@ -69,8 +79,9 @@ fn export_xlsx_inner(
         ConversionReport::new(FormatDescriptor::marksheet_ir(), FormatDescriptor::xlsx());
     let projected = project(workbook, limits)?;
     let sheet_labels = export_sheet_labels(&projected, &mut report);
-    let name_names = export_name_names(workbook, &mut report);
-    let table_names = export_table_names(&projected, &name_names, &mut report);
+    let fallback_aliases = fallback_alias_reservations(workbook, &projected, limits);
+    let name_names = export_name_names(workbook, &projected, &fallback_aliases, &mut report);
+    let table_names = export_table_names(&projected, &name_names, &fallback_aliases, &mut report);
     let symbols = FormulaSymbols {
         sheet_labels: projected
             .sheets
@@ -900,6 +911,7 @@ fn derived_sheet_id(label: &str, used: &mut BTreeSet<String>) -> String {
 fn export_table_names(
     workbook: &ProjectedWorkbook,
     name_names: &BTreeMap<String, String>,
+    fallback_aliases: &FallbackAliasReservations,
     report: &mut ConversionReport,
 ) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
@@ -910,13 +922,27 @@ fn export_table_names(
         .values()
         .map(|name| name.to_ascii_lowercase())
         .collect();
+    // Keep later retained table spellings out of fallback allocation without
+    // making each table collide with its own reservation.
+    let retained: BTreeSet<_> = workbook
+        .sheets
+        .iter()
+        .flat_map(|sheet| &sheet.tables)
+        .map(|table| table.id.as_str())
+        .filter(|name| valid_table_name(name))
+        .map(str::to_ascii_lowercase)
+        .collect();
     let mut ordinal = 1;
     for sheet in &workbook.sheets {
         for table in &sheet.tables {
             let source = table.id.to_string();
             let mut candidate = source.clone();
-            if !valid_table_name(&candidate) || used.contains(&candidate.to_ascii_lowercase()) {
-                candidate = next_table_name(ordinal, &used);
+            if !valid_table_name(&candidate)
+                || used.contains(&candidate.to_ascii_lowercase())
+                || generated_alias_suffix(&candidate, "ms_table_")
+                    .is_some_and(|suffix| fallback_aliases.tables.contains(&suffix))
+            {
+                candidate = next_table_name(ordinal, &used, &retained, &fallback_aliases.tables);
                 report.approximate(
                     ConversionEvent::new(
                         ConversionFeature::Table,
@@ -933,10 +959,18 @@ fn export_table_names(
     result
 }
 
-fn next_table_name(start: usize, used: &BTreeSet<String>) -> String {
+fn next_table_name(
+    start: usize,
+    used: &BTreeSet<String>,
+    retained: &BTreeSet<String>,
+    reserved: &BTreeSet<usize>,
+) -> String {
     for suffix in start.. {
         let candidate = format!("ms_table_{suffix}");
-        if !used.contains(&candidate.to_ascii_lowercase()) {
+        if !used.contains(&candidate.to_ascii_lowercase())
+            && !retained.contains(&candidate.to_ascii_lowercase())
+            && !reserved.contains(&suffix)
+        {
             return candidate;
         }
     }
@@ -945,15 +979,36 @@ fn next_table_name(start: usize, used: &BTreeSet<String>) -> String {
 
 fn export_name_names(
     workbook: &Workbook,
+    projected: &ProjectedWorkbook,
+    fallback_aliases: &FallbackAliasReservations,
     report: &mut ConversionReport,
 ) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
-    let mut used = BTreeSet::new();
+    // XLSX tables and workbook defined names share a case-insensitive
+    // namespace. Reserve every name that can be retained verbatim before
+    // assigning a fallback: an earlier unrepresentable Marksheet name must
+    // never take the spelling a later name or a table already owns.
+    let mut used: BTreeSet<_> = workbook
+        .names
+        .iter()
+        .map(|name| name.id.as_str())
+        .filter(|name| valid_defined_name(name))
+        .map(str::to_ascii_lowercase)
+        .chain(
+            projected
+                .sheets
+                .iter()
+                .flat_map(|sheet| &sheet.tables)
+                .map(|table| table.id.as_str())
+                .filter(|name| valid_table_name(name))
+                .map(str::to_ascii_lowercase),
+        )
+        .collect();
     for (ordinal, name) in workbook.names.iter().enumerate() {
         let source = name.id.to_string();
         let mut candidate = source.clone();
-        if !valid_defined_name(&candidate) || used.contains(&candidate.to_ascii_lowercase()) {
-            candidate = format!("ms_name_{}", ordinal + 1);
+        if !valid_defined_name(&candidate) {
+            candidate = next_defined_name(ordinal + 1, &used, &fallback_aliases.names);
             report.approximate(
                 ConversionEvent::new(
                     ConversionFeature::Name,
@@ -969,6 +1024,119 @@ fn export_name_names(
         result.insert(source, candidate);
     }
     result
+}
+
+fn next_defined_name(start: usize, used: &BTreeSet<String>, reserved: &BTreeSet<usize>) -> String {
+    for suffix in start.. {
+        let candidate = format!("ms_name_{suffix}");
+        if !used.contains(&candidate.to_ascii_lowercase()) && !reserved.contains(&suffix) {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded defined-name suffix space")
+}
+
+fn fallback_alias_reservations(
+    workbook: &Workbook,
+    projected: &ProjectedWorkbook,
+    limits: ConversionLimits,
+) -> FallbackAliasReservations {
+    // When every source spelling is directly representable, neither allocator
+    // can introduce a new alias, so avoid a second formula parse entirely.
+    let generated_aliases_possible = workbook
+        .names
+        .iter()
+        .any(|name| !valid_defined_name(name.id.as_str()))
+        || projected
+            .sheets
+            .iter()
+            .flat_map(|sheet| &sheet.tables)
+            .any(|table| !valid_table_name(table.id.as_str()));
+    if !generated_aliases_possible {
+        return FallbackAliasReservations::default();
+    }
+    let parse_limits = formula_parse_limits(limits);
+    let mut result = FallbackAliasReservations::default();
+    for sheet in &workbook.sheets {
+        for item in &sheet.items {
+            match item {
+                SheetItem::Block(block)
+                | SheetItem::Table(marksheet_model::Table { block, .. }) => {
+                    for row in &block.cells {
+                        for cell in row {
+                            if let Value::Formula(formula) = &cell.value {
+                                collect_formula_alias_reservations(
+                                    formula.as_str(),
+                                    &parse_limits,
+                                    &mut result,
+                                );
+                            }
+                        }
+                    }
+                }
+                SheetItem::Fill(fill) => {
+                    collect_formula_alias_reservations(
+                        fill.formula.as_str(),
+                        &parse_limits,
+                        &mut result,
+                    );
+                }
+                SheetItem::Apply(_)
+                | SheetItem::ColumnGeometry(_)
+                | SheetItem::RowGeometry(_)
+                | SheetItem::Extension(_) => {}
+            }
+        }
+    }
+    result
+}
+
+fn collect_formula_alias_reservations(
+    source: &str,
+    limits: &ParseLimits,
+    output: &mut FallbackAliasReservations,
+) {
+    let Ok(formula) = parse_formula(source, limits) else {
+        return;
+    };
+    collect_formula_alias_reservations_from_expression(&formula.expression, output);
+}
+
+fn collect_formula_alias_reservations_from_expression(
+    expression: &Expr,
+    output: &mut FallbackAliasReservations,
+) {
+    match &expression.kind {
+        ExprKind::Reference {
+            reference: Reference::Name { name },
+        } => {
+            if let Some(suffix) = generated_alias_suffix(name.as_str(), "ms_name_") {
+                output.names.insert(suffix);
+            }
+            if let Some(suffix) = generated_alias_suffix(name.as_str(), "ms_table_") {
+                output.tables.insert(suffix);
+            }
+        }
+        ExprKind::Unary { operand, .. } => {
+            collect_formula_alias_reservations_from_expression(operand, output);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_formula_alias_reservations_from_expression(left, output);
+            collect_formula_alias_reservations_from_expression(right, output);
+        }
+        ExprKind::Call { call } => {
+            for argument in &call.arguments {
+                collect_formula_alias_reservations_from_expression(argument, output);
+            }
+        }
+        ExprKind::Literal { .. } | ExprKind::Reference { .. } => {}
+    }
+}
+
+fn generated_alias_suffix(value: &str, prefix: &str) -> Option<usize> {
+    let suffix = value.strip_prefix(prefix)?;
+    let number = suffix.parse::<usize>().ok()?;
+    (number > 0 && !suffix.starts_with('0')).then_some(number)
 }
 
 fn table_fill_formulas(
@@ -999,13 +1167,7 @@ fn translate_formula(
     symbols: &FormulaSymbols,
     limits: ConversionLimits,
 ) -> Result<String, ConvertError> {
-    let parse_limits = ParseLimits {
-        max_source_bytes: limits.max_string_bytes,
-        max_tokens: limits.max_string_bytes.min(100_000),
-        max_depth: limits.max_xml_depth.max(1),
-        max_nodes: limits.max_string_bytes.min(100_000),
-        max_function_arguments: limits.max_string_bytes.min(10_000),
-    };
+    let parse_limits = formula_parse_limits(limits);
     let formula = parse_formula(source, &parse_limits).map_err(|error| {
         ConvertError::new(
             ConvertErrorCode::InvalidWorkbook,
@@ -1077,6 +1239,16 @@ fn translate_formula(
         ));
     }
     Ok(body.to_owned())
+}
+
+fn formula_parse_limits(limits: ConversionLimits) -> ParseLimits {
+    ParseLimits {
+        max_source_bytes: limits.max_string_bytes,
+        max_tokens: limits.max_string_bytes.min(100_000),
+        max_depth: limits.max_xml_depth.max(1),
+        max_nodes: limits.max_string_bytes.min(100_000),
+        max_function_arguments: limits.max_string_bytes.min(10_000),
+    }
 }
 
 fn append_translated_formula_fragment(
@@ -1324,6 +1496,7 @@ fn sanitized_sheet_label(label: &str, ordinal: usize, used: &BTreeSet<String>) -
 fn valid_defined_name(value: &str) -> bool {
     let mut characters = value.chars();
     matches!(characters.next(), Some(first) if first.is_ascii_alphabetic() || first == '_')
+        && value.chars().count() <= 255
         && characters
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '.'))
         // Shares the importer's and serializer's single definition, so a name
@@ -1687,6 +1860,9 @@ fn resource(message: impl Into<String>) -> ConvertError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use marksheet_calc::{
+        CalcEngine, CalcLimits, CalculationRequest, ReferenceCalcEngine, eval::CalcValue,
+    };
     use marksheet_model::{
         Apply, ApplyTarget, Block, Cell, ExtensionDeclaration, ExtensionId, Fill, FormulaSource,
         Name, NameId, Range, RowGeometry, RowRange, Sheet, SheetCoordinate, SheetId, Style,
@@ -1780,6 +1956,338 @@ mod tests {
         }
         assert!(valid_table_name(&"a".repeat(255)));
         assert!(!valid_table_name(&"a".repeat(256)));
+    }
+
+    #[test]
+    fn defined_name_validation_uses_excel_length_limit() {
+        assert!(valid_defined_name(&"a".repeat(255)));
+        assert!(!valid_defined_name(&"a".repeat(256)));
+    }
+
+    #[test]
+    fn generated_alias_reservations_match_only_canonical_suffixes() {
+        assert_eq!(generated_alias_suffix("ms_name_1", "ms_name_"), Some(1));
+        assert_eq!(generated_alias_suffix("ms_table_42", "ms_table_"), Some(42));
+        for spelling in [
+            "ms_name_0",
+            "ms_name_01",
+            "ms_name_1x",
+            "ms_name_",
+            "other_1",
+        ] {
+            assert_eq!(
+                generated_alias_suffix(spelling, "ms_name_"),
+                None,
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_defined_names_do_not_alias_later_names_on_reimport() {
+        let source = Workbook {
+            names: vec![
+                Name {
+                    id: NameId::parse("r").unwrap(),
+                    target: NameTarget::Cell(SheetCoordinate {
+                        sheet: SheetId::parse("data").unwrap(),
+                        coordinate: Coordinate::parse("A1").unwrap(),
+                    }),
+                    origin: None,
+                },
+                Name {
+                    id: NameId::parse("c").unwrap(),
+                    target: NameTarget::Cell(SheetCoordinate {
+                        sheet: SheetId::parse("data").unwrap(),
+                        coordinate: Coordinate::parse("B1").unwrap(),
+                    }),
+                    origin: None,
+                },
+                Name {
+                    id: NameId::parse("ms_name_2").unwrap(),
+                    target: NameTarget::Cell(SheetCoordinate {
+                        sheet: SheetId::parse("data").unwrap(),
+                        coordinate: Coordinate::parse("C1").unwrap(),
+                    }),
+                    origin: None,
+                },
+            ],
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![SheetItem::Block(
+                    Block::new(
+                        Coordinate::parse("A1").unwrap(),
+                        vec![vec![
+                            Cell::new(Value::Number(1.0)),
+                            Cell::new(Value::Number(2.0)),
+                            Cell::new(Value::Number(4.0)),
+                            Cell::new(Value::Formula(
+                                FormulaSource::new("=r+c+ms_name_2").unwrap(),
+                            )),
+                        ]],
+                    )
+                    .unwrap(),
+                )],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let workbook = package_text(&exported.value, "xl/workbook.xml");
+        assert!(workbook.contains("<definedName name=\"ms_name_1\">'Data'!$A$1</definedName>"));
+        assert!(workbook.contains("<definedName name=\"ms_name_3\">'Data'!$B$1</definedName>"));
+        assert!(workbook.contains("<definedName name=\"ms_name_2\">'Data'!$C$1</definedName>"));
+        assert!(
+            package_text(&exported.value, "xl/worksheets/sheet1.xml")
+                .contains("<f>ms_name_1+ms_name_3+ms_name_2</f>")
+        );
+
+        let imported = crate::import_xlsx(&exported.value, ConversionLimits::default()).unwrap();
+        assert_eq!(
+            imported
+                .value
+                .names
+                .iter()
+                .map(|name| name.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ms_name_1", "ms_name_3", "ms_name_2"]
+        );
+        let engine = ReferenceCalcEngine;
+        let mut calculation = engine
+            .prepare(&imported.value, CalcLimits::default())
+            .calculation
+            .unwrap();
+        let calculated = engine.calculate(
+            &mut calculation,
+            &CalculationRequest::new(SheetId::parse("data").unwrap(), Range::parse("D1").unwrap()),
+        );
+        assert_eq!(calculated.cells[0].value, CalcValue::Number(7.0));
+    }
+
+    #[test]
+    fn fallback_defined_names_do_not_capture_unresolved_formula_names() {
+        let source = Workbook {
+            names: vec![Name {
+                id: NameId::parse("r").unwrap(),
+                target: NameTarget::Cell(SheetCoordinate {
+                    sheet: SheetId::parse("data").unwrap(),
+                    coordinate: Coordinate::parse("A1").unwrap(),
+                }),
+                origin: None,
+            }],
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![SheetItem::Block(
+                    Block::new(
+                        Coordinate::parse("A1").unwrap(),
+                        vec![vec![
+                            Cell::new(Value::Number(1.0)),
+                            Cell::new(Value::Formula(FormulaSource::new("=ms_name_1").unwrap())),
+                        ]],
+                    )
+                    .unwrap(),
+                )],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let workbook = package_text(&exported.value, "xl/workbook.xml");
+        assert!(workbook.contains("<definedName name=\"ms_name_2\">'Data'!$A$1</definedName>"));
+        assert!(!workbook.contains("<definedName name=\"ms_name_1\">"));
+        assert!(
+            package_text(&exported.value, "xl/worksheets/sheet1.xml").contains("<f>ms_name_1</f>")
+        );
+
+        let imported = crate::import_xlsx(&exported.value, ConversionLimits::default()).unwrap();
+        let engine = ReferenceCalcEngine;
+        let mut calculation = engine
+            .prepare(&imported.value, CalcLimits::default())
+            .calculation
+            .unwrap();
+        let calculated = engine.calculate(
+            &mut calculation,
+            &CalculationRequest::new(SheetId::parse("data").unwrap(), Range::parse("B1").unwrap()),
+        );
+        assert_eq!(calculated.cells[0].value, CalcValue::Error(CellError::Name));
+    }
+
+    #[test]
+    fn fallback_defined_names_leave_retained_table_names_available() {
+        let source = structured_table_workbook("ms_name_1", "r");
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+
+        assert!(
+            package_text(&exported.value, "xl/tables/table1.xml")
+                .contains("name=\"ms_name_1\" displayName=\"ms_name_1\"")
+        );
+        assert!(
+            package_text(&exported.value, "xl/workbook.xml")
+                .contains("<definedName name=\"ms_name_2\">ms_name_1[Amount]</definedName>")
+        );
+        assert!(
+            package_text(&exported.value, "xl/worksheets/sheet1.xml")
+                .contains("<f>SUM(ms_name_1[Amount])</f>")
+        );
+    }
+
+    #[test]
+    fn fallback_table_names_do_not_capture_unresolved_formula_names() {
+        let source = Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Table(Table {
+                        id: TableId::parse("r").unwrap(),
+                        block: Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![
+                                vec![Cell::new(Value::Text("Amount".to_owned()))],
+                                vec![Cell::new(Value::Number(1.0))],
+                            ],
+                        )
+                        .unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("C1").unwrap(),
+                            vec![vec![Cell::new(Value::Formula(
+                                FormulaSource::new("=ms_table_1").unwrap(),
+                            ))]],
+                        )
+                        .unwrap(),
+                    ),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let first_table = package_text(&exported.value, "xl/tables/table1.xml");
+        assert!(
+            first_table.contains("name=\"ms_table_2\" displayName=\"ms_table_2\""),
+            "{first_table}"
+        );
+        assert!(
+            package_text(&exported.value, "xl/worksheets/sheet1.xml").contains("<f>ms_table_1</f>")
+        );
+
+        let imported = crate::import_xlsx(&exported.value, ConversionLimits::default()).unwrap();
+        let engine = ReferenceCalcEngine;
+        let mut calculation = engine
+            .prepare(&imported.value, CalcLimits::default())
+            .calculation
+            .unwrap();
+        let calculated = engine.calculate(
+            &mut calculation,
+            &CalculationRequest::new(SheetId::parse("data").unwrap(), Range::parse("C1").unwrap()),
+        );
+        assert_eq!(calculated.cells[0].value, CalcValue::Error(CellError::Name));
+    }
+
+    #[test]
+    fn fallback_table_names_leave_later_retained_table_names_available() {
+        let table = |id: &str, anchor: &str| Table {
+            id: TableId::parse(id).unwrap(),
+            block: Block::new(
+                Coordinate::parse(anchor).unwrap(),
+                vec![
+                    vec![Cell::new(Value::Text("Amount".to_owned()))],
+                    vec![Cell::new(Value::Number(1.0))],
+                ],
+            )
+            .unwrap(),
+            origin: None,
+        };
+        let source = Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Table(table("c", "A1")),
+                    SheetItem::Table(table("ms_table_1", "C1")),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let first_table = package_text(&exported.value, "xl/tables/table1.xml");
+        assert!(
+            first_table.contains("name=\"ms_table_2\" displayName=\"ms_table_2\""),
+            "{first_table}"
+        );
+        assert!(
+            package_text(&exported.value, "xl/tables/table2.xml")
+                .contains("name=\"ms_table_1\" displayName=\"ms_table_1\"")
+        );
+        assert_eq!(
+            exported
+                .report
+                .outcomes()
+                .iter()
+                .filter(|event| event.feature == "tables")
+                .map(|event| event.outcome)
+                .collect::<Vec<_>>(),
+            [
+                crate::FeatureOutcome::Approximated,
+                crate::FeatureOutcome::Exact,
+            ]
+        );
+    }
+
+    #[test]
+    fn overlength_defined_name_fallback_avoids_retained_names() {
+        let overlength = "a".repeat(256);
+        let source = Workbook {
+            names: vec![
+                Name {
+                    id: NameId::parse(&overlength).unwrap(),
+                    target: NameTarget::Cell(SheetCoordinate {
+                        sheet: SheetId::parse("data").unwrap(),
+                        coordinate: Coordinate::parse("A1").unwrap(),
+                    }),
+                    origin: None,
+                },
+                Name {
+                    id: NameId::parse("ms_name_1").unwrap(),
+                    target: NameTarget::Cell(SheetCoordinate {
+                        sheet: SheetId::parse("data").unwrap(),
+                        coordinate: Coordinate::parse("B1").unwrap(),
+                    }),
+                    origin: None,
+                },
+            ],
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![SheetItem::Block(
+                    Block::new(
+                        Coordinate::parse("A1").unwrap(),
+                        vec![vec![
+                            Cell::new(Value::Number(1.0)),
+                            Cell::new(Value::Number(2.0)),
+                        ]],
+                    )
+                    .unwrap(),
+                )],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let workbook = package_text(&exported.value, "xl/workbook.xml");
+        assert!(workbook.contains("<definedName name=\"ms_name_2\">'Data'!$A$1</definedName>"));
+        assert!(workbook.contains("<definedName name=\"ms_name_1\">'Data'!$B$1</definedName>"));
     }
 
     #[test]
