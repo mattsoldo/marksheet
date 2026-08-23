@@ -1,8 +1,14 @@
-use marksheet_model::{Coordinate, SheetId, SheetItem, Value};
+use marksheet_model::{ByteSpan, Coordinate, SheetId, SheetItem, Value};
 use marksheet_syntax::{
-    MarkdownAlignment, SourceForm, SyntaxLimits, canonicalize, lossless_bytes,
+    MarkdownAlignment, ParseOptions, SourceForm, SyntaxLimits, canonicalize, lossless_bytes,
     markdown_table_promotion_len, parse, parse_with_options_and_limits, promote_markdown_table,
 };
+
+fn bytes_at(source: &[u8], span: ByteSpan) -> &[u8] {
+    let start = usize::try_from(span.start).expect("test span fits usize");
+    let end = usize::try_from(span.end).expect("test span fits usize");
+    &source[start..end]
+}
 
 fn implicit_block(document: &marksheet_syntax::ParsedDocument) -> &marksheet_model::Block {
     let workbook = document.workbook.as_ref().expect("valid implicit workbook");
@@ -134,6 +140,25 @@ fn canonical_markdown_is_idempotent_and_preserves_alignment() {
 }
 
 #[test]
+fn canonical_markdown_retains_json_shielding_for_an_aligned_signature() {
+    let source = "\"A │ B | C\"\n--- | ---\n".as_bytes();
+    let document = parse(source);
+    assert_eq!(document.source_form(), SourceForm::MarkdownTable);
+    assert!(!document.has_errors(), "{:?}", document.diagnostics);
+
+    let canonical = canonicalize(&document).unwrap();
+    assert_eq!(canonical, "\"A │ B | C\"\n|---|---|\n".as_bytes());
+    let reparsed = parse(&canonical);
+    assert_eq!(reparsed.source_form(), SourceForm::MarkdownTable);
+    assert!(!reparsed.has_errors(), "{:?}", reparsed.diagnostics);
+    let original = implicit_block(&document);
+    let round_trip = implicit_block(&reparsed);
+    assert_eq!(round_trip.cells[0][0].value, original.cells[0][0].value);
+    assert_eq!(round_trip.cells[0][1].value, original.cells[0][1].value);
+    assert_eq!(canonicalize(&reparsed).unwrap(), canonical);
+}
+
+#[test]
 fn canonical_bare_csv_does_not_accidentally_become_markdown() {
     let document = parse(b"\"A | B\"\n\"--- | ---\"\n");
     assert_eq!(document.source_form(), SourceForm::BareCsv);
@@ -156,18 +181,12 @@ fn source_map_skips_delimiter_row_and_retains_cell_layout() {
         .source_map
         .cell(&sheet, Coordinate::parse("A1").unwrap())
         .expect("header cell location");
-    assert_eq!(
-        &source[a1.token.start as usize..a1.token.end as usize],
-        b"A"
-    );
+    assert_eq!(bytes_at(source, a1.token), b"A");
     let a2 = document
         .source_map
         .cell(&sheet, Coordinate::parse("A2").unwrap())
         .expect("first body cell location");
-    assert_eq!(
-        &source[a2.token.start as usize..a2.token.end as usize],
-        b"x"
-    );
+    assert_eq!(bytes_at(source, a2.token), b"x");
     assert!(
         document
             .source_map
@@ -177,8 +196,7 @@ fn source_map_skips_delimiter_row_and_retains_cell_layout() {
     let location = document.source_map.markdown_table().unwrap();
     assert_eq!(location.payload.end, source.len() as u64);
     assert_eq!(
-        &source
-            [location.delimiter.unwrap().start as usize..location.delimiter.unwrap().end as usize],
+        bytes_at(source, location.delimiter.expect("delimiter location")),
         b"| --- | --- |"
     );
 }
@@ -187,7 +205,7 @@ fn source_map_skips_delimiter_row_and_retains_cell_layout() {
 fn markdown_form_survives_limits_and_lone_carriage_return_recovery() {
     let limited = parse_with_options_and_limits(
         b"A | B\n--- | ---\n1 | 2\n",
-        &Default::default(),
+        &ParseOptions::default(),
         &SyntaxLimits {
             max_csv_cells: Some(2),
             ..SyntaxLimits::unbounded()
@@ -206,6 +224,23 @@ fn markdown_form_survives_limits_and_lone_carriage_return_recovery() {
             .iter()
             .any(|diagnostic| diagnostic.code.as_str() == "MS1004")
     );
+
+    let diagnostic_limited = parse_with_options_and_limits(
+        b"A | B\n--- | ---\n1 | 2\r3 | 4\n",
+        &ParseOptions::default(),
+        &SyntaxLimits {
+            max_diagnostics: Some(1),
+            ..SyntaxLimits::unbounded()
+        },
+    );
+    assert!(diagnostic_limited.resource_limit_exceeded());
+    assert!(diagnostic_limited.workbook.is_none());
+    let marksheet_syntax::cst::Node::MarkdownTable(table) = &diagnostic_limited.cst.nodes[0] else {
+        panic!("expected Markdown-table CST")
+    };
+    assert!(table.header.is_none());
+    assert!(table.delimiter.is_none());
+    assert!(table.records.is_empty());
 }
 
 #[test]

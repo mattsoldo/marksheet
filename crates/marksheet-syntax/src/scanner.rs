@@ -185,12 +185,11 @@ fn first_csv_record_has_comma(source: &[u8], mut cursor: usize) -> bool {
         }
 
         match source.get(cursor) {
-            None => return has_comma,
+            None | Some(b'\n') => return has_comma,
             Some(b',') => {
                 has_comma = true;
                 cursor += 1;
             }
-            Some(b'\n') => return has_comma,
             Some(b'\r') if source.get(cursor + 1) == Some(&b'\n') => return has_comma,
             Some(_) => return false,
         }
@@ -410,7 +409,7 @@ impl Scanner<'_, '_> {
         let parsed = if self.diagnostics.resource_limit_exceeded() {
             None
         } else if self.limits.max_csv_field_bytes.is_none() && self.limits.max_csv_cells.is_none() {
-            Some(parse_markdown_table(self.source, body, self.diagnostics))
+            parse_markdown_table(self.source, body, self.diagnostics)
         } else if let Err(limit) =
             check_markdown_table_limits(self.source, body, self.limits, &mut self.csv_cells)
         {
@@ -418,7 +417,7 @@ impl Scanner<'_, '_> {
                 .resource_limit("MS1102", limit.message, limit.span);
             None
         } else {
-            Some(parse_markdown_table(self.source, body, self.diagnostics))
+            parse_markdown_table(self.source, body, self.diagnostics)
         };
         let (header, delimiter, records) = parsed.map_or((None, None, Vec::new()), |parsed| {
             (Some(parsed.0), Some(parsed.1), parsed.2)
@@ -1348,9 +1347,11 @@ fn parse_markdown_table(
     source: &[u8],
     body: Span,
     diagnostics: &mut DiagnosticCollector,
-) -> (MarkdownRecord, MarkdownDelimiterRecord, Vec<MarkdownRecord>) {
+) -> Option<(MarkdownRecord, MarkdownDelimiterRecord, Vec<MarkdownRecord>)> {
     let header_line = physical_line(source, body.start);
-    diagnose_implicit_line_ending(source, header_line, diagnostics);
+    if !diagnose_implicit_line_ending(source, header_line, diagnostics) {
+        return None;
+    }
     let header_content =
         if header_line.content.start == 0 && source.starts_with(&[0xef, 0xbb, 0xbf]) {
             Span::new(3, header_line.content.end)
@@ -1360,21 +1361,29 @@ fn parse_markdown_table(
     let header = parse_markdown_record(source, header_line, header_content);
 
     let delimiter_line = physical_line(source, header_line.span.end);
-    diagnose_implicit_line_ending(source, delimiter_line, diagnostics);
+    if !diagnose_implicit_line_ending(source, delimiter_line, diagnostics) {
+        return None;
+    }
     let delimiter = parse_markdown_delimiter_record(source, delimiter_line);
 
     let mut records = Vec::new();
     let mut cursor = delimiter_line.span.end;
     while cursor < body.end {
         let line = physical_line(source, cursor);
-        diagnose_implicit_line_ending(source, line, diagnostics);
+        if !diagnose_implicit_line_ending(source, line, diagnostics) {
+            return None;
+        }
         records.push(parse_markdown_record(source, line, line.content));
         cursor = line.span.end;
     }
-    (header, delimiter, records)
+    Some((header, delimiter, records))
 }
 
-fn diagnose_implicit_line_ending(source: &[u8], line: Line, diagnostics: &mut DiagnosticCollector) {
+fn diagnose_implicit_line_ending(
+    source: &[u8],
+    line: Line,
+    diagnostics: &mut DiagnosticCollector,
+) -> bool {
     if &source[line.newline.range()] == b"\r" {
         diagnostics.push(error(
             "MS1004",
@@ -1382,6 +1391,7 @@ fn diagnose_implicit_line_ending(source: &[u8], line: Line, diagnostics: &mut Di
             line.newline,
         ));
     }
+    !diagnostics.resource_limit_exceeded()
 }
 
 fn parse_markdown_record(source: &[u8], line: Line, content: Span) -> MarkdownRecord {
@@ -1451,13 +1461,13 @@ fn visit_markdown_fields(
     mut visitor: impl FnMut(Span) -> bool,
 ) -> Option<usize> {
     let trimmed = trim_horizontal(source, content);
-    let mut fields_start = content.start;
+    let mut content_start = content.start;
     let mut fields_end = content.end;
     if trimmed.start < trimmed.end && source[trimmed.start] == b'|' {
-        fields_start = trimmed.start + 1;
+        content_start = trimmed.start + 1;
     }
     if trimmed.start < trimmed.end
-        && trimmed.end - 1 >= fields_start
+        && trimmed.end > content_start
         && source[trimmed.end - 1] == b'|'
         && !markdown_pipe_is_escaped(source, trimmed.start, trimmed.end - 1)
     {
@@ -1465,8 +1475,8 @@ fn visit_markdown_fields(
     }
 
     let mut count = 0_usize;
-    let mut field_start = fields_start;
-    let mut cursor = fields_start;
+    let mut field_start = content_start;
+    let mut cursor = content_start;
     while cursor < fields_end {
         if source[cursor] == b'\\'
             && cursor + 1 < fields_end

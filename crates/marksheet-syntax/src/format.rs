@@ -60,7 +60,7 @@ pub fn canonicalize(document: &ParsedDocument) -> Result<Vec<u8>, Vec<Diagnostic
                 format_aligned_grid(&mut output, grid, canonicalize_formulas);
             }
             Node::MarkdownTable(table) => {
-                format_markdown_table(&mut output, table, canonicalize_formulas);
+                format_markdown_table(&mut output, source, table, canonicalize_formulas);
             }
             Node::Extension(extension) => {
                 format_extension(&mut output, source, extension, canonicalize_formulas);
@@ -82,11 +82,30 @@ pub fn canonicalize(document: &ParsedDocument) -> Result<Vec<u8>, Vec<Diagnostic
     Ok(output)
 }
 
-fn format_markdown_table(output: &mut Vec<u8>, table: &MarkdownTable, canonicalize_formulas: bool) {
+fn format_markdown_table(
+    output: &mut Vec<u8>,
+    source: &[u8],
+    table: &MarkdownTable,
+    canonicalize_formulas: bool,
+) {
     let (Some(header), Some(delimiter)) = (&table.header, &table.delimiter) else {
         return;
     };
-    format_markdown_record(output, header, canonicalize_formulas);
+    if markdown_header_uses_json_aligned_shield(source, header) {
+        if let Some(protected) =
+            canonical_json_shielded_markdown_header(header, canonicalize_formulas)
+        {
+            output.extend_from_slice(&protected);
+        } else {
+            // The original whole-row JSON spelling is the only representation
+            // known to shield the qualified U+2502 without changing Markdown
+            // cell values. Retain it in this rare compatibility case.
+            output.extend_from_slice(&source[header.span.range()]);
+        }
+        output.push(b'\n');
+    } else {
+        format_markdown_record(output, header, canonicalize_formulas);
+    }
     output.push(b'|');
     for (index, field) in delimiter.fields.iter().enumerate() {
         if index != 0 {
@@ -115,18 +134,41 @@ fn format_markdown_record(
         if index != 0 {
             output.push(b'|');
         }
-        let scalar = canonical_scalar(
-            &Value::from_csv_field(&field.decoded),
-            canonicalize_formulas,
-        );
-        for byte in scalar.bytes() {
-            if matches!(byte, b'\\' | b'|') {
-                output.push(b'\\');
-            }
-            output.push(byte);
-        }
+        format_markdown_field(output, &field.decoded, canonicalize_formulas);
     }
     output.extend_from_slice(b"|\n");
+}
+
+fn format_markdown_field(output: &mut Vec<u8>, decoded: &str, canonicalize_formulas: bool) {
+    let scalar = canonical_scalar(&Value::from_csv_field(decoded), canonicalize_formulas);
+    for byte in scalar.bytes() {
+        if matches!(byte, b'\\' | b'|') {
+            output.push(b'\\');
+        }
+        output.push(byte);
+    }
+}
+
+fn markdown_header_uses_json_aligned_shield(source: &[u8], header: &MarkdownRecord) -> bool {
+    let spelling = &source[header.span.range()];
+    serde_json::from_slice::<String>(spelling).is_ok()
+        && std::str::from_utf8(spelling).is_ok_and(contains_qualified_aligned_delimiter)
+}
+
+fn canonical_json_shielded_markdown_header(
+    header: &MarkdownRecord,
+    canonicalize_formulas: bool,
+) -> Option<Vec<u8>> {
+    let mut candidate = Vec::new();
+    for (index, field) in header.fields.iter().enumerate() {
+        if index != 0 {
+            candidate.extend_from_slice(b" | ");
+        }
+        format_markdown_field(&mut candidate, &field.decoded, canonicalize_formulas);
+    }
+    (serde_json::from_slice::<String>(&candidate).is_ok()
+        && std::str::from_utf8(&candidate).is_ok_and(contains_qualified_aligned_delimiter))
+    .then_some(candidate)
 }
 
 fn format_aligned_grid(output: &mut Vec<u8>, grid: &AlignedGrid, canonicalize_formulas: bool) {
