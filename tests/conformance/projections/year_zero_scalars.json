@@ -1,0 +1,164 @@
+{
+  "completeness": {
+    "calculation_complete": true,
+    "rendering_complete": true
+  },
+  "diagnostics": [],
+  "schema": "marksheet.conformance-projection@1",
+  "source": {
+    "byte_length": 135,
+    "physical_lines": [
+      {
+        "content_span": [
+          0,
+          15
+        ],
+        "ending": "lf",
+        "span": [
+          0,
+          16
+        ]
+      },
+      {
+        "content_span": [
+          16,
+          36
+        ],
+        "ending": "lf",
+        "span": [
+          16,
+          37
+        ]
+      },
+      {
+        "content_span": [
+          37,
+          50
+        ],
+        "ending": "lf",
+        "span": [
+          37,
+          51
+        ]
+      },
+      {
+        "content_span": [
+          51,
+          129
+        ],
+        "ending": "lf",
+        "span": [
+          51,
+          130
+        ]
+      },
+      {
+        "content_span": [
+          130,
+          134
+        ],
+        "ending": "lf",
+        "span": [
+          130,
+          135
+        ]
+      }
+    ],
+    "sha256": "d765665bb68712a1ac7f61e96d47b233239a4fc006e6db12a0d0e16eeaa55524"
+  },
+  "workbook": {
+    "book": null,
+    "capabilities": [],
+    "extensions": [],
+    "names": [],
+    "settings": {
+      "formula_profile": "portable-a1@1",
+      "locale": "en-US",
+      "timezone": "UTC"
+    },
+    "sheets": [
+      {
+        "id": "dates",
+        "items": [
+          {
+            "anchor": {
+              "column": 1,
+              "row": 1
+            },
+            "body_span": [
+              51,
+              130
+            ],
+            "kind": "block",
+            "rows": [
+              [
+                {
+                  "source": {
+                    "raw": "0000-02-29",
+                    "span": [
+                      51,
+                      61
+                    ]
+                  },
+                  "value": {
+                    "kind": "date",
+                    "value": "0000-02-29"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "0000-02-29T12:34:56.123456789-04:00",
+                    "span": [
+                      62,
+                      97
+                    ]
+                  },
+                  "value": {
+                    "kind": "datetime",
+                    "value": "0000-02-29T12:34:56.123456789-04:00"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "9999-12-31",
+                    "span": [
+                      98,
+                      108
+                    ]
+                  },
+                  "value": {
+                    "kind": "date",
+                    "value": "9999-12-31"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "9999-12-31T23:59:59Z",
+                    "span": [
+                      109,
+                      129
+                    ]
+                  },
+                  "value": {
+                    "kind": "datetime",
+                    "value": "9999-12-31T23:59:59Z"
+                  }
+                }
+              ]
+            ],
+            "span": [
+              37,
+              50
+            ]
+          }
+        ],
+        "label": "Dates",
+        "span": [
+          16,
+          36
+        ]
+      }
+    ],
+    "styles": []
+  }
+}

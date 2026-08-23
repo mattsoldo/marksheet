@@ -144,6 +144,7 @@ class BareCsvTests(unittest.TestCase):
             b"2026-08-16T14:30:00Z\n": "2026-08-16T14:30:00Z",
             b"2026-08-16T10:30:00-04:00\n": "2026-08-16T10:30:00-04:00",
             b"2026-08-16T14:30:00.125+02:30\n": "2026-08-16T14:30:00.125+02:30",
+            b"2026-08-16T14:30:00.123456789Z\n": "2026-08-16T14:30:00.123456789Z",
         }
         for source, value in valid.items():
             with self.subTest(source=source):
@@ -155,6 +156,7 @@ class BareCsvTests(unittest.TestCase):
         for source in (
             b"2026-01-01T12:00:00+01:60\n",
             b"2026-01-01T12:00:00+24:00\n",
+            b"2026-01-01T12:00:00.1234567890Z\n",
             b"2026-01-01T12:00:00\n",
         ):
             with self.subTest(source=source):
@@ -171,6 +173,17 @@ class BareCsvTests(unittest.TestCase):
         self.assertEqual(projection["diagnostics"], [])
         cell = projection["workbook"]["sheets"][0]["items"][0]["rows"][0][0]
         self.assertEqual(cell["value"], {"kind": "text", "value": "2026-01-01T12:00:00+01:00:30"})
+
+    def test_scalar_dates_require_ascii_digits(self) -> None:
+        for value in (
+            "٢٠٢٦-٠٨-١٦",
+            "٢٠٢٦-٠٨-١٦T١٤:٣٠:٠٠+٠٢:٣٠",
+        ):
+            with self.subTest(value=value):
+                projection = project_bytes(f"{value}\n".encode())
+                self.assertEqual(projection["diagnostics"], [])
+                cell = projection["workbook"]["sheets"][0]["items"][0]["rows"][0][0]
+                self.assertEqual(cell["value"], {"kind": "text", "value": value})
 
     def test_bare_csv_projects_an_implicit_sheet_and_unnamed_a1_block(self) -> None:
         data = b'Name,Count,Active,When,Formula,Note\nWidget,4,true,2026-08-22,=B2*2,"line\nbreak"\n'

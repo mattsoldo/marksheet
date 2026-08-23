@@ -202,6 +202,11 @@
       "source": "tests/conformance/invalid/utf8_bom.ms"
     },
     {
+      "id": "tests/conformance/invalid/year_zero_scalar_boundaries",
+      "projection": "year_zero_scalar_boundaries.json",
+      "source": "tests/conformance/invalid/year_zero_scalar_boundaries.ms"
+    },
+    {
       "id": "tests/conformance/valid/aligned_grid",
       "projection": "aligned_grid.json",
       "source": "tests/conformance/valid/aligned_grid.ms"
@@ -250,6 +255,11 @@
       "id": "tests/conformance/valid/sparse_blocks",
       "projection": "sparse_blocks.json",
       "source": "tests/conformance/valid/sparse_blocks.ms"
+    },
+    {
+      "id": "tests/conformance/valid/year_zero_scalars",
+      "projection": "year_zero_scalars.json",
+      "source": "tests/conformance/valid/year_zero_scalars.ms"
     },
     {
       "id": "tests/conversion/sources/advanced",

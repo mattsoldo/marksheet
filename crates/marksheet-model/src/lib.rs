@@ -826,7 +826,8 @@ mod rfc3339_datetime {
             ));
         }
 
-        OffsetDateTime::parse(&value, &Rfc3339).map_err(D::Error::custom)
+        super::parse_datetime(&value)
+            .ok_or_else(|| D::Error::custom("datetime must be a valid RFC 3339 scalar"))
     }
 }
 
@@ -1079,7 +1080,32 @@ fn parse_date(value: &str) -> Option<Date> {
         .and_then(|format| Date::parse(value, &format).ok())
 }
 fn parse_datetime(value: &str) -> Option<OffsetDateTime> {
+    // The `time` crate's RFC 3339 parser accepts the RFC's conditional `:60`
+    // leap-second spelling. Marksheet's scalar profile deliberately does not:
+    // authored civil seconds are always in `00..=59`.
+    if value.as_bytes().get(17..19) == Some(&b"60"[..]) || !has_supported_fractional_seconds(value)
+    {
+        return None;
+    }
     OffsetDateTime::parse(value, &Rfc3339).ok()
+}
+
+/// Marksheet scalar datetime fractions have nanosecond precision at most.
+///
+/// The caller has already recognized an ISO-shaped datetime, so a leading
+/// decimal point is followed by one or more ASCII digits and then an offset.
+/// Keeping this check separate from recognition makes a longer fraction an
+/// invalid scalar instead of an unrelated text spelling.
+fn has_supported_fractional_seconds(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.get(19) != Some(&b'.') {
+        return true;
+    }
+    let digits = bytes[20..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    (1..=9).contains(&digits)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1743,6 +1769,10 @@ mod tests {
             Value::from_csv_field("2024-02-29"),
             Value::Date(_)
         ));
+        assert!(matches!(
+            Value::from_csv_field("0000-02-29"),
+            Value::Date(value) if value.year() == 0
+        ));
         assert_eq!(
             Value::from_csv_field("2023-02-29"),
             Value::Text("2023-02-29".into())
@@ -1763,6 +1793,18 @@ mod tests {
             Value::from_csv_field("2026-08-16T14:30:00.125-04:00"),
             Value::DateTime(_)
         ));
+        assert!(matches!(
+            Value::from_csv_field("0000-02-29T14:30:00.123456789-04:00"),
+            Value::DateTime(value) if value.year() == 0
+        ));
+        assert!(matches!(
+            Value::parse_strict("9999-12-31T23:59:60Z"),
+            Err(ScalarParseError::InvalidDateTime { .. })
+        ));
+        assert!(matches!(
+            Value::parse_strict("9999-12-31T23:59:59.1234567890Z"),
+            Err(ScalarParseError::InvalidDateTime { .. })
+        ));
         assert_eq!(
             Value::parse_strict("abcd-ef-gh").unwrap(),
             Value::Text("abcd-ef-gh".into())
@@ -1771,6 +1813,21 @@ mod tests {
             Value::parse_strict("abcdefghijTrest").unwrap(),
             Value::Text("abcdefghijTrest".into())
         );
+    }
+    #[test]
+    fn scalar_datetime_wire_format_uses_the_same_source_policy() {
+        let year_zero: Value = serde_json::from_str(
+            r#"{"kind":"date_time","value":"0000-02-29T14:30:00.123456789-04:00"}"#,
+        )
+        .expect("year-zero scalar datetime must remain valid on the wire");
+        assert!(matches!(year_zero, Value::DateTime(value) if value.year() == 0));
+
+        for value in ["9999-12-31T23:59:60Z", "9999-12-31T23:59:59.1234567890Z"] {
+            let invalid = serde_json::from_str::<Value>(&format!(
+                r#"{{"kind":"date_time","value":"{value}"}}"#
+            ));
+            assert!(invalid.is_err(), "wire datetime must reject {value:?}");
+        }
     }
     #[test]
     fn blocks_remain_sparse_at_distant_coordinates() {

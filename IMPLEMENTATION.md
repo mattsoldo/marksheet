@@ -353,6 +353,16 @@ Error(core error)
 
 Do not use an empty string as the internal representation of a blank.
 
+Authored scalar date and datetime parsing validates bounded proleptic-Gregorian
+components directly: the wire format admits four-digit years `0000` through
+`9999`, including year-zero leap days. This must not be delegated to a host
+date library whose supported range starts at year one. Formula `DATE()` keeps
+its separately specified `1..=9999` input domain. The scalar profile also
+rejects `:60` leap-second spellings even when an RFC 3339 library accepts
+them, bounds numeric offsets to `00:00` through `23:59`, and admits only one
+through nine ASCII fractional-second digits. The last rule prevents a host RFC
+3339 parser from silently truncating source precision beyond nanoseconds.
+
 ## 7. Formula implementation
 
 Marksheet should own the `portable-a1@1` formula profile and its conformance

@@ -15,7 +15,6 @@ always calculated from their original bytes.
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import hashlib
 import json
 import math
@@ -61,9 +60,21 @@ SHEET_TARGET = re.compile(
     r"^([a-z][a-z0-9_]*)!([A-Za-z]+[1-9][0-9]*)(?::([A-Za-z]+[1-9][0-9]*))?$"
 )
 ERROR_TOKENS = {"#DIV/0!", "#N/A", "#NAME?", "#NUM!", "#REF!", "#VALUE!", "#CIRC!"}
+ISO_DATE = re.compile(r"^(?P<year>[0-9]{4})-(?P<month>[0-9]{2})-(?P<day>[0-9]{2})$")
+RFC3339_DATETIME_PREFIX = (
+    r"^(?P<year>[0-9]{4})-(?P<month>[0-9]{2})-(?P<day>[0-9]{2})"
+    r"T(?P<hour>[0-9]{2}):(?P<minute>[0-9]{2}):(?P<second>[0-9]{2})"
+)
+RFC3339_DATETIME_SUFFIX = (
+    r"(?P<offset>Z|(?P<offset_sign>[+-])(?P<offset_hour>[0-9]{2}):(?P<offset_minute>[0-9]{2}))?$"
+)
 RFC3339_DATETIME = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?"
-    r"(?P<offset>Z|(?P<offset_sign>[+-])(?P<offset_hour>\d{2}):(?P<offset_minute>\d{2}))?$"
+    RFC3339_DATETIME_PREFIX + r"(?:\.[0-9]{1,9})?" + RFC3339_DATETIME_SUFFIX
+)
+# Retain fraction-width overflow as a date-time candidate so validating
+# projections emit MS2201 instead of quietly lowering it as arbitrary text.
+RFC3339_DATETIME_CANDIDATE = re.compile(
+    RFC3339_DATETIME_PREFIX + r"(?:\.[0-9]+)?" + RFC3339_DATETIME_SUFFIX
 )
 ISO_4217_SNAPSHOT = (
     Path(__file__).resolve().parents[2]
@@ -85,24 +96,50 @@ def is_iso_4217_currency_code(code: str) -> bool:
     return code in ISO_4217_CURRENCY_CODES
 
 
+def valid_calendar_date(year: int, month: int, day: int) -> bool:
+    """Return whether bounded proleptic-Gregorian components form a date.
+
+    Marksheet scalar dates deliberately admit year ``0000`` through ``9999``.
+    Python's ``datetime`` starts at year 1, so the independent projection
+    checks the source format's bounded components directly instead of using a
+    host date type with a narrower domain.
+    """
+
+    if not 0 <= year <= 9999 or not 1 <= month <= 12 or day < 1:
+        return False
+    days_per_month = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    days = days_per_month[month - 1]
+    if month == 2 and year % 4 == 0 and (year % 100 != 0 or year % 400 == 0):
+        days = 29
+    return day <= days
+
+
 def parse_rfc3339_datetime(value: str) -> bool:
     """Return whether an RFC3339-shaped scalar is a valid offset datetime.
 
-    ``datetime.fromisoformat`` accepts and normalizes offset minutes outside
-    the RFC3339 range (for example ``+01:60``). Check those components before
-    using it for the remaining calendar and clock validation.
+    This is intentionally structural rather than ``datetime``-based: authored
+    Marksheet scalar dates use the bounded proleptic-Gregorian year range
+    ``0000`` through ``9999``, while Python's standard date types reject year
+    zero. The explicit clock and offset checks retain RFC 3339's no-leap-second
+    and bounded-offset rules.
     """
 
     match = RFC3339_DATETIME.fullmatch(value)
     if match is None or match.group("offset") is None:
         return False
+    if not valid_calendar_date(
+        int(match.group("year")), int(match.group("month")), int(match.group("day"))
+    ):
+        return False
+    if (
+        int(match.group("hour")) > 23
+        or int(match.group("minute")) > 59
+        or int(match.group("second")) > 59
+    ):
+        return False
     if match.group("offset") != "Z" and (
         int(match.group("offset_hour")) > 23 or int(match.group("offset_minute")) > 59
     ):
-        return False
-    try:
-        dt.datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
-    except ValueError:
         return False
     return True
 
@@ -2201,13 +2238,14 @@ class MarksheetProjection:
                 value = float("nan")
             if math.isfinite(value):
                 return {"kind": "number", "value": source}
-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", source):
-            try:
-                dt.date.fromisoformat(source)
+        date = ISO_DATE.fullmatch(source)
+        if date is not None:
+            if valid_calendar_date(
+                int(date.group("year")), int(date.group("month")), int(date.group("day"))
+            ):
                 return {"kind": "date", "value": source}
-            except ValueError:
-                self.diagnostics.append(Diagnostic("MS2201", "error", start, end))
-        if RFC3339_DATETIME.fullmatch(source):
+            self.diagnostics.append(Diagnostic("MS2201", "error", start, end))
+        if RFC3339_DATETIME_CANDIDATE.fullmatch(source):
             if parse_rfc3339_datetime(source):
                 return {"kind": "datetime", "value": source}
             self.diagnostics.append(Diagnostic("MS2201", "error", start, end))

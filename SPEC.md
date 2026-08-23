@@ -593,7 +593,12 @@ numeric UTC offset:
 ```
 
 Invalid calendar dates are text in a tolerant parser and errors in a validating
-parser. Canonical output uses uppercase `T` and `Z`.
+parser. Authored scalar dates and datetimes use a four-digit proleptic
+Gregorian year from `0000` through `9999`; year `0000` is therefore valid and
+has a February 29. Datetime clock seconds are `00` through `59`; leap-second
+spellings are not scalar datetimes. A numeric offset has hours `00` through
+`23` and minutes `00` through `59`. When present, fractional seconds use one
+through nine ASCII digits. Canonical output uses uppercase `T` and `Z`.
 
 ### 11.3 Errors
 
@@ -937,8 +942,8 @@ match. An error encountered before a match propagates. No match returns
 
 `DATE(year, month, day)` requires three integral Numbers and constructs a strict
 proleptic Gregorian date. Years are `1` through `9999`; month and day MUST form
-a valid date and are not normalized across boundaries. Invalid inputs return
-`#NUM!`.
+a valid date and are not normalized across boundaries. This constructor does
+not admit authored scalar date year `0000`. Invalid inputs return `#NUM!`.
 
 `YEAR`, `MONTH`, and `DAY` each require exactly one Date or DateTime. For a
 DateTime they inspect the civil components in its stored offset, not the

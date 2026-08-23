@@ -1,0 +1,260 @@
+{
+  "completeness": {
+    "calculation_complete": true,
+    "rendering_complete": true
+  },
+  "diagnostics": [
+    {
+      "code": "MS2201",
+      "severity": "error",
+      "span": [
+        51,
+        61
+      ]
+    },
+    {
+      "code": "MS2201",
+      "severity": "error",
+      "span": [
+        62,
+        72
+      ]
+    },
+    {
+      "code": "MS2201",
+      "severity": "error",
+      "span": [
+        73,
+        93
+      ]
+    },
+    {
+      "code": "MS2201",
+      "severity": "error",
+      "span": [
+        94,
+        114
+      ]
+    },
+    {
+      "code": "MS2201",
+      "severity": "error",
+      "span": [
+        115,
+        140
+      ]
+    },
+    {
+      "code": "MS2201",
+      "severity": "error",
+      "span": [
+        141,
+        166
+      ]
+    },
+    {
+      "code": "MS2201",
+      "severity": "error",
+      "span": [
+        167,
+        198
+      ]
+    }
+  ],
+  "schema": "marksheet.conformance-projection@1",
+  "source": {
+    "byte_length": 204,
+    "physical_lines": [
+      {
+        "content_span": [
+          0,
+          15
+        ],
+        "ending": "lf",
+        "span": [
+          0,
+          16
+        ]
+      },
+      {
+        "content_span": [
+          16,
+          36
+        ],
+        "ending": "lf",
+        "span": [
+          16,
+          37
+        ]
+      },
+      {
+        "content_span": [
+          37,
+          50
+        ],
+        "ending": "lf",
+        "span": [
+          37,
+          51
+        ]
+      },
+      {
+        "content_span": [
+          51,
+          198
+        ],
+        "ending": "lf",
+        "span": [
+          51,
+          199
+        ]
+      },
+      {
+        "content_span": [
+          199,
+          203
+        ],
+        "ending": "lf",
+        "span": [
+          199,
+          204
+        ]
+      }
+    ],
+    "sha256": "4facc19c96624153cea67828f45204582b0818050da57e41d54adbcfa6fbf005"
+  },
+  "workbook": {
+    "book": null,
+    "capabilities": [],
+    "extensions": [],
+    "names": [],
+    "settings": {
+      "formula_profile": "portable-a1@1",
+      "locale": "en-US",
+      "timezone": "UTC"
+    },
+    "sheets": [
+      {
+        "id": "dates",
+        "items": [
+          {
+            "anchor": {
+              "column": 1,
+              "row": 1
+            },
+            "body_span": [
+              51,
+              199
+            ],
+            "kind": "block",
+            "rows": [
+              [
+                {
+                  "source": {
+                    "raw": "0000-02-30",
+                    "span": [
+                      51,
+                      61
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "0000-02-30"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "9999-02-29",
+                    "span": [
+                      62,
+                      72
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "9999-02-29"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "0000-02-29T24:00:00Z",
+                    "span": [
+                      73,
+                      93
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "0000-02-29T24:00:00Z"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "9999-12-31T23:59:60Z",
+                    "span": [
+                      94,
+                      114
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "9999-12-31T23:59:60Z"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "0000-02-29T12:00:00+24:00",
+                    "span": [
+                      115,
+                      140
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "0000-02-29T12:00:00+24:00"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "9999-12-31T12:00:00+00:60",
+                    "span": [
+                      141,
+                      166
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "9999-12-31T12:00:00+00:60"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "9999-12-31T12:00:00.1234567890Z",
+                    "span": [
+                      167,
+                      198
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "9999-12-31T12:00:00.1234567890Z"
+                  }
+                }
+              ]
+            ],
+            "span": [
+              37,
+              50
+            ]
+          }
+        ],
+        "label": "Dates",
+        "span": [
+          16,
+          36
+        ]
+      }
+    ],
+    "styles": []
+  }
+}
