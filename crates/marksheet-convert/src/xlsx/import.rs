@@ -100,6 +100,7 @@ struct CellBuilder {
     formula_kind: Option<String>,
     shared_formula_index: Option<u32>,
     shared_formula_range: Option<Range>,
+    array_formula_range: Option<Range>,
     text_state: CellTextState,
 }
 
@@ -640,6 +641,8 @@ fn import_xlsx_inner(
                             && outcome.detail.as_deref().is_some_and(|detail| {
                                 detail.starts_with(
                                     "unsupported Excel formula was replaced by its explicit cached scalar snapshot",
+                                ) || detail.starts_with(
+                                    "multi-cell array formula was replaced by its explicit cached scalar snapshot",
                                 )
                             })
                     })
@@ -656,14 +659,18 @@ fn import_xlsx_inner(
                     report.retract(ConversionFeature::Formula, |candidate| {
                         *candidate == location
                     });
-                    report.retract(ConversionFeature::Cell, |candidate| *candidate == location);
+                    report.retract(ConversionFeature::Cell, |candidate| {
+                        snapshot_location_covers(&location, candidate)
+                    });
+                    let detail = if matches!(location, ConversionLocation::Range { .. }) {
+                        "multi-cell array formula snapshot was superseded by the table calculated-column @fill"
+                    } else {
+                        "unsupported worksheet body formula result was superseded by the table calculated-column @fill"
+                    };
                     report.approximate(
-                        ConversionEvent::new(
-                            ConversionFeature::Formula,
-                            "unsupported worksheet body formula result was superseded by the table calculated-column @fill",
-                        )
-                        .formula(FormulaDisposition::Replaced)
-                        .at(location),
+                        ConversionEvent::new(ConversionFeature::Formula, detail)
+                            .formula(FormulaDisposition::Replaced)
+                            .at(location),
                     );
                 }
                 for row in cells.iter_mut().skip(1) {
@@ -2292,7 +2299,7 @@ fn parse_worksheet(
                             cell.text_state = CellTextState::Value;
                         }
                     }
-                    b"f" => {
+                    b"f" if direct_cell_child => {
                         if let Some(cell) = &mut cell {
                             cell.has_formula = true;
                             cell.formula_kind = attribute(&reader, &element, b"t", part)?;
@@ -2303,6 +2310,12 @@ fn parse_worksheet(
                                 part,
                             )?;
                             cell.shared_formula_range = shared_formula_range(
+                                &reader,
+                                &element,
+                                cell.formula_kind.as_deref(),
+                                part,
+                            )?;
+                            cell.array_formula_range = array_formula_range(
                                 &reader,
                                 &element,
                                 cell.formula_kind.as_deref(),
@@ -2410,7 +2423,7 @@ fn parse_worksheet(
                             cell.has_value = true;
                         }
                     }
-                    b"f" => {
+                    b"f" if direct_cell_child => {
                         if let Some(cell) = &mut cell {
                             cell.has_formula = true;
                             cell.formula_kind = attribute(&reader, &element, b"t", part)?;
@@ -2421,6 +2434,12 @@ fn parse_worksheet(
                                 part,
                             )?;
                             cell.shared_formula_range = shared_formula_range(
+                                &reader,
+                                &element,
+                                cell.formula_kind.as_deref(),
+                                part,
+                            )?;
+                            cell.array_formula_range = array_formula_range(
                                 &reader,
                                 &element,
                                 cell.formula_kind.as_deref(),
@@ -2538,7 +2557,7 @@ fn parse_worksheet(
                         }
                     }
                     b"c" => {
-                        let builder = cell
+                        let mut builder = cell
                             .take()
                             .ok_or_else(|| invalid(part, "cell closes without opening"))?;
                         let coordinate = builder.coordinate.expect("cell builder has coordinate");
@@ -2594,6 +2613,48 @@ fn parse_worksheet(
                             // formula and collapsing it to Excel's cached value.
                             shared_formula_cells.push(builder);
                         } else {
+                            let strict_array_range =
+                                strict_array_master_range(&builder, coordinate);
+                            if let Some(range) =
+                                strict_array_range.filter(|range| range.start != range.end)
+                            {
+                                if builder.has_value {
+                                    // Marksheet has no array-group or spill semantics. A
+                                    // strictly local multi-cell array with a direct master
+                                    // cache is therefore frozen as scalar cells, even when
+                                    // its body would otherwise be portable.
+                                    report.approximate(
+                                        ConversionEvent::new(
+                                            ConversionFeature::Formula,
+                                            "multi-cell array formula was replaced by its explicit cached scalar snapshot because Marksheet has no array-spill semantics",
+                                        )
+                                        .formula(FormulaDisposition::Replaced)
+                                        .at(ConversionLocation::range(
+                                            context.sheet_id.clone(),
+                                            range,
+                                        )),
+                                    );
+                                    builder.formula.clear();
+                                    builder.has_formula = false;
+                                    builder.formula_kind = None;
+                                }
+                            } else if strict_array_range.is_some()
+                                && builder.has_value
+                                && !builder.formula.is_empty()
+                                && !formula_is_portable(
+                                    &builder.formula,
+                                    context.formula_names,
+                                    context.sheet_id,
+                                    coordinate,
+                                    part,
+                                    context.limits,
+                                )?
+                            {
+                                // A strict single-cell array has no group to flatten. Keep a
+                                // compatible formula, but allow the same direct-cache recovery
+                                // as an ordinary unsupported formula.
+                                builder.formula_kind = None;
+                            }
                             let value = cell_value(
                                 builder.kind.as_deref(),
                                 &builder.value,
@@ -2669,7 +2730,28 @@ fn shared_formula_range(
     formula_kind: Option<&str>,
     part: &str,
 ) -> Result<Option<Range>, ConvertError> {
-    if formula_kind != Some("shared") {
+    formula_range(reader, element, formula_kind, "shared", part)
+}
+
+/// Captures an array master's finite OOXML footprint. It remains untrusted
+/// until the cell coordinate is confirmed as the range start below.
+fn array_formula_range(
+    reader: &Reader<&[u8]>,
+    element: &BytesStart<'_>,
+    formula_kind: Option<&str>,
+    part: &str,
+) -> Result<Option<Range>, ConvertError> {
+    formula_range(reader, element, formula_kind, "array", part)
+}
+
+fn formula_range(
+    reader: &Reader<&[u8]>,
+    element: &BytesStart<'_>,
+    formula_kind: Option<&str>,
+    expected_kind: &str,
+    part: &str,
+) -> Result<Option<Range>, ConvertError> {
+    if formula_kind != Some(expected_kind) {
         return Ok(None);
     }
     Ok(
@@ -2681,8 +2763,8 @@ fn shared_formula_range(
     )
 }
 
-/// Parses the finite, optional-absolute A1 grammar OOXML uses for a shared
-/// formula master `ref`. Stripping every dollar sign would accidentally accept
+/// Parses the finite, optional-absolute A1 grammar OOXML uses for formula
+/// master `ref` attributes. Stripping every dollar sign would accidentally accept
 /// malformed spellings such as `A$$1` as a trusted footprint.
 fn parse_xlsx_absolute_range(reference: &str) -> Option<Range> {
     let (start, end) = match reference.split_once(':') {
@@ -2711,6 +2793,39 @@ fn parse_xlsx_absolute_coordinate(reference: &str) -> Option<Coordinate> {
         return None;
     }
     Coordinate::parse(&format!("{column}{row}")).ok()
+}
+
+/// A cache can freeze an array group only when the OOXML master is exactly the
+/// start of a finite local `ref`; accepting a range that merely contains the
+/// cell would turn a malformed or follower record into an invented group.
+fn strict_array_master_range(builder: &CellBuilder, coordinate: Coordinate) -> Option<Range> {
+    if builder.formula_kind.as_deref() != Some("array") {
+        return None;
+    }
+    let range = builder.array_formula_range?;
+    (range.start == coordinate).then_some(range)
+}
+
+/// Determines whether an array body's source can stay live in Marksheet.
+/// This mirrors `cell_value`'s admission checks so a strict single-cell array
+/// can use the ordinary direct-cache recovery only after compatibility fails.
+fn formula_is_portable(
+    formula: &str,
+    formula_names: FormulaNames<'_>,
+    sheet: &SheetId,
+    coordinate: Coordinate,
+    part: &str,
+    limits: ConversionLimits,
+) -> Result<bool, ConvertError> {
+    let source = translate_excel_formula(formula, formula_names);
+    let Ok(parsed) = parse_portable_formula(&source, limits) else {
+        return Ok(false);
+    };
+    if !formula_references_in_xlsx_grid(&parsed.expression) {
+        return Err(invalid(part, "formula reference exceeds the XLSX grid")
+            .at(ConversionLocation::cell(sheet.clone(), coordinate)));
+    }
+    Ok(validate_formula_expression(&parsed.expression).is_ok())
 }
 
 /// Materializes OOXML's storage-only shared-formula compression into ordinary
@@ -3730,8 +3845,29 @@ struct FillOutcome {
 }
 
 impl FillOutcome {
-    /// True for every report location the fill's own outcome superseded.
+    /// True for every snapshot location the fill's own formula superseded.
     fn covers(&self, candidate: &ConversionLocation) -> bool {
+        match candidate {
+            ConversionLocation::Cell { sheet, cell } => {
+                *sheet == self.sheet
+                    && Coordinate::parse(cell)
+                        .is_ok_and(|coordinate| self.body.contains(coordinate))
+            }
+            ConversionLocation::Range { sheet, range } => {
+                *sheet == self.sheet
+                    && Range::parse(range).is_ok_and(|range| {
+                        self.body.contains(range.start) && self.body.contains(range.end)
+                    })
+            }
+            other => *other == self.location,
+        }
+    }
+
+    /// True only for the first-pass translation evidence that an omitted-name
+    /// rewrite invalidates. A range-level replacement explaining an earlier
+    /// array snapshot remains true after the fill is itself changed to
+    /// `=#NAME?`, so that evidence must not be retracted with the fill.
+    fn covers_translated_outcome(&self, candidate: &ConversionLocation) -> bool {
         match candidate {
             ConversionLocation::Cell { sheet, cell } => {
                 *sheet == self.sheet
@@ -3740,6 +3876,28 @@ impl FillOutcome {
             }
             other => *other == self.location,
         }
+    }
+}
+
+/// True when a scalar coercion was attached to a snapshot location the fill is
+/// about to replace. Array snapshots use one range-level formula outcome but
+/// scalar coercions remain attached to their individual cached cells.
+fn snapshot_location_covers(snapshot: &ConversionLocation, candidate: &ConversionLocation) -> bool {
+    match snapshot {
+        ConversionLocation::Cell { .. } => snapshot == candidate,
+        ConversionLocation::Range { sheet, range } => match candidate {
+            ConversionLocation::Cell {
+                sheet: candidate_sheet,
+                cell,
+            } => {
+                *sheet == *candidate_sheet
+                    && Range::parse(range).is_ok_and(|range| {
+                        Coordinate::parse(cell).is_ok_and(|cell| range.contains(cell))
+                    })
+            }
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -3823,7 +3981,7 @@ fn replace_formulas_referencing_omissions(
                                 fill_outcomes.get(&(table.clone(), header.clone()))
                             {
                                 report.retract(ConversionFeature::Formula, |candidate| {
-                                    recorded.covers(candidate)
+                                    recorded.covers_translated_outcome(candidate)
                                 });
                                 recorded.location.clone()
                             } else {
@@ -6836,6 +6994,219 @@ mod tests {
     }
 
     #[test]
+    fn multi_cell_array_masters_freeze_direct_caches_at_group_ranges() {
+        let styles = vec![StyleProperties::default()];
+        let sheet_id = SheetId::parse("data").unwrap();
+        let context = WorksheetParseContext {
+            shared_strings: &[],
+            styles: &styles,
+            default_format_is_significant: false,
+            sheet_id: &sheet_id,
+            formula_names: no_formula_names(),
+            date_1904: false,
+            limits: ConversionLimits::default(),
+        };
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        let worksheet = parse_worksheet(
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"$A$1:$A$3\">SUM(1,2)</f><v>3</v></c><c r=\"B1\"><f t=\"array\" ref=\"B1:B2\">XLOOKUP(1,1,1)</f><v>41</v></c></row><row r=\"2\"><c r=\"A2\"><v>4</v></c><c r=\"B2\"><v>42</v></c></row><row r=\"3\"><c r=\"A3\"><v>5</v></c></row></sheetData></worksheet>",
+            "xl/worksheets/sheet1.xml",
+            &context,
+            &mut report,
+        )
+        .unwrap();
+
+        assert_eq!(worksheet_value(&worksheet, "A1"), &Value::Number(3.0));
+        assert_eq!(worksheet_value(&worksheet, "A2"), &Value::Number(4.0));
+        assert_eq!(worksheet_value(&worksheet, "A3"), &Value::Number(5.0));
+        assert_eq!(worksheet_value(&worksheet, "B1"), &Value::Number(41.0));
+        assert_eq!(worksheet_value(&worksheet, "B2"), &Value::Number(42.0));
+
+        let report = report.finish();
+        for range in ["A1:A3", "B1:B2"] {
+            let location =
+                ConversionLocation::range(sheet_id.clone(), Range::parse(range).unwrap());
+            let outcomes: Vec<_> = report
+                .outcomes()
+                .iter()
+                .filter(|outcome| {
+                    outcome.feature == "portable_formulas"
+                        && outcome.locations == [location.clone()]
+                })
+                .collect();
+            assert_eq!(outcomes.len(), 1, "{range}: {outcomes:?}");
+            assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+            assert!(
+                outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("explicit cached scalar snapshot"))
+            );
+        }
+        assert!(
+            formula_outcomes_at(
+                &report,
+                &ConversionLocation::cell(sheet_id, Coordinate::parse("A1").unwrap())
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn strict_single_cell_array_masters_keep_compatible_formulas_and_snapshot_direct_caches() {
+        let styles = vec![StyleProperties::default()];
+        let sheet_id = SheetId::parse("data").unwrap();
+        let context = WorksheetParseContext {
+            shared_strings: &[],
+            styles: &styles,
+            default_format_is_significant: false,
+            sheet_id: &sheet_id,
+            formula_names: no_formula_names(),
+            date_1904: false,
+            limits: ConversionLimits::default(),
+        };
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        let worksheet = parse_worksheet(
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1\">SUM(1,2)</f><v>3</v></c><c r=\"B1\"><f t=\"array\" ref=\"B1\">XLOOKUP(1,1,1)</f><v>41</v></c><c r=\"C1\"><f t=\"array\" ref=\"C1\">XLOOKUP(1,1,1)</f><v></v></c><c r=\"D1\"><f t=\"array\" ref=\"D1\">XLOOKUP(1,1,1)</f></c></row></sheetData></worksheet>",
+            "xl/worksheets/sheet1.xml",
+            &context,
+            &mut report,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            worksheet_value(&worksheet, "A1"),
+            Value::Formula(_)
+        ));
+        assert_eq!(worksheet_value(&worksheet, "B1"), &Value::Number(41.0));
+        assert_eq!(worksheet_value(&worksheet, "C1"), &Value::Blank);
+        assert_eq!(
+            worksheet_value(&worksheet, "D1"),
+            &Value::Error(CellError::Name)
+        );
+
+        let report = report.finish();
+        for coordinate in ["B1", "C1"] {
+            let location =
+                ConversionLocation::cell(sheet_id.clone(), Coordinate::parse(coordinate).unwrap());
+            let outcomes = formula_outcomes_at(&report, &location);
+            assert_eq!(outcomes.len(), 1, "{coordinate}: {outcomes:?}");
+            assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+            assert!(
+                outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("explicit cached scalar snapshot"))
+            );
+        }
+        let no_cache = formula_outcomes_at(
+            &report,
+            &ConversionLocation::cell(sheet_id, Coordinate::parse("D1").unwrap()),
+        );
+        assert_eq!(no_cache.len(), 1, "{no_cache:?}");
+        assert!(
+            !no_cache[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("cached scalar snapshot"))
+        );
+    }
+
+    #[test]
+    fn array_group_snapshots_require_a_strict_master_ref_and_direct_cache() {
+        let styles = vec![StyleProperties::default()];
+        let sheet_id = SheetId::parse("data").unwrap();
+        let context = WorksheetParseContext {
+            shared_strings: &[],
+            styles: &styles,
+            default_format_is_significant: false,
+            sheet_id: &sheet_id,
+            formula_names: no_formula_names(),
+            date_1904: false,
+            limits: ConversionLimits::default(),
+        };
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        let worksheet = parse_worksheet(
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1:A2\">SUM(1,2)</f><v></v></c><c r=\"B1\"><f t=\"array\" ref=\"B1:B2\">SUM(1,2)</f></c><c r=\"C1\"><f t=\"array\" ref=\"C1::C2\">SUM(1,2)</f><v>8</v></c><c r=\"F1\"><f t=\"array\" ref=\"F1:F2\">SUM(1,2)</f><unknown><v>10</v></unknown></c><c r=\"G1\"><f t=\"array\" ref=\"XFE1:XFE2\">SUM(1,2)</f><v>11</v></c><c r=\"H1\"><unknown><f t=\"array\" ref=\"H1:H2\">SUM(1,2)</f></unknown><v>12</v></c></row><row r=\"2\"><c r=\"A2\"><v>2</v></c><c r=\"B2\"><v>2</v></c><c r=\"E2\"><f t=\"array\" ref=\"E1:E3\">SUM(1,2)</f><v>9</v></c><c r=\"F2\"><v>2</v></c></row></sheetData></worksheet>",
+            "xl/worksheets/sheet1.xml",
+            &context,
+            &mut report,
+        )
+        .unwrap();
+
+        assert_eq!(worksheet_value(&worksheet, "A1"), &Value::Blank);
+        for coordinate in ["B1", "C1", "E2", "F1", "G1"] {
+            assert!(matches!(
+                worksheet_value(&worksheet, coordinate),
+                Value::Formula(_)
+            ));
+        }
+        assert_eq!(worksheet_value(&worksheet, "H1"), &Value::Number(12.0));
+
+        let report = report.finish();
+        let frozen = ConversionLocation::range(sheet_id.clone(), Range::parse("A1:A2").unwrap());
+        assert_eq!(
+            report
+                .outcomes()
+                .iter()
+                .filter(|outcome| {
+                    outcome.feature == "portable_formulas" && outcome.locations == [frozen.clone()]
+                })
+                .count(),
+            1
+        );
+        for coordinate in ["B1", "C1", "E2", "F1", "G1"] {
+            let location =
+                ConversionLocation::cell(sheet_id.clone(), Coordinate::parse(coordinate).unwrap());
+            let outcomes = formula_outcomes_at(&report, &location);
+            assert_eq!(outcomes.len(), 1, "{coordinate}: {outcomes:?}");
+            assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Translated));
+        }
+        assert!(
+            formula_outcomes_at(
+                &report,
+                &ConversionLocation::range(sheet_id, Range::parse("H1:H2").unwrap())
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn real_xlnt_array_master_keeps_its_cached_value() {
+        use marksheet_calc::{PreparedWorkbook, prepare::PrepareLimits};
+
+        let imported = import_xlsx(
+            include_bytes!("../../../../test-corpus/real-world/xlsx/xlnt/18_formulae.xlsx"),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        let sheet_id = imported.value.sheets[0].id.clone();
+        let prepared = PreparedWorkbook::build(&imported.value, PrepareLimits::default()).unwrap();
+        let g1 = &prepared
+            .sheet(&sheet_id)
+            .unwrap()
+            .authored_cell(Coordinate::parse("G1").unwrap())
+            .unwrap()
+            .cell
+            .value;
+        assert_eq!(g1, &Value::Number(std::f64::consts::PI));
+
+        let location = ConversionLocation::range(sheet_id, Range::parse("G1:G3").unwrap());
+        let outcomes: Vec<_> = imported
+            .report
+            .outcomes()
+            .iter()
+            .filter(|outcome| {
+                outcome.feature == "portable_formulas" && outcome.locations == [location.clone()]
+            })
+            .collect();
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+    }
+
+    #[test]
     fn iso_date_cells_preserve_date_only_and_offset_datetime_values() {
         let sheet = SheetId::parse("data").unwrap();
         let coordinate = Coordinate::parse("A1").unwrap();
@@ -7250,6 +7621,7 @@ mod tests {
                                 ],
                                 vec![Cell::new(Value::Number(2.0)), Cell::new(Value::Blank)],
                                 vec![Cell::new(Value::Number(3.0)), Cell::new(Value::Blank)],
+                                vec![Cell::new(Value::Number(4.0)), Cell::new(Value::Blank)],
                             ],
                         )
                         .unwrap(),
@@ -7272,7 +7644,12 @@ mod tests {
         let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml");
         let changed_worksheet = worksheet
             .replacen("<f>[@Amount]*2</f>", "<f>XLOOKUP(1,1,1)</f><v>4</v>", 1)
-            .replacen("<f>[@Amount]*2</f>", "<f t=\"array\">[@Amount]*2</f>", 1);
+            .replacen(
+                "<f>[@Amount]*2</f>",
+                "<f t=\"array\" ref=\"B3:B4\">[@Amount]*2</f><v>6</v>",
+                1,
+            )
+            .replacen("<f>[@Amount]*2</f>", "<v>8</v>", 1);
         assert_ne!(changed_worksheet, worksheet);
         let bytes = rewrite_package(
             &exported.value,
@@ -7291,6 +7668,7 @@ mod tests {
             .unwrap();
         assert_eq!(table.block.cells[1][1].value, Value::Blank);
         assert_eq!(table.block.cells[2][1].value, Value::Blank);
+        assert_eq!(table.block.cells[3][1].value, Value::Blank);
         assert!(
             imported.value.sheets[0]
                 .items
@@ -7321,19 +7699,33 @@ mod tests {
             outcome.feature == "scalar_cells" && outcome.locations == [body_location.clone()]
         }));
 
-        let array_location = ConversionLocation::cell(
+        let array_location = ConversionLocation::range(
             SheetId::parse("data").unwrap(),
-            Coordinate::parse("B3").unwrap(),
+            Range::parse("B3:B4").unwrap(),
         );
-        let outcomes = formula_outcomes_at(&imported.report, &array_location);
+        let outcomes: Vec<_> = imported
+            .report
+            .outcomes()
+            .iter()
+            .filter(|outcome| {
+                outcome.feature == "portable_formulas"
+                    && outcome.locations == [array_location.clone()]
+            })
+            .collect();
         assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-        assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Translated));
+        assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
         assert!(
             outcomes[0]
                 .detail
                 .as_deref()
-                .is_some_and(|detail| detail.contains("array")),
+                .is_some_and(|detail| detail.contains("array") && detail.contains("superseded")),
             "{outcomes:?}"
+        );
+        assert!(
+            !outcomes[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("cached scalar snapshot"))
         );
     }
 
@@ -8673,6 +9065,65 @@ mod tests {
     #[test]
     fn calculated_column_reaching_an_omitted_name_is_replaced() {
         assert_calculated_column_degraded(&calculated_column_import_with_omitted_name());
+    }
+
+    #[test]
+    fn omitted_calculated_column_name_keeps_array_snapshot_supersession_evidence() {
+        let exported = export_xlsx(
+            &calculated_column_named_workbook(),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml");
+        let changed_worksheet = worksheet
+            .replacen(
+                "<f>SUM(total)</f>",
+                "<f t=\"array\" ref=\"B2:B3\">SUM(total)</f><v>1</v>",
+                1,
+            )
+            .replacen("<f>SUM(total)</f>", "<v>2</v>", 1);
+        let workbook = package_text(&exported.value, "xl/workbook.xml")
+            .replace("'Data'!$A$2:$A$3", "'Data'!$A:$A");
+        assert_ne!(changed_worksheet, worksheet);
+        let bytes = rewrite_package(
+            &exported.value,
+            &[
+                ("xl/worksheets/sheet1.xml", &changed_worksheet),
+                ("xl/workbook.xml", &workbook),
+            ],
+            &[],
+        );
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+
+        let fills: Vec<_> = imported.value.sheets[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SheetItem::Fill(fill) => Some(fill.formula.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills, ["=#NAME?"]);
+        assert_eq!(omitted_name_details(&imported.report).len(), 1);
+
+        let array_location = ConversionLocation::range(
+            SheetId::parse("data").unwrap(),
+            Range::parse("B2:B3").unwrap(),
+        );
+        let outcomes: Vec<_> = imported
+            .report
+            .outcomes()
+            .iter()
+            .filter(|outcome| {
+                outcome.feature == "portable_formulas"
+                    && outcome.locations == [array_location.clone()]
+            })
+            .collect();
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+        assert!(outcomes[0].detail.as_deref().is_some_and(|detail| {
+            detail.contains("array") && detail.contains("snapshot was superseded")
+        }));
     }
 
     #[test]

@@ -1682,19 +1682,30 @@ instead of assuming it is harmless.
 
 Calculators never rely on XLSX formula caches: a Marksheet formula has no
 authoritative cached result. During XLSX import only, an importer MAY materialize
-an explicitly present formula-cell `<v>` cache as a typed scalar snapshot when
-that ordinary formula body cannot be parsed or is outside `portable-a1@1`.
-The snapshot uses the normal XLSX scalar and date/format coercion rules, and
-the importer MUST report that formula location as a lossy `portable_formulas`
-replacement. An explicitly present empty `<v></v>` still authorizes a snapshot
-and is typed by those normal scalar rules (an untyped numeric cache is Blank);
-an absent `<v>` does not authorize a snapshot and retains the importer's
-ordinary formula-rejection behavior. This XLSX import recovery does not make malformed
+an explicitly present direct formula-cell `<v>` cache as a typed scalar snapshot
+when an ordinary formula body, or a strict single-cell `t="array"` master,
+cannot be parsed or is outside `portable-a1@1`. A strict array master has a
+finite A1 `ref` entirely inside the XLSX grid and its cell coordinate is exactly
+the range start. A compatible single-cell array formula remains a formula.
+
+A strict multi-cell array master with a direct explicit cache MUST instead
+materialize that master cache as a typed scalar and retain the existing follower
+scalar cells; the importer MUST NOT create live formula, spill, or array-group
+semantics. It MUST record one lossy `portable_formulas` replacement at the
+array range, even when the master body is portable. An absent cache, a nested
+non-direct `<v>`, a missing, malformed, out-of-grid, or non-master `ref` does
+not authorize this recovery and retains ordinary formula handling.
+
+Every authorized snapshot uses the normal XLSX scalar and date/format coercion
+rules. An explicitly present empty `<v></v>` still authorizes a snapshot and is
+typed by those normal scalar rules (an untyped numeric cache is Blank); an
+absent `<v>` does not authorize a snapshot and retains the importer's ordinary
+formula-rejection behavior. This XLSX import recovery does not make malformed
 Marksheet formula source valid: authored Marksheet formulas remain subject to
-section 13.2. A portable XLSX table calculated-column declaration MAY lower
-its body to an `@fill`; if doing so supersedes a body-cell snapshot, the
-importer MUST retain lossy `portable_formulas` replacement evidence at that
-cell describing the supersession.
+section 13.2. A portable XLSX table calculated-column declaration MAY lower its
+body to an `@fill`; if doing so supersedes a body-cell snapshot, the importer
+MUST retain lossy `portable_formulas` replacement evidence at that cell
+or array range describing the supersession.
 
 An XLSX writer MUST produce deterministic package bytes: fixed ZIP member
 order, fixed timestamps, stable relationship identifiers, stable XML attribute

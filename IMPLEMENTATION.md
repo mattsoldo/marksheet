@@ -734,18 +734,27 @@ Macros, external links, unsupported formula functions, advanced conditional
 formatting, pivots, and charts must appear in the conversion report.
 
 The calculator never consumes XLSX formula caches. As an import-only recovery,
-the XLSX reader may materialize an explicitly present `<v>` on an ordinary
-formula cell as a typed scalar snapshot only when that formula fails
-portable-a1@1 parsing or profile compatibility. This is lossy: it records a
-`portable_formulas` replaced outcome at the cell, retains normal scalar and
-date/number-format coercion, and distinguishes an empty present `<v></v>`
-(which follows the normal scalar coercion rules) from an absent cache (the
-formula's normal replacement error). It is not a calculator cache or an
-exception to malformed Marksheet formula validation; it produces a scalar in
-the imported IR. A portable table calculated-column may still materialize as an
-`@fill` that owns every body cell; when that supersedes a body snapshot, the
-reader retracts the stale snapshot/coercion events and records a lossy formula
-replacement at that cell instead.
+the XLSX reader may materialize an explicitly present direct `<v>` on an
+ordinary formula cell, or on a strict single-cell `t="array"` master whose
+formula is not portable-a1@1 compatible, as a typed scalar snapshot. A strict
+array master has a finite in-grid A1 `ref` and occupies the range start. A
+compatible single-cell array remains a live formula. A strict multi-cell array
+master with a direct cache is always frozen: the reader materializes its master
+cache and retains the stored follower scalars without modeling an array group
+or spill. It records one lossy `portable_formulas` replaced outcome at the
+array range, including when the body is otherwise portable. Missing, malformed,
+out-of-grid, or non-master `ref` values, nested non-direct `<v>` values, and an
+absent cache use the conservative ordinary formula path.
+
+All authorized snapshots retain normal scalar and date/number-format coercion,
+and distinguish an empty present `<v></v>` (which follows the normal scalar
+coercion rules) from an absent cache (the formula's normal replacement error).
+They are not calculator caches or exceptions to malformed Marksheet formula
+validation; they produce scalars in the imported IR. A portable table
+calculated-column may still materialize as an `@fill` that owns every body cell;
+when that supersedes a body snapshot, the reader retracts the stale
+snapshot/coercion events and records a lossy formula replacement at that cell
+or array range instead.
 
 A defined name whose target Marksheet cannot express — a whole-column or
 whole-row range, a multi-area target, a reference to an unknown sheet or table,
