@@ -31,6 +31,26 @@ cargo build --workspace --release --all-features
 Please run the checks relevant to your change before opening a pull request.
 The CI workflow runs the complete set.
 
+## Test your own spreadsheets
+
+The fastest way to find a real defect is to point Marksheet at a workbook it
+has never seen:
+
+```sh
+./scripts/check-workbook.sh path/to/your-workbook.xlsx
+```
+
+The script round-trips the file and checks that its Marksheet projection is a
+stable fixed point, which is the same bar `test-corpus/roundtrip.sh` holds the
+corpus to. A `lossy` conversion report is expected; a divergence or a failed
+stage is not. Both are welcome contributions: open an issue or a pull request
+with a minimized fixture that reproduces the problem rather than a confidential
+workbook, and a fix if you have one. `--llm-prompt` emits a ready-made prompt
+for a coding agent, including the disclosure requirements below; it describes
+the failure without reproducing your workbook, and `--llm-prompt-with-content`
+opts in to embedding a real excerpt. See
+[Test your own workbooks](README.md#test-your-own-workbooks) for details.
+
 ## Pull requests
 
 Describe the problem, the approach, and how you verified the result. New or

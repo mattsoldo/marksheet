@@ -253,6 +253,40 @@ Both visual targets conventionally write `.ms`, with collision-free
 `.aligned.ms` or `.markdown.ms` defaults for an `.ms` input. An unsupported
 conversion does not write a partial artifact.
 
+### Test your own workbooks
+
+The checked-in corpus cannot cover the shapes real spreadsheets take, so
+running a workbook of your own through the converter is the single most useful
+thing you can do for the project:
+
+```sh
+cargo build --release -p marksheet-cli
+./scripts/check-workbook.sh path/to/your-workbook.xlsx
+```
+
+The script imports your workbook, exports it back to XLSX, imports it once
+more, and asserts the two Marksheet documents are byte-identical. It only reads
+your file: every intermediate goes to a temporary directory, nothing is written
+beside the original, and the script performs no network access. A `lossy`
+report is expected rather than a failure, because Marksheet is deliberately a
+subset of XLSX; what must hold is that the surviving subset is a *fixed point*,
+unchanged by every later pass. Exit `0` means it was. Exit `1` means a
+conversion failed or the round-trip diverged, and the script names the failing
+stage and prints the conversion diagnostics and a semantic comparison. Exit `2`
+is reserved for usage and environment problems. `.ms` and bare CSV inputs are
+accepted too; bare CSV is validated on import only, because CSV export requires
+an explicit selector.
+
+A failure is a bug worth reporting, and a welcome pull request -- see
+[CONTRIBUTING.md](CONTRIBUTING.md). Adding `--llm-prompt` emits a
+self-contained prompt you can hand to a coding agent. It describes the failure
+without reproducing your workbook: a divergence is summarized as line counts,
+line numbers, and Marksheet's own feature names, and a failed conversion is
+summarized by Marksheet's diagnostic report, which can quote the single value
+that failed to convert. Use `--llm-prompt-with-content` to embed an actual
+excerpt of the difference instead; that excerpt does contain your data, and the
+prompt says so.
+
 The `marksheet-edit` crate exposes typed transactions for authored-cell edits,
 table-row appends, sheet and name renames, complete block movement, and focused
 style application. Successful transactions return ordered source-bound byte
