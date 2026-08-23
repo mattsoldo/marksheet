@@ -6,7 +6,8 @@ use std::{
 };
 
 use marksheet_calc::formula::{
-    A1Copy, Expr, ExprKind, FormulaRewrite, ParseLimits, parse as parse_formula, rewrite_formula,
+    A1Copy, Expr, ExprKind, FormulaRewrite, Literal, ParseLimits, format_formula,
+    parse as parse_formula, rewrite_formula,
 };
 use marksheet_model::{
     Apply, ApplyTarget, Block, Cell, CellError, Color, ColumnGeometry, ColumnRange, Coordinate,
@@ -120,7 +121,12 @@ struct SharedFormulaMaster {
 #[derive(Clone, Debug)]
 struct ImportedTable {
     display_name: String,
+    /// Header and data rows only. OOXML includes any totals rows in
+    /// `table@ref`, while a Marksheet table has no totals-row region.
     range: Range,
+    header_row_count: u32,
+    totals_row_count: u32,
+    totals_range: Option<Range>,
     headers: Vec<String>,
     calculated: BTreeMap<String, String>,
     omitted_features: BTreeSet<String>,
@@ -585,6 +591,47 @@ fn import_xlsx_inner(
                 )
                 .at(xlsx_location(&part, None))
             })?;
+            if table.header_row_count != 1 {
+                if let Some(totals_range) = table.totals_range {
+                    replace_current_row_formulas_in_range(
+                        &mut worksheet.cells,
+                        totals_range,
+                        &sheet_ids[sheet_index],
+                        limits,
+                        &part,
+                        &table_id,
+                        CurrentRowRewrite::Error(CellError::Value),
+                        "totals-row formula lost its table-row context; each affected reference was translated to #VALUE!",
+                        &mut report,
+                    )?;
+                }
+                replace_current_row_formulas_in_range(
+                    &mut worksheet.cells,
+                    table.range,
+                    &sheet_ids[sheet_index],
+                    limits,
+                    &part,
+                    &table_id,
+                    CurrentRowRewrite::SameRowCells {
+                        first_column: table.range.start.column,
+                        headers: &table.headers,
+                    },
+                    "current-row formula was translated to ordinary A1 references because the source table header configuration cannot be represented",
+                    &mut report,
+                )?;
+                report.omit(
+                    ConversionEvent::new(
+                        ConversionFeature::Table,
+                        format!(
+                            "table {:?} was imported as plain cells because headerRowCount={} cannot be represented by a Marksheet table",
+                            table.display_name, table.header_row_count
+                        ),
+                    )
+                    .at(xlsx_location(&part, Some(&table.display_name))),
+                );
+                omitted_tables.insert(table_id);
+                continue;
+            }
             // The table part declares its headers, and the worksheet repeats
             // them as cells. Writers do let the two drift -- a numeric or blank
             // header cell under a named column is common in exported
@@ -612,6 +659,33 @@ fn import_xlsx_inner(
                 }
             }
             if !headers_agree {
+                if let Some(totals_range) = table.totals_range {
+                    replace_current_row_formulas_in_range(
+                        &mut worksheet.cells,
+                        totals_range,
+                        &sheet_ids[sheet_index],
+                        limits,
+                        &part,
+                        &table_id,
+                        CurrentRowRewrite::Error(CellError::Value),
+                        "totals-row formula lost its table-row context; each affected reference was translated to #VALUE!",
+                        &mut report,
+                    )?;
+                }
+                replace_current_row_formulas_in_range(
+                    &mut worksheet.cells,
+                    table.range,
+                    &sheet_ids[sheet_index],
+                    limits,
+                    &part,
+                    &table_id,
+                    CurrentRowRewrite::SameRowCells {
+                        first_column: table.range.start.column,
+                        headers: &table.headers,
+                    },
+                    "current-row formula was translated to ordinary A1 references because the source table was imported as plain cells",
+                    &mut report,
+                )?;
                 report.omit(
                     ConversionEvent::new(
                         ConversionFeature::Table,
@@ -817,6 +891,19 @@ fn import_xlsx_inner(
                     .at(outcome_location),
                 );
             }
+            if let Some(totals_range) = table.totals_range {
+                replace_current_row_formulas_in_range(
+                    &mut worksheet.cells,
+                    totals_range,
+                    &sheet_ids[sheet_index],
+                    limits,
+                    &part,
+                    &table_id,
+                    CurrentRowRewrite::Error(CellError::Value),
+                    "totals-row formula lost its table-row context; each affected reference was translated to #VALUE!",
+                    &mut report,
+                )?;
+            }
             for row in table.range.start.row..=table.range.end.row {
                 for column in table.range.start.column..=table.range.end.column {
                     table_cells.insert(Coordinate { column, row });
@@ -832,7 +919,14 @@ fn import_xlsx_inner(
             report.exact_event(
                 ConversionEvent::new(
                     ConversionFeature::Table,
-                    "native XLSX table rectangle and ordered headers were imported",
+                    if table.totals_row_count == 0 {
+                        "native XLSX table rectangle and ordered headers were imported".to_owned()
+                    } else {
+                        format!(
+                            "native XLSX table header and data rectangle were imported while {} totals row(s) remained ordinary cells",
+                            table.totals_row_count
+                        )
+                    },
                 )
                 .at(ConversionLocation::table_on_sheet(
                     sheet_ids[sheet_index].clone(),
@@ -3844,6 +3938,8 @@ fn parse_table(
     let mut reader = Reader::from_reader(bytes);
     let mut display_name = None;
     let mut range = None;
+    let mut header_row_count = 1;
+    let mut totals_row_count = 0;
     let mut headers = Vec::new();
     let mut calculated = BTreeMap::new();
     let mut current_header: Option<String> = None;
@@ -3865,6 +3961,13 @@ fn parse_table(
                     Range::parse(&required_attribute(&reader, &element, b"ref", part)?)
                         .map_err(|error| invalid(part, &error.to_string()))?,
                 );
+                header_row_count =
+                    parse_u32_attribute(&reader, &element, b"headerRowCount", part)?.unwrap_or(1);
+                totals_row_count =
+                    parse_u32_attribute(&reader, &element, b"totalsRowCount", part)?.unwrap_or(0);
+                if let Some(value) = attribute(&reader, &element, b"totalsRowShown", part)? {
+                    parse_bool(&value, part)?;
+                }
             }
             Ok(Event::Start(element)) if local_name(element.name().as_ref()) == b"tableColumn" => {
                 let header = required_attribute(&reader, &element, b"name", part)?;
@@ -3929,9 +4032,11 @@ fn parse_table(
             Err(error) => return Err(invalid(part, &format!("malformed table XML: {error}"))),
         }
     }
-    let range = range.ok_or_else(|| invalid(part, "table range is missing"))?;
-    check_excel_coordinate(range.start, part)?;
-    check_excel_coordinate(range.end, part)?;
+    let source_range = range.ok_or_else(|| invalid(part, "table range is missing"))?;
+    check_excel_coordinate(source_range.start, part)?;
+    check_excel_coordinate(source_range.end, part)?;
+    let range = table_import_range(source_range, header_row_count, totals_row_count, part)?;
+    let totals_range = table_totals_range(source_range, totals_row_count, part)?;
     if range
         .width()
         .map_err(|error| invalid(part, &error.to_string()))?
@@ -3946,26 +4051,117 @@ fn parse_table(
     Ok(ImportedTable {
         display_name: display_name.ok_or_else(|| invalid(part, "table name is missing"))?,
         range,
+        header_row_count,
+        totals_row_count,
+        totals_range,
         headers,
         calculated,
         omitted_features,
     })
 }
 
+fn table_totals_range(
+    source_range: Range,
+    totals_row_count: u32,
+    part: &str,
+) -> Result<Option<Range>, ConvertError> {
+    if totals_row_count == 0 {
+        return Ok(None);
+    }
+    let start_row = source_range
+        .end
+        .row
+        .checked_sub(u64::from(totals_row_count) - 1)
+        .ok_or_else(|| invalid(part, "table totals row count underflows its range"))?;
+    let start = Coordinate::new(source_range.start.column, start_row)
+        .map_err(|error| invalid(part, &error.to_string()))?;
+    Ok(Some(Range::new(start, source_range.end)))
+}
+
+fn table_totals_excluded_range(
+    source_range: Range,
+    totals_row_count: u32,
+    part: &str,
+) -> Result<Option<Range>, ConvertError> {
+    let totals_row_count = u64::from(totals_row_count);
+    let height = source_range
+        .height()
+        .map_err(|error| invalid(part, &error.to_string()))?;
+    if totals_row_count >= height {
+        return Ok(None);
+    }
+    let end = Coordinate::new(
+        source_range.end.column,
+        source_range
+            .end
+            .row
+            .checked_sub(totals_row_count)
+            .ok_or_else(|| invalid(part, "table totals row count underflows its range"))?,
+    )
+    .map_err(|error| invalid(part, &error.to_string()))?;
+    Ok(Some(Range::new(source_range.start, end)))
+}
+
+fn table_import_range(
+    source_range: Range,
+    header_row_count: u32,
+    totals_row_count: u32,
+    part: &str,
+) -> Result<Range, ConvertError> {
+    let header_row_count = u64::from(header_row_count);
+    let totals_row_count = u64::from(totals_row_count);
+    let height = source_range
+        .height()
+        .map_err(|error| invalid(part, &error.to_string()))?;
+    let reserved_rows = header_row_count
+        .checked_add(totals_row_count)
+        .ok_or_else(|| invalid(part, "table row configuration overflows"))?;
+    if reserved_rows > height {
+        return Err(invalid(
+            part,
+            "table header and totals row counts exceed the table range",
+        ));
+    }
+    // A noncanonical header configuration is degraded to ordinary cells by
+    // the caller, so it does not need a fabricated destination table range.
+    if header_row_count != 1 {
+        return Ok(source_range);
+    }
+    let end = Coordinate::new(
+        source_range.end.column,
+        source_range
+            .end
+            .row
+            .checked_sub(totals_row_count)
+            .ok_or_else(|| invalid(part, "table totals row count underflows its range"))?,
+    )
+    .map_err(|error| invalid(part, &error.to_string()))?;
+    Ok(Range::new(source_range.start, end))
+}
+
 fn scan_table_unsupported(bytes: &[u8], part: &str) -> Result<BTreeSet<String>, ConvertError> {
     let mut reader = Reader::from_reader(bytes);
     let mut unsupported = BTreeSet::new();
     let mut table_range = None;
+    let mut expected_filter_range = None;
     loop {
         match reader.read_event() {
             Ok(Event::Start(element) | Event::Empty(element)) => {
                 let qualified_name = element.name();
                 let name = local_name(qualified_name.as_ref());
                 let allowed_attributes: &[&[u8]] = match name {
-                    b"table" => &[b"id", b"name", b"displayName", b"ref", b"headerRowCount"],
+                    b"table" => &[
+                        b"id",
+                        b"name",
+                        b"displayName",
+                        b"ref",
+                        b"headerRowCount",
+                        b"totalsRowCount",
+                        b"totalsRowShown",
+                    ],
                     b"autoFilter" => &[b"ref"],
                     b"tableColumns" => &[b"count"],
-                    b"tableColumn" => &[b"id", b"name"],
+                    b"tableColumn" => &[b"id", b"name", b"totalsRowFunction", b"totalsRowLabel"],
                     _ => &[],
                 };
                 match name {
@@ -3996,9 +4192,23 @@ fn scan_table_unsupported(bytes: &[u8], part: &str) -> Result<BTreeSet<String>, 
                             Range::parse(&value).map_err(|error| invalid(part, &error.to_string()))
                         })
                         .transpose()?;
-                    if attribute(&reader, &element, b"headerRowCount", part)?
-                        .is_some_and(|value| value != "1")
-                    {
+                    let header_row_count =
+                        parse_u32_attribute(&reader, &element, b"headerRowCount", part)?
+                            .unwrap_or(1);
+                    let totals_row_count =
+                        parse_u32_attribute(&reader, &element, b"totalsRowCount", part)?
+                            .unwrap_or(0);
+                    if let Some(value) = attribute(&reader, &element, b"totalsRowShown", part)? {
+                        parse_bool(&value, part)?;
+                    }
+                    expected_filter_range = table_range
+                        .map(|range| table_totals_excluded_range(range, totals_row_count, part))
+                        .transpose()?
+                        .flatten();
+                    if totals_row_count > 0 {
+                        unsupported.insert("table_totals".to_owned());
+                    }
+                    if header_row_count != 1 {
                         unsupported.insert("table_header_configuration".to_owned());
                     }
                 }
@@ -4008,22 +4218,18 @@ fn scan_table_unsupported(bytes: &[u8], part: &str) -> Result<BTreeSet<String>, 
                             Range::parse(&value).map_err(|error| invalid(part, &error.to_string()))
                         })
                         .transpose()?;
-                    if filter_range.is_none() || filter_range != table_range {
+                    if filter_range.is_none()
+                        || (filter_range != table_range && filter_range != expected_filter_range)
+                    {
                         unsupported.insert("table_filter_range".to_owned());
                     }
                 }
-                if (name == b"table"
+                if name == b"tableColumn"
                     && element_has_any_named_attribute(
                         &element,
-                        &[b"totalsRowCount", b"totalsRowShown"],
+                        &[b"totalsRowFunction", b"totalsRowLabel"],
                         part,
-                    )?)
-                    || (name == b"tableColumn"
-                        && element_has_any_named_attribute(
-                            &element,
-                            &[b"totalsRowFunction", b"totalsRowLabel"],
-                            part,
-                        )?)
+                    )?
                 {
                     unsupported.insert("table_totals".to_owned());
                 }
@@ -4886,6 +5092,93 @@ fn replace_block_formulas(
     Ok(())
 }
 
+/// Rewrites current-row references whose table context is removed by table
+/// degradation or geometry normalization. Replacing only those AST nodes
+/// preserves surrounding error handling and lazy branches.
+#[derive(Clone, Copy)]
+enum CurrentRowRewrite<'a> {
+    Error(CellError),
+    SameRowCells {
+        first_column: u64,
+        headers: &'a [String],
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replace_current_row_formulas_in_range(
+    cells: &mut BTreeMap<Coordinate, ImportedCell>,
+    range: Range,
+    sheet: &SheetId,
+    limits: ConversionLimits,
+    part: &str,
+    context_table: &TableId,
+    rewrite: CurrentRowRewrite<'_>,
+    reason: &str,
+    report: &mut ConversionReport,
+) -> Result<(), ConvertError> {
+    for column in range.start.column..=range.end.column {
+        let start = Coordinate::new(column, range.start.row)
+            .map_err(|error| ConvertError::new(ConvertErrorCode::Internal, error.to_string()))?;
+        let end = Coordinate::new(column, range.end.row)
+            .map_err(|error| ConvertError::new(ConvertErrorCode::Internal, error.to_string()))?;
+        for (coordinate, imported) in cells.range_mut(start..=end) {
+            let Value::Formula(formula) = &imported.value else {
+                continue;
+            };
+            let Ok(mut parsed) = parse_portable_formula(formula.as_str(), limits) else {
+                continue;
+            };
+            if !replace_current_row_references(
+                &mut parsed.expression,
+                *coordinate,
+                context_table,
+                rewrite,
+            ) {
+                continue;
+            }
+            let rewritten = format_formula(&parsed).map_err(|error| {
+                ConvertError::new(
+                    ConvertErrorCode::Internal,
+                    format!("current-row formula rewrite could not be formatted: {error}"),
+                )
+            })?;
+            if rewritten.len() > limits.max_string_bytes {
+                return Err(resource(
+                    part,
+                    "current-row formula rewrite exceeds the formula string limit",
+                ));
+            }
+            let rewritten = FormulaSource::new(rewritten).map_err(|error| {
+                ConvertError::new(
+                    ConvertErrorCode::Internal,
+                    format!("current-row formula rewrite is not a model formula: {error}"),
+                )
+            })?;
+            let location = ConversionLocation::cell(sheet.clone(), *coordinate);
+            let prior_formula_is_approximate = report.outcomes().iter().any(|outcome| {
+                outcome.feature == "portable_formulas"
+                    && outcome.outcome == crate::FeatureOutcome::Approximated
+                    && outcome.locations.contains(&location)
+            });
+            // An ordinary first-pass translation is superseded by the AST
+            // rewrite. A lossy shared/array/data-table-mode outcome is an
+            // independent source loss, so it remains alongside this one.
+            if !prior_formula_is_approximate {
+                report.retract(ConversionFeature::Formula, |candidate| {
+                    *candidate == location
+                });
+            }
+            report.approximate(
+                ConversionEvent::new(ConversionFeature::Formula, reason)
+                    .formula(FormulaDisposition::Translated)
+                    .at(location),
+            );
+            imported.value = Value::Formula(rewritten);
+        }
+    }
+    Ok(())
+}
+
 fn cell_offset(
     anchor: Coordinate,
     columns: usize,
@@ -4915,6 +5208,81 @@ fn expression_references_omitted_name(expression: &Expr, omitted: &BTreeSet<Name
             .arguments
             .iter()
             .any(|argument| expression_references_omitted_name(argument, omitted)),
+    }
+}
+
+fn replace_current_row_references(
+    expression: &mut Expr,
+    formula_coordinate: Coordinate,
+    context_table: &TableId,
+    rewrite: CurrentRowRewrite<'_>,
+) -> bool {
+    let current_header = match &expression.kind {
+        ExprKind::Reference {
+            reference:
+                marksheet_calc::formula::Reference::Structured(
+                    marksheet_calc::formula::StructuredReference::CurrentRow { table, header },
+                ),
+        } if table.as_ref().is_none_or(|table| table == context_table) => Some(header.clone()),
+        _ => None,
+    };
+    if let Some(header) = current_header {
+        expression.kind = match rewrite {
+            CurrentRowRewrite::Error(error) => ExprKind::Literal {
+                value: Literal::Error(error),
+            },
+            CurrentRowRewrite::SameRowCells {
+                first_column,
+                headers,
+            } => headers
+                .iter()
+                .position(|candidate| candidate == &header)
+                .and_then(|offset| u64::try_from(offset).ok())
+                .and_then(|offset| first_column.checked_add(offset))
+                .map_or(
+                    ExprKind::Literal {
+                        value: Literal::Error(CellError::Name),
+                    },
+                    |column| ExprKind::Reference {
+                        reference: marksheet_calc::formula::Reference::Cell {
+                            sheet: None,
+                            address: marksheet_calc::formula::A1Reference {
+                                coordinate: Coordinate {
+                                    column,
+                                    row: formula_coordinate.row,
+                                },
+                                column_absolute: false,
+                                row_absolute: false,
+                            },
+                        },
+                    },
+                ),
+        };
+        return true;
+    }
+    match &mut expression.kind {
+        ExprKind::Literal { .. } | ExprKind::Reference { .. } => false,
+        ExprKind::Unary { operand, .. } => {
+            replace_current_row_references(operand, formula_coordinate, context_table, rewrite)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            let left_replaced =
+                replace_current_row_references(left, formula_coordinate, context_table, rewrite);
+            replace_current_row_references(right, formula_coordinate, context_table, rewrite)
+                || left_replaced
+        }
+        ExprKind::Call { call } => {
+            let mut replaced = false;
+            for argument in &mut call.arguments {
+                replaced |= replace_current_row_references(
+                    argument,
+                    formula_coordinate,
+                    context_table,
+                    rewrite,
+                );
+            }
+            replaced
+        }
     }
 }
 
@@ -6802,6 +7170,105 @@ mod tests {
         }
     }
 
+    fn totals_row_source_workbook() -> Workbook {
+        let totals_style = StyleId::parse("totals").unwrap();
+        Workbook {
+            styles: vec![Style {
+                id: totals_style.clone(),
+                properties: StyleProperties {
+                    bold: Some(true),
+                    ..StyleProperties::default()
+                },
+                origin: None,
+            }],
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "data".to_owned(),
+                items: vec![
+                    SheetItem::Table(Table {
+                        id: TableId::parse("sales").unwrap(),
+                        block: Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![
+                                vec![
+                                    Cell::new(Value::Text("Item".to_owned())),
+                                    Cell::new(Value::Text("Amount".to_owned())),
+                                    Cell::new(Value::Text("Tax".to_owned())),
+                                    Cell::new(Value::Text("Net".to_owned())),
+                                ],
+                                vec![
+                                    Cell::new(Value::Text("Widget".to_owned())),
+                                    Cell::new(Value::Number(12.5)),
+                                    Cell::new(Value::Number(0.0)),
+                                    Cell::new(Value::Blank),
+                                ],
+                            ],
+                        )
+                        .unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Fill(Fill {
+                        target: FillTarget::TableColumn {
+                            table: TableId::parse("sales").unwrap(),
+                            header: "Net".to_owned(),
+                        },
+                        formula: FormulaSource::new("=[@Amount]-[@Tax]").unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("A3").unwrap(),
+                            vec![vec![
+                                Cell::new(Value::Text("Totals".to_owned())),
+                                Cell::new(Value::Number(3.0)),
+                                Cell::new(Value::Number(0.0)),
+                                Cell::new(Value::Number(99.0)),
+                            ]],
+                        )
+                        .unwrap(),
+                    ),
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("F1").unwrap(),
+                            vec![vec![Cell::new(Value::Formula(
+                                FormulaSource::new("=SUM(sales[Amount])").unwrap(),
+                            ))]],
+                        )
+                        .unwrap(),
+                    ),
+                    SheetItem::Apply(Apply {
+                        target: ApplyTarget::Range(Range::parse("A3:D3").unwrap()),
+                        styles: vec![totals_style],
+                        origin: None,
+                    }),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        }
+    }
+
+    fn totals_row_package() -> Vec<u8> {
+        let exported =
+            export_xlsx(&totals_row_source_workbook(), ConversionLimits::default()).unwrap();
+        let table = package_text(&exported.value, "xl/tables/table1.xml")
+            .replacen(
+                "<table ",
+                "<table totalsRowCount=\"1\" totalsRowShown=\"1\" ",
+                1,
+            )
+            .replacen("ref=\"A1:D2\"", "ref=\"A1:D3\"", 1)
+            .replace(
+                "<tableColumn id=\"1\" name=\"Item\"/>",
+                "<tableColumn id=\"1\" name=\"Item\" totalsRowLabel=\"Totals\"/>",
+            )
+            .replace(
+                "<tableColumn id=\"2\" name=\"Amount\"/>",
+                "<tableColumn id=\"2\" name=\"Amount\" totalsRowFunction=\"sum\"/>",
+            );
+        rewrite_package(&exported.value, &[("xl/tables/table1.xml", &table)], &[])
+    }
+
     fn aligned_workbook() -> Workbook {
         let style_id = StyleId::parse("aligned").unwrap();
         Workbook {
@@ -7714,6 +8181,461 @@ mod tests {
             FillTarget::TableColumn { table, header }
                 if table.as_str() == "sales" && header == "Total"
         ));
+    }
+
+    #[test]
+    fn totals_rows_remain_ordinary_cells_and_never_expand_table_data() {
+        let package = totals_row_package();
+        let imported = import_xlsx(&package, ConversionLimits::default()).unwrap();
+        let items = &imported.value.sheets[0].items;
+        let table = items
+            .iter()
+            .find_map(|item| match item {
+                SheetItem::Table(table) => Some(table),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            table.block.footprint().unwrap().range().unwrap(),
+            Range::parse("A1:D2").unwrap()
+        );
+        assert_eq!(table.block.cells.len(), 2);
+        assert_eq!(table.block.cells[1][1].value, Value::Number(12.5));
+        assert!(items.iter().any(|item| matches!(
+            item,
+            SheetItem::Fill(Fill {
+                target: FillTarget::TableColumn { table, header },
+                ..
+            }) if table.as_str() == "sales" && header == "Net"
+        )));
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "D3"),
+            &Value::Number(99.0),
+            "the totals-row value must not be blanked by the calculated-column fill"
+        );
+        let totals_coordinate = Coordinate::parse("D3").unwrap();
+        assert!(items.iter().any(|item| matches!(
+            item,
+            SheetItem::Apply(Apply {
+                target: ApplyTarget::Range(range),
+                ..
+            }) if range.contains(totals_coordinate)
+        )));
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "table_totals" && outcome.outcome == crate::FeatureOutcome::Omitted
+        }));
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "tables"
+                && outcome.outcome == crate::FeatureOutcome::Exact
+                && outcome
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("totals row(s) remained ordinary cells"))
+        }));
+        assert!(imported.report.outcomes().iter().all(|outcome| {
+            !matches!(
+                outcome.feature.as_str(),
+                "table_filter_range" | "unsupported_table_attributes"
+            )
+        }));
+
+        let engine = ReferenceCalcEngine;
+        let prepared = engine.prepare(&imported.value, CalcLimits::default());
+        assert!(
+            prepared.diagnostics.is_empty(),
+            "{:?}",
+            prepared.diagnostics
+        );
+        let result = engine.calculate(
+            &mut prepared.calculation.unwrap(),
+            &CalculationRequest::new(SheetId::parse("data").unwrap(), Range::parse("F1").unwrap()),
+        );
+        assert_eq!(result.cells[0].value, CalcValue::Number(12.5));
+
+        let marksheet = marksheet_syntax::serialize_workbook(&imported.value).unwrap();
+        assert!(!marksheet_syntax::parse(&marksheet).has_errors());
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        assert!(
+            reexported.report.is_lossless(),
+            "{:?}",
+            reexported.report.outcomes()
+        );
+        let reimported = import_xlsx(&reexported.value, ConversionLimits::default()).unwrap();
+        assert!(
+            reimported.report.is_lossless(),
+            "{:?}",
+            reimported.report.outcomes()
+        );
+        assert_eq!(
+            imported_cell_value(&reimported.value, "data", "D3"),
+            &Value::Number(99.0)
+        );
+        let prepared = engine.prepare(&reimported.value, CalcLimits::default());
+        assert!(
+            prepared.diagnostics.is_empty(),
+            "{:?}",
+            prepared.diagnostics
+        );
+        let result = engine.calculate(
+            &mut prepared.calculation.unwrap(),
+            &CalculationRequest::new(SheetId::parse("data").unwrap(), Range::parse("F1").unwrap()),
+        );
+        assert_eq!(result.cells[0].value, CalcValue::Number(12.5));
+    }
+
+    #[test]
+    fn inert_totals_row_shown_false_is_report_neutral() {
+        let exported =
+            export_xlsx(&totals_row_source_workbook(), ConversionLimits::default()).unwrap();
+        let table = package_text(&exported.value, "xl/tables/table1.xml").replacen(
+            "<table ",
+            "<table totalsRowShown=\"0\" ",
+            1,
+        );
+        let package = rewrite_package(&exported.value, &[("xl/tables/table1.xml", &table)], &[]);
+        let imported = import_xlsx(&package, ConversionLimits::default()).unwrap();
+        assert!(
+            imported.report.is_lossless(),
+            "{:?}",
+            imported.report.outcomes()
+        );
+        assert!(imported.report.outcomes().iter().all(|outcome| {
+            !matches!(
+                outcome.feature.as_str(),
+                "table_totals" | "unsupported_table_attributes"
+            )
+        }));
+    }
+
+    #[test]
+    fn totals_count_controls_geometry_even_when_totals_row_shown_is_false() {
+        let package = totals_row_package();
+        let table = package_text(&package, "xl/tables/table1.xml")
+            .replace("totalsRowShown=\"1\"", "totalsRowShown=\"false\"");
+        let package = rewrite_package(&package, &[("xl/tables/table1.xml", &table)], &[]);
+        let imported = import_xlsx(&package, ConversionLimits::default()).unwrap();
+        let table = imported.value.sheets[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SheetItem::Table(table) => Some(table),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            table.block.footprint().unwrap().range().unwrap(),
+            Range::parse("A1:D2").unwrap()
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "D3"),
+            &Value::Number(99.0)
+        );
+        assert!(
+            imported
+                .report
+                .outcomes()
+                .iter()
+                .any(|outcome| outcome.feature == "table_totals")
+        );
+    }
+
+    #[test]
+    fn totals_current_row_formulas_become_value_errors_outside_the_reduced_table() {
+        fn replace_cell_formula(
+            worksheet: &mut String,
+            coordinate: &str,
+            attributes: &str,
+            formula_attributes: &str,
+            formula: &str,
+            cached: &str,
+        ) {
+            let marker = format!("<c r=\"{coordinate}\"");
+            let cell_start = worksheet.find(&marker).expect("totals-row cell exists");
+            let opening_end = worksheet[cell_start..]
+                .find('>')
+                .map(|offset| cell_start + offset)
+                .expect("totals-row cell start tag closes");
+            let cell_end = worksheet[opening_end..]
+                .find("</c>")
+                .map(|offset| opening_end + offset + "</c>".len())
+                .expect("totals-row cell closes");
+            let replacement = format!(
+                "{}{attributes}><f{formula_attributes}>{formula}</f><v>{cached}</v></c>",
+                &worksheet[cell_start..opening_end]
+            );
+            worksheet.replace_range(cell_start..cell_end, &replacement);
+        }
+
+        let package = totals_row_package();
+        let mut worksheet = package_text(&package, "xl/worksheets/sheet1.xml");
+        replace_cell_formula(&mut worksheet, "D3", " t=\"e\"", "", "[@Amount]", "#VALUE!");
+        replace_cell_formula(&mut worksheet, "C3", "", "", "IFERROR([@Amount],0)", "0");
+        replace_cell_formula(
+            &mut worksheet,
+            "B3",
+            " t=\"e\"",
+            " t=\"array\" ref=\"B3\"",
+            "[@Amount]",
+            "#VALUE!",
+        );
+        let package = rewrite_package(&package, &[("xl/worksheets/sheet1.xml", &worksheet)], &[]);
+
+        let imported = import_xlsx(&package, ConversionLimits::default()).unwrap();
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "D3"),
+            &Value::Formula(FormulaSource::new("=#VALUE!").unwrap())
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "C3"),
+            &Value::Formula(FormulaSource::new("=IFERROR(#VALUE!,0)").unwrap())
+        );
+        let location = ConversionLocation::cell(
+            SheetId::parse("data").unwrap(),
+            Coordinate::parse("D3").unwrap(),
+        );
+        let outcomes: Vec<_> = imported
+            .report
+            .outcomes()
+            .iter()
+            .filter(|outcome| {
+                outcome.feature == "portable_formulas" && outcome.locations.contains(&location)
+            })
+            .collect();
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Translated));
+        assert!(
+            outcomes[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("translated to #VALUE!"))
+        );
+        let array_location = ConversionLocation::cell(
+            SheetId::parse("data").unwrap(),
+            Coordinate::parse("B3").unwrap(),
+        );
+        let array_outcomes: Vec<_> = imported
+            .report
+            .outcomes()
+            .iter()
+            .filter(|outcome| {
+                outcome.feature == "portable_formulas"
+                    && outcome.locations.contains(&array_location)
+            })
+            .collect();
+        assert_eq!(array_outcomes.len(), 2, "{array_outcomes:?}");
+        assert!(array_outcomes.iter().all(|outcome| {
+            outcome.outcome == crate::FeatureOutcome::Approximated
+                && outcome.formula == Some(FormulaDisposition::Translated)
+        }));
+        assert!(array_outcomes.iter().any(|outcome| {
+            outcome
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("array") && detail.contains("flattened"))
+        }));
+        assert!(array_outcomes.iter().any(|outcome| {
+            outcome
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("translated to #VALUE!"))
+        }));
+
+        let engine = ReferenceCalcEngine;
+        let prepared = engine.prepare(&imported.value, CalcLimits::default());
+        assert!(
+            prepared.diagnostics.is_empty(),
+            "{:?}",
+            prepared.diagnostics
+        );
+        let mut calculation = prepared.calculation.unwrap();
+        let result = engine.calculate(
+            &mut calculation,
+            &CalculationRequest::new(SheetId::parse("data").unwrap(), Range::parse("D3").unwrap()),
+        );
+        assert_eq!(result.cells[0].value, CalcValue::Error(CellError::Value));
+        let result = engine.calculate(
+            &mut calculation,
+            &CalculationRequest::new(SheetId::parse("data").unwrap(), Range::parse("C3").unwrap()),
+        );
+        assert_eq!(result.cells[0].value, CalcValue::Number(0.0));
+
+        let marksheet = marksheet_syntax::serialize_workbook(&imported.value).unwrap();
+        assert!(!marksheet_syntax::parse(&marksheet).has_errors());
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        assert!(reexported.report.is_lossless());
+        let reimported = import_xlsx(&reexported.value, ConversionLimits::default()).unwrap();
+        assert!(reimported.report.is_lossless());
+        assert_eq!(
+            imported_cell_value(&reimported.value, "data", "D3"),
+            &Value::Formula(FormulaSource::new("=#VALUE!").unwrap())
+        );
+        let prepared = engine.prepare(&reimported.value, CalcLimits::default());
+        assert!(prepared.diagnostics.is_empty());
+        let result = engine.calculate(
+            &mut prepared.calculation.unwrap(),
+            &CalculationRequest::new(SheetId::parse("data").unwrap(), Range::parse("C3").unwrap()),
+        );
+        assert_eq!(result.cells[0].value, CalcValue::Number(0.0));
+    }
+
+    #[test]
+    fn totals_table_accepts_full_or_data_only_empty_autofilter_ranges() {
+        let reduced = totals_row_package();
+        let table = package_text(&reduced, "xl/tables/table1.xml")
+            .replace("<autoFilter ref=\"A1:D2\"", "<autoFilter ref=\"A1:D3\"");
+        let full = rewrite_package(&reduced, &[("xl/tables/table1.xml", &table)], &[]);
+        for package in [&reduced, &full] {
+            let imported = import_xlsx(package, ConversionLimits::default()).unwrap();
+            assert!(
+                imported
+                    .report
+                    .outcomes()
+                    .iter()
+                    .all(|outcome| outcome.feature != "table_filter_range")
+            );
+        }
+
+        let headerless = parse_table(
+            br#"<table displayName="sales" ref="A1:A3" headerRowCount="0" totalsRowCount="1"><autoFilter ref="A1:A2"/><tableColumns count="1"><tableColumn id="1" name="Amount"/></tableColumns></table>"#,
+            "xl/tables/table1.xml",
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        assert!(
+            headerless
+                .omitted_features
+                .contains("table_header_configuration")
+        );
+        assert!(headerless.omitted_features.contains("table_totals"));
+        assert!(!headerless.omitted_features.contains("table_filter_range"));
+    }
+
+    #[test]
+    fn totals_cells_are_not_charged_twice_as_dense_table_materialization() {
+        let package = totals_row_package();
+        let exact_limit = ConversionLimits {
+            // Thirteen worksheet cells plus the reduced 4x2 table. The four
+            // totals cells are already charged as worksheet records and must
+            // not also be charged as table materialization.
+            max_cells: 21,
+            ..ConversionLimits::default()
+        };
+        import_xlsx(&package, exact_limit).unwrap();
+
+        let one_short = ConversionLimits {
+            max_cells: 20,
+            ..ConversionLimits::default()
+        };
+        assert_eq!(
+            import_xlsx(&package, one_short).unwrap_err().code,
+            ConvertErrorCode::ResourceLimit
+        );
+    }
+
+    #[test]
+    fn impossible_table_row_counts_and_malformed_attributes_are_rejected() {
+        fn table_xml(attributes: &str, range: &str) -> Vec<u8> {
+            format!(
+                "<table displayName=\"sales\" ref=\"{range}\" {attributes}><tableColumns count=\"1\"><tableColumn id=\"1\" name=\"Amount\"/></tableColumns></table>"
+            )
+            .into_bytes()
+        }
+
+        for xml in [
+            table_xml("headerRowCount=\"wat\"", "A1:A2"),
+            table_xml("totalsRowCount=\"-1\"", "A1:A2"),
+            table_xml("totalsRowCount=\"4294967296\"", "A1:A2"),
+            table_xml("headerRowCount=\"1\" totalsRowCount=\"2\"", "A1:A2"),
+        ] {
+            assert!(
+                parse_table(&xml, "xl/tables/table1.xml", ConversionLimits::default()).is_err(),
+                "malformed table unexpectedly imported: {}",
+                String::from_utf8_lossy(&xml)
+            );
+        }
+
+        let multiple_totals = table_xml(
+            "headerRowCount=\"1\" totalsRowCount=\"2\" totalsRowShown=\"1\"",
+            "A1:A3",
+        );
+        let table = parse_table(
+            &multiple_totals,
+            "xl/tables/table1.xml",
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(table.range, Range::parse("A1:A1").unwrap());
+        assert_eq!(table.totals_row_count, 2);
+    }
+
+    #[test]
+    fn a_headerless_xlsx_table_degrades_to_plain_cells() {
+        let exported =
+            export_xlsx(&totals_row_source_workbook(), ConversionLimits::default()).unwrap();
+        let table = package_text(&exported.value, "xl/tables/table1.xml")
+            .replace("headerRowCount=\"1\"", "headerRowCount=\"0\"");
+        let package = rewrite_package(&exported.value, &[("xl/tables/table1.xml", &table)], &[]);
+        let imported = import_xlsx(&package, ConversionLimits::default()).unwrap();
+        assert!(
+            imported.value.sheets[0]
+                .items
+                .iter()
+                .all(|item| !matches!(item, SheetItem::Table(_)))
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "A1"),
+            &Value::Text("Item".to_owned())
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "D2"),
+            &Value::Formula(FormulaSource::new("=B2-C2").unwrap())
+        );
+        let formula_location = ConversionLocation::cell(
+            SheetId::parse("data").unwrap(),
+            Coordinate::parse("D2").unwrap(),
+        );
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "portable_formulas"
+                && outcome.formula == Some(FormulaDisposition::Translated)
+                && outcome.locations.contains(&formula_location)
+                && outcome
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("header configuration"))
+        }));
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "tables" && outcome.outcome == crate::FeatureOutcome::Omitted
+        }));
+        assert!(
+            imported
+                .report
+                .outcomes()
+                .iter()
+                .any(|outcome| outcome.feature == "table_header_configuration")
+        );
+
+        let engine = ReferenceCalcEngine;
+        let prepared = engine.prepare(&imported.value, CalcLimits::default());
+        assert!(
+            prepared.diagnostics.is_empty(),
+            "{:?}",
+            prepared.diagnostics
+        );
+        let result = engine.calculate(
+            &mut prepared.calculation.unwrap(),
+            &CalculationRequest::new(SheetId::parse("data").unwrap(), Range::parse("D2").unwrap()),
+        );
+        assert_eq!(result.cells[0].value, CalcValue::Number(12.5));
+        let marksheet = marksheet_syntax::serialize_workbook(&imported.value).unwrap();
+        assert!(!marksheet_syntax::parse(&marksheet).has_errors());
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        assert!(reexported.report.is_lossless());
+        let reimported = import_xlsx(&reexported.value, ConversionLimits::default()).unwrap();
+        assert!(reimported.report.is_lossless());
+        assert_eq!(
+            imported_cell_value(&reimported.value, "data", "D2"),
+            &Value::Formula(FormulaSource::new("=B2-C2").unwrap())
+        );
     }
 
     #[test]
@@ -9943,7 +10865,11 @@ mod tests {
             "<sheetViews><sheetView workbookViewId=\"0\"><pane xSplit=\"1\"/></sheetView></sheetViews><futureFeature/><sheetData>",
         );
         let table = package_text(&exported.value, "xl/tables/table1.xml")
-            .replacen("<table ", "<table totalsRowShown=\"1\" ", 1)
+            .replacen(
+                "<table ",
+                "<table totalsRowCount=\"1\" totalsRowShown=\"1\" ",
+                1,
+            )
             .replace(
                 "<tableColumns",
                 "<autoFilter ref=\"A1:A2\"><filterColumn colId=\"0\"><filters><filter val=\"2\"/></filters></filterColumn></autoFilter><tableColumns",

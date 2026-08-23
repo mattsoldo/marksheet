@@ -1680,6 +1680,42 @@ choices, rich text, data validation, hidden/grouped dimensions, and other
 advanced formatting. Importers MUST also report any unsupported OOXML part
 instead of assuming it is harmless.
 
+An OOXML table `ref` includes its totals rows, but a Marksheet table contains
+only one header row and its data body. The XLSX importer MUST parse
+`headerRowCount` and `totalsRowCount` as unsigned integers using their OOXML
+defaults of `1` and `0`, and MUST reject malformed values or a range whose row
+count is smaller than their sum. A non-`1` header count cannot be represented
+as a Marksheet table: the importer MUST retain its worksheet cells as ordinary
+blocks, omit that table structure, and report the header configuration. A
+current-row structured formula whose table context is lost by this degradation
+MUST have each resolvable affected reference translated to its same-row A1 cell
+with reported formula translation; it MUST NOT retain a live current-row
+reference outside a table data row. For an
+otherwise importable table, a nonzero totals count is authoritative even when
+`totalsRowShown` is false: the importer MUST remove that many bottom rows from
+the destination table, leave their cells and styles as ordinary sheet content,
+and report one `table_totals` omission for the dynamic totals configuration it
+cannot preserve. Calculated-column fills, structured `[#Data]` references, and
+table-footprint ownership then cover only the reduced header-and-data range.
+If a portable formula in an excluded totals cell contains a current-row
+structured selector, the importer MUST translate each such reference to typed
+`#VALUE!` and report the formula translation: retaining the selector would
+remove its totals-row context and turn it into an invalid Marksheet current-row
+reference. The surrounding expression MUST remain live so error handling and
+unreached branches retain their Excel semantics. This translation MUST NOT
+erase independent loss evidence for a shared, array, or data-table formula
+mode flattened during the same cell's import.
+An explicit `totalsRowShown=false` with a zero count is inert and MUST NOT by
+itself make conversion lossy.
+
+Writers in common use spell an empty table `autoFilter` over either the full
+source `ref` or the header-and-data range that excludes totals rows. The XLSX
+profile accepts either spelling as range-consistent because Marksheet does not
+retain empty filter UI configuration and both identify the same imported data
+columns. A different filter range remains an explicit `table_filter_range`
+omission, and actual filtering or sorting content remains a
+`table_filters_and_sorting` omission.
+
 An OOXML pattern fill maps to the Draft 0.1 flat `fill` property only when its
 `patternType` is `solid` and its foreground is a supported direct RGB color.
 `none` or an omitted `patternType` means no fill even when an inert foreground

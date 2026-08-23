@@ -736,6 +736,36 @@ The XLSX converter should initially target:
 - core styles; and
 - row and column geometry.
 
+OOXML table geometry is normalized before table materialization. The parser
+validates the unsigned `headerRowCount` and `totalsRowCount` attributes plus
+the minimum range height they require. A header count other than one degrades
+the source table to ordinary worksheet cells, since otherwise a data row could
+be invented as a Marksheet header. Any resolvable current-row references in
+that source range are translated to same-row A1 cells with formula-loss
+evidence so the ordinary blocks preserve their calculation without retaining a
+reference whose table context no longer exists. For a
+supported header, the importer treats
+`totalsRowCount` as authoritative regardless of `totalsRowShown`, subtracts
+those bottom rows from the destination table range, and records
+`table_totals` loss. Because dense table cells, the table-cell exclusion set,
+calculated-column fill ranges, and scalar-outcome retractions all use that
+reduced range, totals cells and their styles fall through the ordinary block
+and style paths. A bounded pass over those totals cells translates each
+portable current-row structured-reference AST node to typed `#VALUE!`, retracts
+the formula's first-pass exact evidence, and records formula translation. The
+surrounding expression stays live, preserving `IFERROR` and lazy-branch
+semantics while removing references whose Excel row context no longer exists.
+If the first pass already reported shared, array, or data-table mode loss at
+that cell, that independent approximation remains alongside the AST-translation
+outcome rather than being retracted with a superseded exact translation.
+A zero count with `totalsRowShown="0"` is report-neutral.
+
+An empty table `autoFilter` may name either the source range including totals
+or the reduced header-and-data range: both shapes occur in conforming and
+widely generated packages, and neither carries retained filter semantics.
+Other filter ranges are reported separately, while filter or sort children
+retain their existing omission.
+
 Currency style validation is centralized in `marksheet-model` over a checked-in
 SIX ISO 4217 List One plus List Three snapshot published on 2026-01-01. The
 snapshot contains the exact 307-code Draft 0.1 union, including historical,
