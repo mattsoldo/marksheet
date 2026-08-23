@@ -22,8 +22,9 @@ pub enum FieldContext {
     /// This is the only field in its physical record.
     SoleFieldRecord,
     /// This is cell A1 of a bare CSV document. The rich-profile marker and a
-    /// byte-order mark must remain quoted so a focused edit cannot change the
-    /// document's source form or introduce a forbidden byte-order mark.
+    /// byte-order mark, plus an aligned-grid delimiter signature, must remain
+    /// quoted so a focused edit cannot change the document's source form or
+    /// introduce a forbidden byte-order mark.
     BareCsvFirstField,
 }
 
@@ -40,6 +41,13 @@ pub enum EncodeError {
     /// SPEC section 2 rejects as a line ending. The canonical serializer
     /// already refuses such a value, so the editor must not write one either.
     CarriageReturnInText,
+    /// Markdown-table cells cannot contain a physical LF or CR.
+    MarkdownLineBreak,
+    /// Markdown-table edge padding is nonsemantic and cannot carry value
+    /// whitespace.
+    MarkdownEdgeWhitespace,
+    /// A first-row value would select the higher-precedence aligned-grid form.
+    MarkdownAlignedSignature,
 }
 
 impl fmt::Display for EncodeError {
@@ -55,6 +63,15 @@ impl fmt::Display for EncodeError {
             Self::CarriageReturnInText => {
                 formatter.write_str("Marksheet text cannot contain a carriage return")
             }
+            Self::MarkdownLineBreak => {
+                formatter.write_str("Markdown-table cells cannot contain line breaks")
+            }
+            Self::MarkdownEdgeWhitespace => formatter.write_str(
+                "Markdown-table cells cannot preserve leading or trailing spaces or tabs",
+            ),
+            Self::MarkdownAlignedSignature => formatter.write_str(
+                "the Markdown-table header value would select aligned-grid syntax; promote first",
+            ),
         }
     }
 }
@@ -81,8 +98,27 @@ pub fn encode_field(value: &Value, context: FieldContext) -> Result<Vec<u8>, Enc
     let scalar = encode_scalar(value)?;
     let must_quote = (matches!(context, FieldContext::SoleFieldRecord) && scalar == "@end")
         || (matches!(context, FieldContext::BareCsvFirstField)
-            && (scalar.starts_with("#!marksheet") || scalar.starts_with('\u{feff}')));
+            && (scalar.starts_with("#!marksheet")
+                || scalar.starts_with('\u{feff}')
+                || contains_qualified_aligned_delimiter(&scalar)));
     Ok(quote_csv_field(&scalar, must_quote))
+}
+
+fn contains_qualified_aligned_delimiter(value: &str) -> bool {
+    const DELIMITER: &[u8] = &[0xe2, 0x94, 0x82];
+    let bytes = value.as_bytes();
+    let mut offset = 0;
+    while offset + DELIMITER.len() <= bytes.len() {
+        if bytes[offset..].starts_with(DELIMITER)
+            && (offset == 0 || matches!(bytes[offset - 1], b' ' | b'\t'))
+            && (offset + DELIMITER.len() == bytes.len()
+                || matches!(bytes[offset + DELIMITER.len()], b' ' | b'\t'))
+        {
+            return true;
+        }
+        offset += 1;
+    }
+    false
 }
 
 /// Encodes a value to its decoded CSV scalar spelling, before RFC 4180 quoting.
@@ -416,6 +452,16 @@ mod tests {
             "a quoted first field must not be diagnosed as a byte-order mark: {:?}",
             parsed.diagnostics
         );
+        let aligned = Value::Text("A │ B".to_owned());
+        assert_eq!(
+            encode_field(&aligned, FieldContext::BareCsvFirstField).unwrap(),
+            "\"A │ B\"".as_bytes()
+        );
+        let parsed = marksheet_syntax::parse(
+            &encode_field(&aligned, FieldContext::BareCsvFirstField).unwrap(),
+        );
+        assert!(parsed.is_bare_csv());
+        assert!(!parsed.has_errors(), "{:?}", parsed.diagnostics);
         let end = Value::Text("@end".to_owned());
         assert_eq!(
             encode_field(&end, FieldContext::BareCsvFirstField).unwrap(),

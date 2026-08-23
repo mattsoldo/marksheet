@@ -449,6 +449,21 @@ pub fn aligned_grid_promotion_report() -> ConversionReport {
     report.finish()
 }
 
+/// Reports semantic-preserving promotion from a Markdown table to extended
+/// Marksheet. The delimiter row is source metadata rather than workbook data.
+#[must_use]
+pub fn markdown_table_promotion_report() -> ConversionReport {
+    let mut report = ConversionReport::new(
+        FormatDescriptor::marksheet_ir(),
+        FormatDescriptor::marksheet_ir(),
+    );
+    report.exact_event(ConversionEvent::new(
+        "markdown_table_promotion",
+        "Markdown-table source was promoted to the extended Marksheet profile by transcoding header and body cells to CSV; border, padding, escapes, delimiter row, and alignment metadata were discarded",
+    ));
+    report.finish()
+}
+
 trait EventLocations {
     fn at_many(self, locations: Vec<ConversionLocation>) -> Self;
 }
@@ -890,6 +905,20 @@ mod tests {
                 .detail
                 .as_deref()
                 .is_some_and(|detail| detail.contains("padding"))
+        );
+    }
+
+    #[test]
+    fn markdown_table_promotion_report_discloses_source_metadata_removal() {
+        let report = markdown_table_promotion_report();
+
+        assert!(report.is_lossless());
+        assert_eq!(report.outcomes()[0].feature, "markdown_table_promotion");
+        assert!(
+            report.outcomes()[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("delimiter row"))
         );
     }
 

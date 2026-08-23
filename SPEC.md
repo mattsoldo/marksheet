@@ -225,10 +225,12 @@ comment meaning in the bare form.
 Because `#!marksheet` is the byte-zero source-form marker, a bare document whose
 first decoded field begins with that text MUST CSV-quote that field. A first
 decoded field beginning U+FEFF MUST likewise be quoted so its UTF-8 spelling
-cannot become a forbidden byte-order mark. A canonicalizer MUST retain or add
-either quote even when ordinary CSV syntax would not otherwise require it, so
-canonicalization cannot change the selected source form or introduce a
-byte-order mark.
+cannot become a forbidden byte-order mark. When the first record has one field,
+a canonicalizer or focused editor MUST also quote a decoded spelling whose raw
+form would contain a qualified U+2502 delimiter. A canonicalizer MUST retain
+or add these quotes even when ordinary CSV syntax would not otherwise require
+them, so canonicalization cannot change the selected source form or introduce
+a byte-order mark.
 
 Opening or saving a bare document without edits MUST preserve its exact bytes.
 Editing an existing authored field MAY keep the document bare. An operation
@@ -355,13 +357,15 @@ prose or another block after a selected table is likewise table data and must
 be rectangular. The table may have no body rows.
 
 Opening or saving without edits MUST preserve exact bytes. Canonical formatting
-preserves the Markdown-table source form, emits leading and trailing borders,
-one ASCII space inside each border, at least three hyphens in every delimiter
-cell, the authored alignment direction, escaped literal pipes and backslashes,
-LF line endings, and one final newline. Values containing a physical newline,
-a carriage return, or significant leading or trailing ASCII space or tab are
-not representable in this source form; an edit or promotion that would require
-one MUST refuse rather than silently change its value.
+preserves the Markdown-table source form, emits compact leading and trailing
+borders without padding, at least three hyphens in every delimiter cell, the
+authored alignment direction, escaped literal pipes and backslashes, LF line
+endings, and one final newline. Compact borders also keep an edge-adjacent
+U+2502 from acquiring the whitespace qualification of section 5.2. Values
+containing a physical newline, a carriage return, or significant leading or
+trailing ASCII space or tab are not representable in this source form; an edit
+or promotion that would require one MUST refuse rather than silently change
+its value.
 
 Promotion is explicit and transcodes the decoded header and body cells to RFC
 4180 CSV inside an extended `@block A1 csv`, omitting the Markdown delimiter

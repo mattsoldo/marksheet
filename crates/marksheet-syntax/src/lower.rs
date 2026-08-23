@@ -12,8 +12,8 @@ use marksheet_model::{
 };
 
 use crate::cst::{
-    AlignedGrid, BareCsv, CsvBlock, CsvField, CsvKind, CsvRecord, Directive, ExtensionBlock, Node,
-    Span,
+    AlignedGrid, BareCsv, CsvBlock, CsvField, CsvKind, CsvRecord, Directive, ExtensionBlock,
+    MarkdownTable, Node, Span,
 };
 use crate::diagnostic::{error, formula_error, warning};
 use crate::tokens::{split_target_and_rest, split_tokens};
@@ -49,6 +49,12 @@ pub(crate) fn lower(
         _ => None,
     }) {
         return lower_aligned_grid(source, text, grid, options, limits, diagnostics);
+    }
+    if let Some(table) = nodes.iter().find_map(|node| match node {
+        Node::MarkdownTable(table) => Some(table),
+        _ => None,
+    }) {
+        return lower_markdown_table(source, text, table, options, limits, diagnostics);
     }
     let mut lowerer = Lowerer {
         source: text,
@@ -179,6 +185,48 @@ fn lower_aligned_grid(
         origin: None,
     });
     lowerer.lower_aligned_grid(grid);
+    if lowerer.diagnostics.resource_limit_exceeded() {
+        return None;
+    }
+    lowerer.finish_sheet();
+    Some(lowerer.workbook)
+}
+
+fn lower_markdown_table(
+    source: &[u8],
+    text: &str,
+    table: &MarkdownTable,
+    options: &ParseOptions,
+    limits: &SyntaxLimits,
+    diagnostics: &mut DiagnosticCollector,
+) -> Option<Workbook> {
+    let mut lowerer = Lowerer {
+        source: text,
+        options,
+        limits,
+        workbook: Workbook::default(),
+        current_sheet: None,
+        diagnostics,
+        book_span: None,
+        saw_sheet_boundary: true,
+        sheet_ids: HashMap::new(),
+        style_ids: HashMap::new(),
+        value_ids: HashMap::new(),
+        table_headers: HashMap::new(),
+        reservations: FootprintReservations::default(),
+        pending_names: Vec::new(),
+    };
+    lowerer.workbook.origin = Some(origin(Span::new(0, source.len())));
+    let sheet = SheetId::parse(BARE_CSV_SHEET_ID)
+        .expect("the implicit Markdown-table sheet identifier is valid");
+    lowerer.sheet_ids.insert(sheet.to_string(), table.span);
+    lowerer.current_sheet = Some(Sheet {
+        id: sheet,
+        label: BARE_CSV_SHEET_LABEL.to_owned(),
+        items: Vec::new(),
+        origin: None,
+    });
+    lowerer.lower_markdown_table(table);
     if lowerer.diagnostics.resource_limit_exceeded() {
         return None;
     }
@@ -344,6 +392,7 @@ impl Lowerer<'_, '_> {
             Node::Extension(extension) => self.lower_extension(extension),
             Node::BareCsv(_)
             | Node::AlignedGrid(_)
+            | Node::MarkdownTable(_)
             | Node::Header(_)
             | Node::Comment(_)
             | Node::Blank(_)
@@ -661,6 +710,29 @@ impl Lowerer<'_, '_> {
             })
             .collect::<Vec<_>>();
         self.lower_implicit_grid_records(&records, grid.body, grid.span, "aligned grid");
+    }
+
+    fn lower_markdown_table(&mut self, table: &MarkdownTable) {
+        let Some(header) = &table.header else {
+            return;
+        };
+        let records = std::iter::once(header)
+            .chain(&table.records)
+            .map(|record| CsvRecord {
+                span: record.span,
+                fields: record
+                    .fields
+                    .iter()
+                    .map(|field| CsvField {
+                        span: field.token,
+                        decoded: field.decoded.clone(),
+                        quoted: false,
+                    })
+                    .collect(),
+                newline: record.newline,
+            })
+            .collect::<Vec<_>>();
+        self.lower_implicit_grid_records(&records, table.body, table.span, "Markdown table");
     }
 
     fn lower_implicit_grid_records(

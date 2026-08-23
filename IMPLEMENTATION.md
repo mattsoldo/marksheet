@@ -126,6 +126,12 @@ source uses the bare CSV scanner. The three implicit forms lower to the
 `sheet1`, `"Sheet 1"`, A1 block defined by the format specification. Filename
 extensions do not participate in this decision.
 
+Input-byte and physical-line limits are admitted before exact markerless
+classification, so a rejected markerless input retains only the neutral bare
+CSV recovery profile and never exposes a semantic workbook. Exact CSV-record
+and aligned-signature probes are allocation-free after those global limits
+admit the source.
+
 The extended scanner recognizes the first physical line as the version-header
 position; later column-one `#` lines are comments even when their text begins
 `#!marksheet`. It also recognizes blank lines, directives, CSV bodies, and

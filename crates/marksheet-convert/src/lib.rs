@@ -20,5 +20,6 @@ pub use report::{
     ConversionFailure, ConversionFeature, ConversionLocation, ConversionReport, ConversionResult,
     ConvertError, ConvertErrorCode, FeatureOutcome, Fidelity, FormatDescriptor, FormulaDisposition,
     FormulaEvent, REPORT_SCHEMA, aligned_grid_promotion_report, bare_csv_promotion_report,
+    markdown_table_promotion_report,
 };
 pub use xlsx::{export_xlsx, import_xlsx};

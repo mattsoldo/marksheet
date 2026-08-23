@@ -16,14 +16,17 @@ pub mod cst;
 
 use marksheet_model::{Diagnostic, Severity, Workbook};
 
-pub use cst::{AlignedField, AlignedGrid, AlignedRecord, BareCsv, Cst};
+pub use cst::{
+    AlignedField, AlignedGrid, AlignedRecord, BareCsv, Cst, MarkdownAlignment,
+    MarkdownDelimiterField, MarkdownDelimiterRecord, MarkdownField, MarkdownRecord, MarkdownTable,
+};
 pub use format::canonicalize;
 pub use lower::ParseOptions;
 pub use serialize::serialize_workbook;
 pub use source_map::{
     AlignedGridLocation, ApplyLocation, BareCsvLocation, CellLocation, CsvBlockLocation,
-    DirectiveLocation, ExtensionLocation, FillLocation, NameLocation, SheetLocation, SourceMap,
-    StyleLocation, TriviaKind, TriviaLocation,
+    DirectiveLocation, ExtensionLocation, FillLocation, MarkdownTableLocation, NameLocation,
+    SheetLocation, SourceMap, StyleLocation, TriviaKind, TriviaLocation,
 };
 
 /// Stable ID of the single implicit sheet in a bare CSV document.
@@ -41,6 +44,9 @@ pub enum SourceForm {
     /// A markerless, whitespace-qualified aligned grid with implicit workbook
     /// semantics.
     AlignedGrid,
+    /// A portable Markdown table with an implicit workbook and nonsemantic
+    /// header-delimiter row.
+    MarkdownTable,
     /// A plain RFC 4180-style CSV payload with implicit Marksheet semantics.
     BareCsv,
 }
@@ -92,6 +98,26 @@ impl std::fmt::Display for PromoteAlignedGridError {
 }
 
 impl std::error::Error for PromoteAlignedGridError {}
+
+/// Why a Markdown-table document cannot be promoted to rich Marksheet source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromoteMarkdownTableError {
+    /// The parsed input was not selected as a Markdown table.
+    NotMarkdownTable,
+    /// The selected table has diagnostics or no retained semantic rows.
+    InvalidDocument,
+}
+
+impl std::fmt::Display for PromoteMarkdownTableError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotMarkdownTable => formatter.write_str("document is not a Markdown table"),
+            Self::InvalidDocument => formatter.write_str("Markdown-table document is invalid"),
+        }
+    }
+}
+
+impl std::error::Error for PromoteMarkdownTableError {}
 
 /// Configurable resource limits for the outer syntax parser.
 ///
@@ -285,6 +311,12 @@ impl ParsedDocument {
     #[must_use]
     pub const fn is_aligned_grid(&self) -> bool {
         matches!(self.source_form, SourceForm::AlignedGrid)
+    }
+
+    /// Reports whether content sniffing selected the Markdown-table profile.
+    #[must_use]
+    pub const fn is_markdown_table(&self) -> bool {
+        matches!(self.source_form, SourceForm::MarkdownTable)
     }
 
     #[must_use]
@@ -534,6 +566,95 @@ fn promotion_csv_field_len(value: &str, force: bool) -> usize {
     value.len()
         + usize::from(quote) * 2
         + usize::from(quote) * value.bytes().filter(|byte| *byte == b'"').count()
+}
+
+/// Promotes a valid Markdown-table source to the rich Marksheet profile.
+///
+/// The header and body rows are transcoded to the standard implicit A1 CSV
+/// block. The Markdown delimiter row and source-only alignment metadata are
+/// intentionally omitted.
+///
+/// # Errors
+///
+/// Returns an error for another source form or an invalid table.
+pub fn promote_markdown_table(
+    document: &ParsedDocument,
+) -> Result<Vec<u8>, PromoteMarkdownTableError> {
+    let table = promotable_markdown_table(document)?;
+    let output_len = markdown_table_promotion_len(document)?;
+    let header = table
+        .header
+        .as_ref()
+        .ok_or(PromoteMarkdownTableError::InvalidDocument)?;
+    let mut output = Vec::with_capacity(output_len);
+    output.extend_from_slice(b"#!marksheet 0.1\n@sheet sheet1 \"Sheet 1\"\n@block A1 csv\n");
+    for record in std::iter::once(header).chain(&table.records) {
+        for (index, field) in record.fields.iter().enumerate() {
+            if index != 0 {
+                output.push(b',');
+            }
+            let protect_end = record.fields.len() == 1 && field.decoded == "@end";
+            push_promotion_csv_field(&mut output, &field.decoded, protect_end);
+        }
+        output.push(b'\n');
+    }
+    output.extend_from_slice(b"@end\n");
+    debug_assert_eq!(output.len(), output_len);
+    Ok(output)
+}
+
+/// Returns the exact promoted Markdown-table byte length without allocating
+/// the transcoded payload.
+///
+/// # Errors
+///
+/// Returns the same source-form and validity errors as
+/// [`promote_markdown_table`].
+pub fn markdown_table_promotion_len(
+    document: &ParsedDocument,
+) -> Result<usize, PromoteMarkdownTableError> {
+    const PREFIX_LEN: usize = b"#!marksheet 0.1\n@sheet sheet1 \"Sheet 1\"\n@block A1 csv\n".len();
+    const SUFFIX_LEN: usize = b"@end\n".len();
+
+    let table = promotable_markdown_table(document)?;
+    let header = table
+        .header
+        .as_ref()
+        .ok_or(PromoteMarkdownTableError::InvalidDocument)?;
+    let mut length = PREFIX_LEN
+        .checked_add(SUFFIX_LEN)
+        .ok_or(PromoteMarkdownTableError::InvalidDocument)?;
+    for record in std::iter::once(header).chain(&table.records) {
+        length = length
+            .checked_add(record.fields.len().saturating_sub(1))
+            .and_then(|value| value.checked_add(1))
+            .ok_or(PromoteMarkdownTableError::InvalidDocument)?;
+        for field in &record.fields {
+            let protect_end = record.fields.len() == 1 && field.decoded == "@end";
+            length = length
+                .checked_add(promotion_csv_field_len(&field.decoded, protect_end))
+                .ok_or(PromoteMarkdownTableError::InvalidDocument)?;
+        }
+    }
+    Ok(length)
+}
+
+fn promotable_markdown_table(
+    document: &ParsedDocument,
+) -> Result<&cst::MarkdownTable, PromoteMarkdownTableError> {
+    if !document.is_markdown_table() {
+        return Err(PromoteMarkdownTableError::NotMarkdownTable);
+    }
+    if document.has_errors() {
+        return Err(PromoteMarkdownTableError::InvalidDocument);
+    }
+    let [cst::Node::MarkdownTable(table)] = document.cst.nodes.as_slice() else {
+        return Err(PromoteMarkdownTableError::InvalidDocument);
+    };
+    if table.header.is_none() || table.delimiter.is_none() {
+        return Err(PromoteMarkdownTableError::InvalidDocument);
+    }
+    Ok(table)
 }
 
 fn push_promotion_csv_field(output: &mut Vec<u8>, value: &str, force: bool) {

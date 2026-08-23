@@ -2,7 +2,8 @@
 
 use crate::cst::{
     AlignedField, AlignedGrid, AlignedRecord, BareCsv, Cst, CsvBlock, CsvField, CsvKind, CsvRecord,
-    Directive, ExtensionBlock, Line, Node, Span,
+    Directive, ExtensionBlock, Line, MarkdownAlignment, MarkdownDelimiterField,
+    MarkdownDelimiterRecord, MarkdownField, MarkdownRecord, MarkdownTable, Node, Span,
 };
 use crate::diagnostic::error;
 use crate::{DiagnosticCollector, SourceForm, SyntaxLimits};
@@ -18,7 +19,6 @@ pub(crate) fn scan(
     limits: &SyntaxLimits,
     diagnostics: &mut DiagnosticCollector,
 ) -> ScanResult {
-    let source_form = detect_source_form(source);
     if limits
         .max_input_bytes
         .is_some_and(|maximum| source.len() > maximum)
@@ -29,7 +29,7 @@ pub(crate) fn scan(
             format!("syntax input exceeds the limit of {maximum} bytes"),
             Span::new(maximum.min(source.len()), source.len()),
         );
-        return empty_scan(source, source_form);
+        return empty_scan(source, source_form_before_admission(source));
     }
     if let Some(maximum) = limits.max_physical_lines {
         if let Some(excess) = first_excess_physical_line(source, maximum) {
@@ -38,9 +38,11 @@ pub(crate) fn scan(
                 format!("syntax input exceeds the limit of {maximum} physical lines"),
                 excess,
             );
-            return empty_scan(source, source_form);
+            return empty_scan(source, source_form_before_admission(source));
         }
     }
+
+    let source_form = detect_source_form(source);
 
     let mut scanner = Scanner {
         source,
@@ -76,6 +78,7 @@ pub(crate) fn scan(
     match source_form {
         SourceForm::Extended => scanner.run(),
         SourceForm::AlignedGrid => scanner.scan_aligned_grid(),
+        SourceForm::MarkdownTable => scanner.scan_markdown_table(),
         SourceForm::BareCsv => scanner.scan_bare_csv(),
     }
     ScanResult {
@@ -84,6 +87,18 @@ pub(crate) fn scan(
             span: Span::new(0, source.len()),
         },
         source_form,
+    }
+}
+
+/// Returns the only source form that can be recognized without scanning an
+/// unadmitted payload. A resource-limited document never exposes a workbook,
+/// so markerless input retains the neutral CSV recovery profile until a host
+/// retries it with sufficient limits.
+fn source_form_before_admission(source: &[u8]) -> SourceForm {
+    if is_extended_document(source) {
+        SourceForm::Extended
+    } else {
+        SourceForm::BareCsv
     }
 }
 
@@ -105,6 +120,8 @@ fn detect_source_form(source: &[u8]) -> SourceForm {
         SourceForm::Extended
     } else if is_aligned_grid_document(source) {
         SourceForm::AlignedGrid
+    } else if is_markdown_table_document(source) {
+        SourceForm::MarkdownTable
     } else {
         SourceForm::BareCsv
     }
@@ -115,8 +132,90 @@ fn is_aligned_grid_document(source: &[u8]) -> bool {
     if start >= source.len() {
         return false;
     }
+    // A valid CSV record with an actual comma is ordinary CSV, even if one
+    // field contains a delimiter-shaped bar. This retains the documented
+    // narrow collision: only a one-column CSV record can be reinterpreted as
+    // an aligned grid. Grid authors can JSON-quote a comma-containing cell.
+    if first_csv_record_has_comma(source, start) {
+        return false;
+    }
     let line = physical_line(source, start);
     has_aligned_delimiter(source, line.content)
+}
+
+/// Returns whether the first RFC 4180-style CSV record is well-formed and
+/// contains a comma delimiter. The parser's regular CSV diagnostics remain
+/// authoritative; this allocation-free pass only makes source-form selection
+/// conservative for otherwise valid multi-column CSV.
+///
+/// Quoted fields may span physical lines. A lone CR, a quote in an unquoted
+/// field, or bytes after a closing quote make the record ineligible for CSV
+/// precedence, allowing the aligned detector to recover malformed candidates.
+fn first_csv_record_has_comma(source: &[u8], mut cursor: usize) -> bool {
+    let mut has_comma = false;
+    loop {
+        if cursor >= source.len() {
+            return has_comma;
+        }
+        if source[cursor] == b'"' {
+            cursor += 1;
+            let mut closed = false;
+            while cursor < source.len() {
+                match source[cursor] {
+                    b'"' if source.get(cursor + 1) == Some(&b'"') => cursor += 2,
+                    b'"' => {
+                        cursor += 1;
+                        closed = true;
+                        break;
+                    }
+                    b'\r' if source.get(cursor + 1) != Some(&b'\n') => return false,
+                    _ => cursor += 1,
+                }
+            }
+            if !closed {
+                return false;
+            }
+        } else {
+            while cursor < source.len() && !matches!(source[cursor], b',' | b'\n' | b'\r') {
+                if source[cursor] == b'"' {
+                    return false;
+                }
+                cursor += 1;
+            }
+        }
+
+        match source.get(cursor) {
+            None => return has_comma,
+            Some(b',') => {
+                has_comma = true;
+                cursor += 1;
+            }
+            Some(b'\n') => return has_comma,
+            Some(b'\r') if source.get(cursor + 1) == Some(&b'\n') => return has_comma,
+            Some(_) => return false,
+        }
+    }
+}
+
+pub(crate) fn is_markdown_table_document(source: &[u8]) -> bool {
+    let start = usize::from(source.starts_with(&[0xef, 0xbb, 0xbf])) * 3;
+    if start >= source.len() {
+        return false;
+    }
+    let header = physical_line(source, start);
+    if header.span.end >= source.len() {
+        return false;
+    }
+    let delimiter = physical_line(source, header.span.end);
+    let Some(header_width) = visit_markdown_fields(source, header.content, |_| true) else {
+        return false;
+    };
+    if header_width < 2 {
+        return false;
+    }
+    visit_markdown_fields(source, delimiter.content, |field| {
+        markdown_alignment(&source[trim_horizontal(source, field).range()]).is_some()
+    }) == Some(header_width)
 }
 
 /// Tests only the first structural boundary without retaining every boundary
@@ -172,7 +271,7 @@ fn valid_rfc_quoted_field_end(source: &[u8], start: usize) -> Option<usize> {
         }
         let after = cursor + 1;
         return (after == source.len()
-            || matches!(source.get(after), Some(b',') | Some(b'\n'))
+            || matches!(source.get(after), Some(b',' | b'\n'))
             || (source.get(after) == Some(&b'\r') && source.get(after + 1) == Some(&b'\n')))
         .then_some(after);
     }
@@ -300,6 +399,34 @@ impl Scanner<'_, '_> {
         };
         self.nodes.push(Node::AlignedGrid(AlignedGrid {
             body,
+            records,
+            span: body,
+        }));
+        self.offset = self.source.len();
+    }
+
+    fn scan_markdown_table(&mut self) {
+        let body = Span::new(0, self.source.len());
+        let parsed = if self.diagnostics.resource_limit_exceeded() {
+            None
+        } else if self.limits.max_csv_field_bytes.is_none() && self.limits.max_csv_cells.is_none() {
+            Some(parse_markdown_table(self.source, body, self.diagnostics))
+        } else if let Err(limit) =
+            check_markdown_table_limits(self.source, body, self.limits, &mut self.csv_cells)
+        {
+            self.diagnostics
+                .resource_limit("MS1102", limit.message, limit.span);
+            None
+        } else {
+            Some(parse_markdown_table(self.source, body, self.diagnostics))
+        };
+        let (header, delimiter, records) = parsed.map_or((None, None, Vec::new()), |parsed| {
+            (Some(parsed.0), Some(parsed.1), parsed.2)
+        });
+        self.nodes.push(Node::MarkdownTable(MarkdownTable {
+            body,
+            header,
+            delimiter,
             records,
             span: body,
         }));
@@ -861,6 +988,48 @@ fn check_aligned_grid_limits(
     Ok(())
 }
 
+fn check_markdown_table_limits(
+    source: &[u8],
+    body: Span,
+    limits: &SyntaxLimits,
+    total_cells: &mut usize,
+) -> Result<(), CsvLimit> {
+    let mut cursor = body.start;
+    let mut first = true;
+    while cursor < body.end {
+        let line = physical_line(source, cursor);
+        let content = if first && source.starts_with(&[0xef, 0xbb, 0xbf]) {
+            Span::new(3, line.content.end)
+        } else {
+            line.content
+        };
+        let mut failure = None;
+        let visited = visit_markdown_fields(source, content, |segment| {
+            if let Err(error) =
+                check_csv_field_bytes(segment.start, segment.end, limits.max_csv_field_bytes)
+                    .and_then(|()| accept_csv_cell(segment, total_cells, limits.max_csv_cells))
+            {
+                failure = Some(error);
+                return false;
+            }
+            true
+        });
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        if visited.is_none() {
+            return Err(CsvLimit {
+                message: "Markdown table field count exceeds addressable resource limits"
+                    .to_owned(),
+                span: line.content,
+            });
+        }
+        first = false;
+        cursor = line.span.end;
+    }
+    Ok(())
+}
+
 fn check_csv_field_bytes(
     field_start: usize,
     field_end: usize,
@@ -1146,19 +1315,18 @@ fn parse_aligned_field(
     }
     let token = Span::new(token_start, token_end);
     let (decoded, quoted) = if source.get(token.start) == Some(&b'"') {
-        match serde_json::from_slice::<String>(&source[token.range()]) {
-            Ok(decoded) => (decoded, true),
-            Err(_) => {
-                diagnostics.push(error(
-                    "MS1103",
-                    "aligned quoted cell must be exactly one valid JSON string",
-                    token,
-                ));
-                (
-                    String::from_utf8_lossy(&source[token.range()]).into_owned(),
-                    false,
-                )
-            }
+        if let Ok(decoded) = serde_json::from_slice::<String>(&source[token.range()]) {
+            (decoded, true)
+        } else {
+            diagnostics.push(error(
+                "MS1103",
+                "aligned quoted cell must be exactly one valid JSON string",
+                token,
+            ));
+            (
+                String::from_utf8_lossy(&source[token.range()]).into_owned(),
+                false,
+            )
         }
     } else {
         (
@@ -1174,6 +1342,187 @@ fn parse_aligned_field(
         decoded,
         quoted,
     }
+}
+
+fn parse_markdown_table(
+    source: &[u8],
+    body: Span,
+    diagnostics: &mut DiagnosticCollector,
+) -> (MarkdownRecord, MarkdownDelimiterRecord, Vec<MarkdownRecord>) {
+    let header_line = physical_line(source, body.start);
+    diagnose_implicit_line_ending(source, header_line, diagnostics);
+    let header_content =
+        if header_line.content.start == 0 && source.starts_with(&[0xef, 0xbb, 0xbf]) {
+            Span::new(3, header_line.content.end)
+        } else {
+            header_line.content
+        };
+    let header = parse_markdown_record(source, header_line, header_content);
+
+    let delimiter_line = physical_line(source, header_line.span.end);
+    diagnose_implicit_line_ending(source, delimiter_line, diagnostics);
+    let delimiter = parse_markdown_delimiter_record(source, delimiter_line);
+
+    let mut records = Vec::new();
+    let mut cursor = delimiter_line.span.end;
+    while cursor < body.end {
+        let line = physical_line(source, cursor);
+        diagnose_implicit_line_ending(source, line, diagnostics);
+        records.push(parse_markdown_record(source, line, line.content));
+        cursor = line.span.end;
+    }
+    (header, delimiter, records)
+}
+
+fn diagnose_implicit_line_ending(source: &[u8], line: Line, diagnostics: &mut DiagnosticCollector) {
+    if &source[line.newline.range()] == b"\r" {
+        diagnostics.push(error(
+            "MS1004",
+            "bare carriage return is not a valid line ending",
+            line.newline,
+        ));
+    }
+}
+
+fn parse_markdown_record(source: &[u8], line: Line, content: Span) -> MarkdownRecord {
+    let mut fields = Vec::new();
+    let width = visit_markdown_fields(source, content, |segment| {
+        fields.push(parse_markdown_field(source, segment));
+        true
+    });
+    debug_assert_eq!(width, Some(fields.len()));
+    MarkdownRecord {
+        span: line.content,
+        fields,
+        newline: line.newline,
+    }
+}
+
+fn parse_markdown_delimiter_record(source: &[u8], line: Line) -> MarkdownDelimiterRecord {
+    let mut fields = Vec::new();
+    let width = visit_markdown_fields(source, line.content, |segment| {
+        let token = trim_horizontal(source, segment);
+        fields.push(MarkdownDelimiterField {
+            segment,
+            token,
+            leading_padding: Span::new(segment.start, token.start),
+            trailing_padding: Span::new(token.end, segment.end),
+            alignment: markdown_alignment(&source[token.range()])
+                .expect("the source-form signature validates delimiter tokens"),
+        });
+        true
+    });
+    debug_assert_eq!(width, Some(fields.len()));
+    MarkdownDelimiterRecord {
+        span: line.content,
+        fields,
+        newline: line.newline,
+    }
+}
+
+fn parse_markdown_field(source: &[u8], segment: Span) -> MarkdownField {
+    let token = trim_horizontal(source, segment);
+    let mut decoded = Vec::with_capacity(token.len());
+    let mut cursor = token.start;
+    while cursor < token.end {
+        if source[cursor] == b'\\'
+            && cursor + 1 < token.end
+            && matches!(source[cursor + 1], b'\\' | b'|')
+        {
+            decoded.push(source[cursor + 1]);
+            cursor += 2;
+        } else {
+            decoded.push(source[cursor]);
+            cursor += 1;
+        }
+    }
+    MarkdownField {
+        segment,
+        token,
+        leading_padding: Span::new(segment.start, token.start),
+        trailing_padding: Span::new(token.end, segment.end),
+        decoded: String::from_utf8_lossy(&decoded).into_owned(),
+    }
+}
+
+fn visit_markdown_fields(
+    source: &[u8],
+    content: Span,
+    mut visitor: impl FnMut(Span) -> bool,
+) -> Option<usize> {
+    let trimmed = trim_horizontal(source, content);
+    let mut fields_start = content.start;
+    let mut fields_end = content.end;
+    if trimmed.start < trimmed.end && source[trimmed.start] == b'|' {
+        fields_start = trimmed.start + 1;
+    }
+    if trimmed.start < trimmed.end
+        && trimmed.end - 1 >= fields_start
+        && source[trimmed.end - 1] == b'|'
+        && !markdown_pipe_is_escaped(source, trimmed.start, trimmed.end - 1)
+    {
+        fields_end = trimmed.end - 1;
+    }
+
+    let mut count = 0_usize;
+    let mut field_start = fields_start;
+    let mut cursor = fields_start;
+    while cursor < fields_end {
+        if source[cursor] == b'\\'
+            && cursor + 1 < fields_end
+            && matches!(source[cursor + 1], b'\\' | b'|')
+        {
+            cursor += 2;
+            continue;
+        }
+        if source[cursor] == b'|' {
+            if !visitor(Span::new(field_start, cursor)) {
+                return None;
+            }
+            count = count.checked_add(1)?;
+            field_start = cursor + 1;
+        }
+        cursor += 1;
+    }
+    if !visitor(Span::new(field_start, fields_end)) {
+        return None;
+    }
+    count.checked_add(1)
+}
+
+fn markdown_pipe_is_escaped(source: &[u8], start: usize, pipe: usize) -> bool {
+    let mut cursor = pipe;
+    while cursor > start && source[cursor - 1] == b'\\' {
+        cursor -= 1;
+    }
+    (pipe - cursor) % 2 == 1
+}
+
+fn trim_horizontal(source: &[u8], span: Span) -> Span {
+    let mut start = span.start;
+    while start < span.end && is_ascii_horizontal_whitespace(source[start]) {
+        start += 1;
+    }
+    let mut end = span.end;
+    while end > start && is_ascii_horizontal_whitespace(source[end - 1]) {
+        end -= 1;
+    }
+    Span::new(start, end)
+}
+
+fn markdown_alignment(token: &[u8]) -> Option<MarkdownAlignment> {
+    let left = token.first() == Some(&b':');
+    let right = token.last() == Some(&b':');
+    let start = usize::from(left);
+    let end = token.len().checked_sub(usize::from(right))?;
+    (end >= start + 3 && token[start..end].iter().all(|byte| *byte == b'-')).then_some(
+        match (left, right) {
+            (false, false) => MarkdownAlignment::None,
+            (true, false) => MarkdownAlignment::Left,
+            (false, true) => MarkdownAlignment::Right,
+            (true, true) => MarkdownAlignment::Center,
+        },
+    )
 }
 
 #[cfg(test)]

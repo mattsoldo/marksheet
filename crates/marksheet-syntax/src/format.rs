@@ -7,7 +7,10 @@ use marksheet_calc::{
 use marksheet_model::{Coordinate, Range, Value, canonical_number};
 
 use crate::ParsedDocument;
-use crate::cst::{AlignedGrid, CsvBlock, CsvRecord, Directive, ExtensionBlock, Node};
+use crate::cst::{
+    AlignedGrid, CsvBlock, CsvRecord, Directive, ExtensionBlock, MarkdownAlignment, MarkdownRecord,
+    MarkdownTable, Node,
+};
 use crate::diagnostic::Diagnostic;
 use crate::tokens::{split_target_and_rest, split_tokens};
 
@@ -56,6 +59,9 @@ pub fn canonicalize(document: &ParsedDocument) -> Result<Vec<u8>, Vec<Diagnostic
             Node::AlignedGrid(grid) => {
                 format_aligned_grid(&mut output, grid, canonicalize_formulas);
             }
+            Node::MarkdownTable(table) => {
+                format_markdown_table(&mut output, table, canonicalize_formulas);
+            }
             Node::Extension(extension) => {
                 format_extension(&mut output, source, extension, canonicalize_formulas);
             }
@@ -66,7 +72,7 @@ pub fn canonicalize(document: &ParsedDocument) -> Result<Vec<u8>, Vec<Diagnostic
     // deliberately represented by the CSV parser.  `format_csv_records`
     // always writes the canonical terminating newline for a non-empty bare
     // document, so preserve that complete record sequence as-is.
-    if document.is_bare_csv() || document.is_aligned_grid() {
+    if document.is_bare_csv() || document.is_aligned_grid() || document.is_markdown_table() {
         return Ok(output);
     }
     while output.last() == Some(&b'\n') {
@@ -74,6 +80,53 @@ pub fn canonicalize(document: &ParsedDocument) -> Result<Vec<u8>, Vec<Diagnostic
     }
     output.push(b'\n');
     Ok(output)
+}
+
+fn format_markdown_table(output: &mut Vec<u8>, table: &MarkdownTable, canonicalize_formulas: bool) {
+    let (Some(header), Some(delimiter)) = (&table.header, &table.delimiter) else {
+        return;
+    };
+    format_markdown_record(output, header, canonicalize_formulas);
+    output.push(b'|');
+    for (index, field) in delimiter.fields.iter().enumerate() {
+        if index != 0 {
+            output.push(b'|');
+        }
+        output.extend_from_slice(match field.alignment {
+            MarkdownAlignment::None => b"---",
+            MarkdownAlignment::Left => b":---",
+            MarkdownAlignment::Right => b"---:",
+            MarkdownAlignment::Center => b":---:",
+        });
+    }
+    output.extend_from_slice(b"|\n");
+    for record in &table.records {
+        format_markdown_record(output, record, canonicalize_formulas);
+    }
+}
+
+fn format_markdown_record(
+    output: &mut Vec<u8>,
+    record: &MarkdownRecord,
+    canonicalize_formulas: bool,
+) {
+    output.push(b'|');
+    for (index, field) in record.fields.iter().enumerate() {
+        if index != 0 {
+            output.push(b'|');
+        }
+        let scalar = canonical_scalar(
+            &Value::from_csv_field(&field.decoded),
+            canonicalize_formulas,
+        );
+        for byte in scalar.bytes() {
+            if matches!(byte, b'\\' | b'|') {
+                output.push(b'\\');
+            }
+            output.push(byte);
+        }
+    }
+    output.extend_from_slice(b"|\n");
 }
 
 fn format_aligned_grid(output: &mut Vec<u8>, grid: &AlignedGrid, canonicalize_formulas: bool) {
@@ -149,6 +202,8 @@ fn format_csv_records(
     protect_rich_marker: bool,
     canonicalize_formulas: bool,
 ) {
+    let protect_markdown_signature =
+        protect_rich_marker && bare_records_would_select_markdown(records, canonicalize_formulas);
     for (row_index, record) in records.iter().enumerate() {
         for (index, field) in record.fields.iter().enumerate() {
             if index != 0 {
@@ -166,12 +221,72 @@ fn format_csv_records(
                 && row_index == 0
                 && index == 0
                 && (scalar.starts_with("#!marksheet") || scalar.starts_with('\u{feff}'));
+            // A first-row one-field bare CSV record is otherwise eligible for
+            // aligned-grid selection. Keep a delimiter-shaped scalar quoted so
+            // canonicalization cannot split one cell into an aligned row.
+            let must_quote_aligned_signature = protect_rich_marker
+                && row_index == 0
+                && record.fields.len() == 1
+                && contains_qualified_aligned_delimiter(&scalar);
+            let must_quote_markdown_signature = protect_markdown_signature
+                && row_index == 1
+                && index == 0
+                && record.fields.len() == 1;
             output.extend_from_slice(
-                csv_quote(&scalar, must_quote_end || must_quote_rich_marker).as_bytes(),
+                csv_quote(
+                    &scalar,
+                    must_quote_end
+                        || must_quote_rich_marker
+                        || must_quote_aligned_signature
+                        || must_quote_markdown_signature,
+                )
+                .as_bytes(),
             );
         }
         output.push(b'\n');
     }
+}
+
+fn bare_records_would_select_markdown(records: &[CsvRecord], canonicalize_formulas: bool) -> bool {
+    let [header, delimiter, ..] = records else {
+        return false;
+    };
+    let ([header_field], [delimiter_field]) =
+        (header.fields.as_slice(), delimiter.fields.as_slice())
+    else {
+        return false;
+    };
+    let header = canonical_scalar(
+        &Value::from_csv_field(&header_field.decoded),
+        canonicalize_formulas,
+    );
+    let delimiter = canonical_scalar(
+        &Value::from_csv_field(&delimiter_field.decoded),
+        canonicalize_formulas,
+    );
+    let mut candidate = Vec::with_capacity(header.len() + delimiter.len() + 2);
+    candidate.extend_from_slice(csv_quote(&header, false).as_bytes());
+    candidate.push(b'\n');
+    candidate.extend_from_slice(csv_quote(&delimiter, false).as_bytes());
+    candidate.push(b'\n');
+    crate::scanner::is_markdown_table_document(&candidate)
+}
+
+fn contains_qualified_aligned_delimiter(value: &str) -> bool {
+    const DELIMITER: &[u8] = &[0xe2, 0x94, 0x82];
+    let bytes = value.as_bytes();
+    let mut offset = 0;
+    while offset + DELIMITER.len() <= bytes.len() {
+        if bytes[offset..].starts_with(DELIMITER)
+            && (offset == 0 || matches!(bytes[offset - 1], b' ' | b'\t'))
+            && (offset + DELIMITER.len() == bytes.len()
+                || matches!(bytes[offset + DELIMITER.len()], b' ' | b'\t'))
+        {
+            return true;
+        }
+        offset += 1;
+    }
+    false
 }
 
 fn format_extension(

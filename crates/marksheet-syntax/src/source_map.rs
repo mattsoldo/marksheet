@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use marksheet_model::{ByteSpan, Coordinate, NameId, SheetId, StyleId, TableId};
 
 use crate::cst::{
-    AlignedGrid, BareCsv, Cst, CsvBlock, CsvKind, Directive, ExtensionBlock, Line, Node, Span,
+    AlignedGrid, BareCsv, Cst, CsvBlock, CsvKind, Directive, ExtensionBlock, Line, MarkdownTable,
+    Node, Span,
 };
 use crate::{BARE_CSV_BLOCK_ANCHOR, BARE_CSV_SHEET_ID};
 
@@ -30,13 +31,13 @@ pub struct DirectiveLocation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CellLocation {
     /// Field spelling, including CSV quotes when present, or the trimmed token
-    /// of an aligned-grid cell.
+    /// of an aligned-grid or Markdown-table cell.
     pub field: ByteSpan,
     /// Semantic token spelling. This is equal to [`Self::field`] for CSV and
-    /// excludes nonsemantic edge padding for aligned-grid cells.
+    /// excludes nonsemantic edge padding for aligned-grid and Markdown cells.
     pub token: ByteSpan,
     /// Complete authored cell segment. This equals [`Self::field`] for CSV
-    /// and includes edge padding for aligned-grid cells.
+    /// and includes edge padding for aligned-grid and Markdown cells.
     pub segment: ByteSpan,
     /// Nonsemantic ASCII space/tab padding before [`Self::token`].
     pub leading_padding: ByteSpan,
@@ -87,6 +88,15 @@ pub struct BareCsvLocation {
 pub struct AlignedGridLocation {
     /// The complete aligned-grid payload.
     pub payload: ByteSpan,
+}
+
+/// Exact source location for a markerless Markdown-table payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MarkdownTableLocation {
+    /// The complete Markdown-table payload.
+    pub payload: ByteSpan,
+    /// The nonsemantic header delimiter row.
+    pub delimiter: Option<ByteSpan>,
 }
 
 /// Source spans for an `@sheet` declaration.
@@ -201,6 +211,7 @@ pub struct SourceMap {
     csv_blocks: Vec<CsvBlockLocation>,
     bare_csv: Option<BareCsvLocation>,
     aligned_grid: Option<AlignedGridLocation>,
+    markdown_table: Option<MarkdownTableLocation>,
     sheets: Vec<SheetLocation>,
     names: Vec<NameLocation>,
     styles: Vec<StyleLocation>,
@@ -249,6 +260,12 @@ impl SourceMap {
     #[must_use]
     pub const fn aligned_grid(&self) -> Option<AlignedGridLocation> {
         self.aligned_grid
+    }
+
+    /// The exact Markdown-table payload, when that profile was selected.
+    #[must_use]
+    pub const fn markdown_table(&self) -> Option<MarkdownTableLocation> {
+        self.markdown_table
     }
 
     /// Every recognized sheet declaration in source order.
@@ -377,6 +394,7 @@ impl<'a> Builder<'a> {
                 Node::CsvBlock(block) => self.visit_csv_block(block),
                 Node::BareCsv(csv) => self.visit_bare_csv(csv),
                 Node::AlignedGrid(grid) => self.visit_aligned_grid(grid),
+                Node::MarkdownTable(table) => self.visit_markdown_table(table),
                 Node::Extension(extension) => self.visit_extension(extension),
                 Node::Comment(line) => self.visit_trivia(TriviaKind::Comment, *line),
                 Node::Blank(line) => self.visit_trivia(TriviaKind::Blank, *line),
@@ -662,6 +680,53 @@ impl<'a> Builder<'a> {
                         trailing_padding: byte_span(field.trailing_padding),
                         record: byte_span(record.span),
                         container: byte_span(grid.span),
+                    },
+                );
+            }
+        }
+    }
+
+    fn visit_markdown_table(&mut self, table: &MarkdownTable) {
+        let sheet = SheetId::parse(BARE_CSV_SHEET_ID)
+            .expect("the implicit Markdown-table sheet identifier is valid");
+        let anchor = Coordinate::parse(BARE_CSV_BLOCK_ANCHOR)
+            .expect("the implicit Markdown-table block anchor is valid");
+        self.map.markdown_table = Some(MarkdownTableLocation {
+            payload: byte_span(table.body),
+            delimiter: table
+                .delimiter
+                .as_ref()
+                .map(|delimiter| byte_span(delimiter.span)),
+        });
+        let Some(header) = &table.header else {
+            return;
+        };
+        for (row_offset, record) in std::iter::once(header).chain(&table.records).enumerate() {
+            let Some(row_offset) = u64::try_from(row_offset).ok() else {
+                break;
+            };
+            for (column_offset, field) in record.fields.iter().enumerate() {
+                let Some(column_offset) = u64::try_from(column_offset).ok() else {
+                    break;
+                };
+                let Ok(coordinate) = anchor.offset(column_offset, row_offset) else {
+                    continue;
+                };
+                insert_unambiguous(
+                    &mut self.map.cells,
+                    &mut self.ambiguous_cells,
+                    CellKey {
+                        sheet: sheet.clone(),
+                        coordinate,
+                    },
+                    CellLocation {
+                        field: byte_span(field.token),
+                        token: byte_span(field.token),
+                        segment: byte_span(field.segment),
+                        leading_padding: byte_span(field.leading_padding),
+                        trailing_padding: byte_span(field.trailing_padding),
+                        record: byte_span(record.span),
+                        container: byte_span(table.span),
                     },
                 );
             }

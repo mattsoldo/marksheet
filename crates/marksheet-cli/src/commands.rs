@@ -35,6 +35,7 @@ pub(crate) struct ConvertOptions<'a> {
 enum SourceFormat {
     Marksheet,
     AlignedGrid,
+    MarkdownTable,
     Xlsx,
     Csv,
 }
@@ -126,8 +127,10 @@ fn default_conversion_output(
     target: ConversionTarget,
 ) -> PathBuf {
     let candidate = input.with_extension(target.extension());
-    if source != SourceFormat::AlignedGrid
-        || target != ConversionTarget::Marksheet
+    if !matches!(
+        source,
+        SourceFormat::AlignedGrid | SourceFormat::MarkdownTable
+    ) || target != ConversionTarget::Marksheet
         || !same_conversion_target(&candidate, input)
     {
         return candidate;
@@ -150,7 +153,10 @@ const fn supported_conversion_pair(source: SourceFormat, target: ConversionTarge
         ) | (
             SourceFormat::Xlsx | SourceFormat::Csv,
             ConversionTarget::Marksheet
-        ) | (SourceFormat::AlignedGrid, ConversionTarget::Marksheet)
+        ) | (
+            SourceFormat::AlignedGrid | SourceFormat::MarkdownTable,
+            ConversionTarget::Marksheet
+        )
     )
 }
 
@@ -226,6 +232,11 @@ fn perform_conversion(
         }
         (SourceFormat::AlignedGrid, ConversionTarget::Marksheet) => {
             let document = parse_with_extensions(source);
+            // Parser resource exhaustion is terminal and must not be hidden by
+            // a later option-shape rejection.
+            if document.parsed.resource_limit_exceeded() {
+                return Err(invalid_aligned_grid_promotion_failure(&document));
+            }
             if has_conversion_selection_options(options) {
                 return Err(aligned_grid_promotion_failure(
                     marksheet_convert::ConvertError::invalid_selection(
@@ -237,6 +248,23 @@ fn perform_conversion(
                 return promote_aligned_grid(&document.parsed, limits);
             }
             Err(invalid_aligned_grid_promotion_failure(&document))
+        }
+        (SourceFormat::MarkdownTable, ConversionTarget::Marksheet) => {
+            let document = parse_with_extensions(source);
+            if document.parsed.resource_limit_exceeded() {
+                return Err(invalid_markdown_table_promotion_failure(&document));
+            }
+            if has_conversion_selection_options(options) {
+                return Err(markdown_table_promotion_failure(
+                    marksheet_convert::ConvertError::invalid_selection(
+                        "Markdown-table promotion does not accept CSV selection options",
+                    ),
+                ));
+            }
+            if document.parsed.workbook.is_some() && !document.parsed.has_errors() {
+                return promote_markdown_table(&document.parsed, limits);
+            }
+            Err(invalid_markdown_table_promotion_failure(&document))
         }
         _ => Err(cli_conversion_failure(
             source_format,
@@ -635,6 +663,36 @@ fn promote_aligned_grid(
     })
 }
 
+fn promote_markdown_table(
+    document: &marksheet_syntax::ParsedDocument,
+    limits: marksheet_convert::ConversionLimits,
+) -> marksheet_convert::ConversionResult<Vec<u8>> {
+    let output_len = marksheet_syntax::markdown_table_promotion_len(document).map_err(|error| {
+        markdown_table_promotion_failure(marksheet_convert::ConvertError::invalid_workbook(
+            format!("Markdown-table promotion failed: {error}"),
+        ))
+    })?;
+    if u64::try_from(output_len).unwrap_or(u64::MAX) > limits.max_output_bytes {
+        return Err(markdown_table_promotion_failure(
+            marksheet_convert::ConvertError::new(
+                marksheet_convert::ConvertErrorCode::OutputLimit,
+                "promoted Marksheet exceeds the configured output limit",
+            ),
+        ));
+    }
+    let value = marksheet_syntax::promote_markdown_table(document).map_err(|error| {
+        markdown_table_promotion_failure(marksheet_convert::ConvertError::invalid_workbook(
+            format!("Markdown-table promotion failed: {error}"),
+        ))
+    })?;
+    debug_assert_eq!(value.len(), output_len);
+    validate_promoted_marksheet(&value).map_err(markdown_table_promotion_failure)?;
+    Ok(marksheet_convert::Conversion {
+        value,
+        report: marksheet_convert::markdown_table_promotion_report(),
+    })
+}
+
 fn is_valid_bare_csv_document(document: &CliParsedDocument) -> bool {
     document.parsed.is_bare_csv()
         && document.parsed.workbook.is_some()
@@ -688,6 +746,28 @@ fn invalid_aligned_grid_promotion_failure(
     aligned_grid_promotion_failure(marksheet_convert::ConvertError::new(
         code,
         format!("aligned-grid source is incomplete or invalid ({codes})"),
+    ))
+}
+
+fn invalid_markdown_table_promotion_failure(
+    document: &CliParsedDocument,
+) -> marksheet_convert::ConversionFailure {
+    let codes = document
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .take(8)
+        .map(|diagnostic| diagnostic.code.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let code = if document.parsed.resource_limit_exceeded() {
+        marksheet_convert::ConvertErrorCode::ResourceLimit
+    } else {
+        marksheet_convert::ConvertErrorCode::InvalidWorkbook
+    };
+    markdown_table_promotion_failure(marksheet_convert::ConvertError::new(
+        code,
+        format!("Markdown-table source is incomplete or invalid ({codes})"),
     ))
 }
 
@@ -746,6 +826,17 @@ fn aligned_grid_promotion_failure(
         marksheet_convert::FormatDescriptor::marksheet_ir(),
         marksheet_convert::FormatDescriptor::marksheet_ir(),
         "aligned_grid_promotion",
+    )
+}
+
+fn markdown_table_promotion_failure(
+    error: marksheet_convert::ConvertError,
+) -> marksheet_convert::ConversionFailure {
+    marksheet_convert::ConversionFailure::new(
+        error,
+        marksheet_convert::FormatDescriptor::marksheet_ir(),
+        marksheet_convert::FormatDescriptor::marksheet_ir(),
+        "markdown_table_promotion",
     )
 }
 
@@ -835,6 +926,7 @@ impl SourceFormat {
         match self {
             Self::Marksheet => marksheet_convert::FormatDescriptor::marksheet_ir(),
             Self::AlignedGrid => marksheet_convert::FormatDescriptor::marksheet_ir(),
+            Self::MarkdownTable => marksheet_convert::FormatDescriptor::marksheet_ir(),
             Self::Xlsx => marksheet_convert::FormatDescriptor::xlsx(),
             Self::Csv => marksheet_convert::FormatDescriptor::csv(),
         }
@@ -875,6 +967,8 @@ fn source_format(source: &[u8], target: ConversionTarget) -> SourceFormat {
                 SourceFormat::Csv
             } else if document.parsed.is_aligned_grid() {
                 SourceFormat::AlignedGrid
+            } else if document.parsed.is_markdown_table() {
+                SourceFormat::MarkdownTable
             } else {
                 SourceFormat::Marksheet
             }
@@ -882,12 +976,16 @@ fn source_format(source: &[u8], target: ConversionTarget) -> SourceFormat {
             SourceFormat::Marksheet
         };
     }
-    // Aligned selection is irrevocable even when later rows are malformed.
-    // Do not let binary-looking bytes in an invalid aligned document reroute
-    // its diagnostics through the XLSX package reader.
-    if document.parsed.is_aligned_grid() {
+    // Markerless table selection is irrevocable even when later rows are
+    // malformed. Do not let binary-looking bytes reroute its diagnostics
+    // through the XLSX package reader.
+    if document.parsed.is_aligned_grid() || document.parsed.is_markdown_table() {
         return if target == ConversionTarget::Marksheet {
-            SourceFormat::AlignedGrid
+            if document.parsed.is_aligned_grid() {
+                SourceFormat::AlignedGrid
+            } else {
+                SourceFormat::MarkdownTable
+            }
         } else {
             SourceFormat::Marksheet
         };
@@ -900,6 +998,8 @@ fn source_format(source: &[u8], target: ConversionTarget) -> SourceFormat {
             SourceFormat::Csv
         } else if document.parsed.is_aligned_grid() {
             SourceFormat::AlignedGrid
+        } else if document.parsed.is_markdown_table() {
+            SourceFormat::MarkdownTable
         } else {
             SourceFormat::Marksheet
         }

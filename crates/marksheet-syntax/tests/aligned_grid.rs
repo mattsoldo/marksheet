@@ -66,6 +66,8 @@ fn detection_respects_precedence_qualification_and_valid_json_shielding() {
         "\"A \\q │ B\",x\n",
         "\"A \"\"│\"\" B\",x\n",
         "\"A │\nB\",x\n",
+        "a,b │ c\n1,2\n",
+        "a,\"b │ c\"\nd,e\n",
     ] {
         let document = parse(csv.as_bytes());
         assert_eq!(document.source_form(), SourceForm::BareCsv, "{csv:?}");
@@ -77,6 +79,15 @@ fn detection_respects_precedence_qualification_and_valid_json_shielding() {
         assert_eq!(implicit_block(&document).cells[0].len(), 2, "{csv:?}");
     }
 
+    let non_json_rfc_field = parse("\"\\uD800 │ value\"\n".as_bytes());
+    assert_eq!(non_json_rfc_field.source_form(), SourceForm::BareCsv);
+    assert!(
+        !non_json_rfc_field.has_errors(),
+        "{:?}",
+        non_json_rfc_field.diagnostics
+    );
+    assert_eq!(implicit_block(&non_json_rfc_field).cells[0].len(), 1);
+
     let unterminated_csv_quote = parse("\"bad │ B\n".as_bytes());
     assert_eq!(
         unterminated_csv_quote.source_form(),
@@ -84,8 +95,19 @@ fn detection_respects_precedence_qualification_and_valid_json_shielding() {
     );
 
     let comma_in_aligned_cell = parse("Last, First │ Age\nDoe, Jane │ 30\n".as_bytes());
-    assert_eq!(comma_in_aligned_cell.source_form(), SourceForm::AlignedGrid);
+    assert_eq!(comma_in_aligned_cell.source_form(), SourceForm::BareCsv);
     assert_eq!(implicit_block(&comma_in_aligned_cell).cells[0].len(), 2);
+
+    let quoted_comma_in_aligned_cell =
+        parse("\"Last, First\" │ Age\n\"Doe, Jane\" │ 30\n".as_bytes());
+    assert_eq!(
+        quoted_comma_in_aligned_cell.source_form(),
+        SourceForm::AlignedGrid
+    );
+    assert_eq!(
+        implicit_block(&quoted_comma_in_aligned_cell).cells[0].len(),
+        2
+    );
 
     let rich = parse("#!marksheet │ not aligned\n".as_bytes());
     assert_eq!(rich.source_form(), SourceForm::Extended);
@@ -150,6 +172,23 @@ fn canonical_aligned_output_is_compact_idempotent_and_preserves_trailing_blank_r
     assert_eq!(reparsed.source_form(), SourceForm::AlignedGrid);
     assert!(!reparsed.has_errors(), "{:?}", reparsed.diagnostics);
     assert_eq!(canonicalize(&reparsed).unwrap(), once);
+}
+
+#[test]
+fn canonical_bare_output_keeps_a_one_cell_aligned_signature_quoted() {
+    let document = parse("\"A │ B\"\n".as_bytes());
+    assert_eq!(document.source_form(), SourceForm::BareCsv);
+    assert!(!document.has_errors(), "{:?}", document.diagnostics);
+
+    let canonical = canonicalize(&document).expect("valid bare CSV canonicalizes");
+    assert_eq!(canonical, "\"A │ B\"\n".as_bytes());
+    let reparsed = parse(&canonical);
+    assert_eq!(reparsed.source_form(), SourceForm::BareCsv);
+    assert!(!reparsed.has_errors(), "{:?}", reparsed.diagnostics);
+    assert_eq!(
+        implicit_block(&reparsed).cells[0][0].value,
+        Value::Text("A │ B".to_owned())
+    );
 }
 
 #[test]

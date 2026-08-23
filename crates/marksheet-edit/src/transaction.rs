@@ -26,6 +26,7 @@ use crate::{
     aligned::encode_field as encode_aligned_field,
     csv::{EncodeError, FieldContext, encode_field},
     inverse::InverseTransaction,
+    markdown::encode_field as encode_markdown_field,
     patch::{PatchError, PatchSet, SourcePatch},
     resource::{EditParsePhase, EditResourceLimit},
 };
@@ -921,6 +922,11 @@ fn plan_set_cell(
             }
             return push_patch(source, patches, location.token, replacement, index);
         }
+        return push_patch(source, patches, location.token, encoded, index);
+    }
+    if base.document.is_markdown_table() {
+        let encoded = encode_markdown_field(value, coordinate.row == 1)
+            .map_err(|error| encode_error(index, error))?;
         return push_patch(source, patches, location.token, encoded, index);
     }
     let context = if base.document.is_bare_csv()
@@ -3350,6 +3356,17 @@ mod tests {
         assert_eq!(marker.source, b"\"#!marksheet 0.1\"\ntail\n");
         assert!(marksheet_syntax::parse(&marker.source).is_bare_csv());
 
+        let aligned_signature = execute_one(
+            source,
+            EditOperation::SetCell {
+                sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+                coordinate: coordinate("A1"),
+                value: Value::Text("A │ B".to_owned()),
+            },
+        );
+        assert_eq!(aligned_signature.source, "\"A │ B\"\ntail\n".as_bytes());
+        assert!(marksheet_syntax::parse(&aligned_signature.source).is_bare_csv());
+
         let end = execute_one(
             source,
             EditOperation::SetCell {
@@ -3407,6 +3424,50 @@ mod tests {
         );
         assert_eq!(result.source, " X │ B\nx │ y\n".as_bytes());
         assert!(marksheet_syntax::parse(&result.source).is_aligned_grid());
+    }
+
+    #[test]
+    fn markdown_table_set_cell_preserves_layout_and_structural_escapes() {
+        let source = b"| Name | Note        |\n| --- | ---         |\n| Tea  |             |\n";
+        let result = execute_one(
+            source,
+            EditOperation::SetCell {
+                sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+                coordinate: coordinate("B2"),
+                value: Value::Text("C:\\tmp|hot".to_owned()),
+            },
+        );
+        assert_eq!(
+            result.source,
+            b"| Name | Note        |\n| --- | ---         |\n| Tea  |             C:\\\\tmp\\|hot|\n"
+        );
+        let reparsed = marksheet_syntax::parse(&result.source);
+        assert!(reparsed.is_markdown_table());
+        assert!(!reparsed.has_errors(), "{:?}", reparsed.diagnostics);
+        let workbook = reparsed.workbook.unwrap();
+        let SheetItem::Block(block) = &workbook.sheets[0].items[0] else {
+            panic!("expected implicit block")
+        };
+        assert_eq!(
+            block.cells[1][1].value,
+            Value::Text("C:\\tmp|hot".to_owned())
+        );
+        assert_undo(&result, source);
+    }
+
+    #[test]
+    fn markdown_table_a1_edit_guards_the_extended_marker() {
+        let source = b"A | B\n--- | ---\nx | y\n";
+        let result = execute_one(
+            source,
+            EditOperation::SetCell {
+                sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+                coordinate: coordinate("A1"),
+                value: Value::Text("#!marksheet 0.1".to_owned()),
+            },
+        );
+        assert_eq!(result.source, b"'#!marksheet 0.1 | B\n--- | ---\nx | y\n");
+        assert!(marksheet_syntax::parse(&result.source).is_markdown_table());
     }
 
     #[test]

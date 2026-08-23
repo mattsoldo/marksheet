@@ -138,6 +138,39 @@ fn aligned_ms_promotion_uses_a_collision_free_default_destination() {
     );
 }
 
+#[test]
+fn aligned_promotion_reports_parser_limits_before_selector_errors() {
+    let temporary = TempDirectory::new("aligned-grid-limit-selector");
+    let source = temporary.path().join("oversized.ms");
+    let destination = temporary.path().join("output.ms");
+    let mut value = "x".repeat(1024 * 1024 + 1);
+    value.push_str(" │ B\n");
+    fs::write(&source, value).expect("write oversized aligned grid");
+
+    let conversion = marksheet()
+        .args([
+            "convert",
+            "--to",
+            "marksheet",
+            "--sheet",
+            "sheet1",
+            "--output",
+        ])
+        .arg(&destination)
+        .arg(&source)
+        .output()
+        .expect("CLI executes");
+    assert_eq!(conversion.status.code(), Some(1));
+    let report: serde_json::Value =
+        serde_json::from_slice(&conversion.stdout).expect("conversion report JSON");
+    assert_eq!(report["diagnostics"][0]["code"], "MS4101");
+    assert_eq!(report["outcomes"][0]["feature"], "aligned_grid_promotion");
+    assert!(
+        !destination.exists(),
+        "limited conversion must not write output"
+    );
+}
+
 fn marksheet() -> Command {
     Command::new(env!("CARGO_BIN_EXE_marksheet"))
 }

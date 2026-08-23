@@ -141,6 +141,70 @@ pub struct AlignedField {
     pub quoted: bool,
 }
 
+/// A complete markerless Markdown-table document.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarkdownTable {
+    /// The complete Markdown-table payload.
+    pub body: Span,
+    /// The semantic first row.
+    pub header: Option<MarkdownRecord>,
+    /// The nonsemantic alignment delimiter row.
+    pub delimiter: Option<MarkdownDelimiterRecord>,
+    /// Semantic body rows after the delimiter.
+    pub records: Vec<MarkdownRecord>,
+    pub span: Span,
+}
+
+/// One semantic Markdown-table row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarkdownRecord {
+    /// Covers borders, fields, and delimiters, but not the row newline.
+    pub span: Span,
+    pub fields: Vec<MarkdownField>,
+    /// Exact CRLF, LF, bare CR, or empty span at EOF.
+    pub newline: Span,
+}
+
+/// One Markdown-table cell with its decoded structural escapes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarkdownField {
+    /// Entire source segment between structural delimiters or borders.
+    pub segment: Span,
+    /// The segment after nonsemantic ASCII space/tab padding is removed.
+    pub token: Span,
+    pub leading_padding: Span,
+    pub trailing_padding: Span,
+    /// Token text after decoding `\|` and `\\`.
+    pub decoded: String,
+}
+
+/// The authored alignment direction of one Markdown delimiter cell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MarkdownAlignment {
+    None,
+    Left,
+    Right,
+    Center,
+}
+
+/// The nonsemantic second row of a Markdown table.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarkdownDelimiterRecord {
+    pub span: Span,
+    pub fields: Vec<MarkdownDelimiterField>,
+    pub newline: Span,
+}
+
+/// One alignment token and its exact source layout.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarkdownDelimiterField {
+    pub segment: Span,
+    pub token: Span,
+    pub leading_padding: Span,
+    pub trailing_padding: Span,
+    pub alignment: MarkdownAlignment,
+}
+
 /// A complete opaque extension instance.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExtensionBlock {
@@ -162,6 +226,7 @@ pub enum Node {
     CsvBlock(CsvBlock),
     BareCsv(BareCsv),
     AlignedGrid(AlignedGrid),
+    MarkdownTable(MarkdownTable),
     Extension(ExtensionBlock),
     /// Bytes that could not be classified as a valid outer construct.
     Recovery(Line),
@@ -178,6 +243,7 @@ impl Node {
             Self::CsvBlock(block) => block.span,
             Self::BareCsv(csv) => csv.span,
             Self::AlignedGrid(grid) => grid.span,
+            Self::MarkdownTable(table) => table.span,
             Self::Extension(extension) => extension.span,
         }
     }
@@ -201,5 +267,11 @@ impl Cst {
     #[must_use]
     pub fn is_aligned_grid(&self) -> bool {
         matches!(self.nodes.as_slice(), [Node::AlignedGrid(_)])
+    }
+
+    /// Reports whether this CST consists of one Markdown table.
+    #[must_use]
+    pub fn is_markdown_table(&self) -> bool {
+        matches!(self.nodes.as_slice(), [Node::MarkdownTable(_)])
     }
 }
