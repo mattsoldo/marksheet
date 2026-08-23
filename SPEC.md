@@ -1975,13 +1975,13 @@ An XLSX `t="d"` cell value is an ISO 8601 date, time, or datetime (ISO 29500-1
 rather than a schema type. A date-only value MUST use the authored date profile
 of §11.2, so a sign-prefixed, unpadded, or otherwise non-conforming spelling is
 a rejected package rather than a silently normalized date. A datetime's UTC
-offset is optional — Office's documented profile writes none — and Strict
-producers routinely omit it. An importer MUST accept the offsetless datetime
-spelling and complete it with the UTC offset a numeric date serial already
-assumes. Because DateTime equality compares the stored offset as well as the
-instant, that completion is not an exact transfer: the importer MUST report one
-approximated scalar-cell outcome at that cell. A stated offset assumes nothing
-and MUST report no such outcome.
+offset is optional — §18.17.4 defines the content as a local date and time
+and is silent on offsets — and Strict producers routinely omit it. An importer
+MUST accept the offsetless datetime spelling and complete it with the UTC offset
+a numeric date serial already assumes. Because DateTime equality compares the
+stored offset as well as the instant, that completion is not an exact transfer:
+the importer MUST report one approximated scalar-cell outcome at that cell. A
+stated offset assumes nothing and MUST report no such outcome.
 
 The end-of-day spelling `24:00:00`, with an absent or all-zero fractional part,
 names the midnight that starts the following day and MUST carry to it, as a
@@ -2009,10 +2009,19 @@ spelling the model cannot hold for calendar-range reasons — a year outside
 package rather than unsupported content, because Marksheet's authored profile,
 not the package, fixes that range.
 
-Import completes a missing offset, but an XLSX re-export writes the completed
-offsetful RFC 3339 spelling. That spelling is outside Office's documented
-`t="d"` profile, so a Strict round trip can produce a datetime cell Office
-does not read.
+An XLSX exporter MUST write a datetime whose stored offset is UTC in the
+offsetless local spelling of §18.17.4, which defines `t="d"` content as a
+local date and time and is silent on offsets. Nothing is lost by doing so —
+the completion rule above reads that spelling back as the identical value — so
+the exporter MUST NOT report a scalar-cell loss for it. A round trip therefore
+reads the exporter's own spelling back through the completion rule: the
+reader cannot know which producer wrote it, so the reported approximation
+describes the reader's ignorance rather than a loss, and the completed value
+is identical. A non-UTC offset has no
+local spelling that preserves the instant, and the offset is part of the value,
+so an exporter MUST write that offset exactly rather than shift the instant to
+UTC; such a spelling remains outside §18.17.4's local profile. A date MUST stay
+date-only: an exporter MUST NOT promote it to a midnight datetime.
 
 An XLSX `t="b"` cell value is a Boolean; as with `t="d"`, `<v>` is
 string-typed, so this is a prose restriction. An importer MUST accept exactly

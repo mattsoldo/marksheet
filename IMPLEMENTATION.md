@@ -1007,15 +1007,16 @@ date-only value therefore uses the authored date profile: the hand-rolled field
 split it replaced admitted `+013-05-24` as year 13, and normalized unpadded and
 sign-prefixed fields instead of rejecting them.
 
-A datetime's offset is optional — Office's documented profile writes none — and
-ISO 29500 Strict writers routinely omit it. The reader completes an offsetless
-spelling with `Z`, the same UTC assumption `excel_serial` already makes for a
-format-dated number, and records one approximated `scalar_cells` outcome at the
-cell, because a Marksheet datetime stores its offset as part of the value. A
-stated offset assumes nothing and records nothing; the numeric serial path
-already records the same shape of per-cell approximation at the same cell for
-its format-driven reinterpretation. The `24:00:00` end-of-day spelling, with an
-absent or all-zero fraction, carries into the next day's midnight, the same
+A datetime's offset is optional — §18.17.4 defines the content as a local
+date and time and is silent on offsets — and ISO 29500 Strict writers
+routinely omit it. The reader completes an offsetless spelling with `Z`, the same UTC
+assumption `excel_serial` already makes for a format-dated number, and records
+one approximated `scalar_cells` outcome at the cell, because a Marksheet
+datetime stores its offset as part of the value. A stated offset assumes
+nothing and records nothing; the numeric serial path already records the same
+shape of per-cell approximation at the same cell for its format-driven
+reinterpretation. The `24:00:00` end-of-day spelling, with an absent or
+all-zero fraction, carries into the next day's midnight, the same
 carry the serial path applies to a fraction that rounds to a whole day; a carry
 that leaves the supported calendar is reported as a range failure rather than a
 spelling failure.
@@ -1026,9 +1027,29 @@ are now package rejections: a `:60` leap second at a month boundary, a tenth
 fractional-second digit that it silently truncates, a lower-case `t` or `z`,
 and an arbitrary date/time separator byte. Its offset bounds already match the
 profile, which is itself wider than `xsd:dateTime`'s ±14:00, so a
-representable out-of-schema offset is admitted exactly. Re-export still
-writes the offsetful RFC 3339 spelling; aligning the exporter with Office's
-offsetless `t="d"` profile is tracked separately.
+representable out-of-schema offset is admitted exactly.
+
+`iso_datetime_cell_text` in the exporter completes the codec: a UTC offset is
+written in §18.17.4's offsetless local spelling — `Rfc3339` already normalizes
+the fraction to its minimal digits and spells UTC as exactly the trailing `Z`,
+so dropping that suffix is the whole difference — and the reader's completion
+rule turns the pair back into the identical value, which is why no scalar-cell
+loss is reported for it. Reporting one would make `--strict` refuse every
+workbook holding a datetime, and would claim a loss that a re-import disproves.
+The trade is moved, not eliminated: the reader cannot tell the exporter's own
+spelling from a foreign producer's, so re-importing a Marksheet-written UTC
+datetime workbook carries one assumed-offset approximation per datetime cell,
+and `--strict` refuses that re-import even though the values are identical.
+A non-UTC offset is written verbatim rather than shifted to UTC, and a `Date`
+stays date-only. Measured consumers split on the two spellings: calamine reads
+the offsetful one as a plain string but the offsetless one as a datetime, while
+openpyxl parses both and silently drops any offset. Three residual gaps are
+tracked separately: `t="d"` is Strict-only — Transitional `ST_CellType` omits it
+(ECMA-376 Part 4 §15.8.3) — while the exporter writes Transitional packages;
+ECMA-376 bounds dates to `0001-01-01`–`9999-12-31` while Marksheet's scalar
+profile starts at year `0000`; and §18.17.4 recommends at most three
+fractional-second digits with a `9999-12-31T23:59:59.999` ceiling, while
+Marksheet preserves up to nine digits exactly.
 
 A bare time, and a datetime at minute accuracy such as `2013-05-24T18:00`, are
 recognized separately and rejected as `UnsupportedPackage` rather than

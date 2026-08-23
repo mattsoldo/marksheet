@@ -4663,9 +4663,9 @@ fn import_xlsx_error_token(
 /// than a schema type, and the value is validated against Marksheet's own
 /// scalar profile instead of a schema datatype.
 ///
-/// A date-only value uses the authored date profile. A datetime's UTC offset is
-/// optional — Office's documented profile writes none — and Strict producers
-/// routinely omit it; because a Marksheet `DateTime` carries its offset as part
+/// A date-only value uses the authored date profile. A datetime's UTC offset
+/// is optional — §18.17.4 defines the content as local time and is silent on
+/// offsets — and Strict producers routinely omit it; because a Marksheet `DateTime` carries its offset as part
 /// of the value, an offsetless source is completed with `Z`, the UTC convention
 /// the numeric serial path already applies to a format-dated number, and that
 /// assumption is reported at the cell. A bare time has no Marksheet scalar at
@@ -19574,7 +19574,7 @@ mod tests {
         let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
         let reexported_sheet = package_text(&reexported.value, "xl/worksheets/sheet1.xml");
         assert!(
-            reexported_sheet.contains("t=\"d\"><v>1900-01-02T00:00:00Z</v>"),
+            reexported_sheet.contains("t=\"d\"><v>1900-01-02T00:00:00</v>"),
             "{reexported_sheet}"
         );
         let reimported = import_xlsx(&reexported.value, ConversionLimits::default()).unwrap();
@@ -19817,17 +19817,42 @@ mod tests {
     }
 
     #[test]
-    fn offsetless_iso_datetime_cells_reexport_with_the_assumed_offset() {
+    fn offsetless_iso_datetime_cells_stay_offsetless_through_a_round_trip() {
+        // Import guesses the offset; export knows it. Because §18.17.4 gives
+        // `t="d"` content no offset semantics, the exporter writes a UTC-offset
+        // value back in the same offsetless spelling a Strict producer used, so
+        // the file a round trip returns is the file it was handed.
         let imported = import_xlsx(
             &typed_cell_package("d", "2013-05-24T18:00:00"),
             ConversionLimits::default(),
         )
         .expect("offsetless xsd:dateTime is ordinary ISO 29500 Strict content");
+        let expected = Value::DateTime(
+            PrimitiveDateTime::new(
+                Date::from_calendar_date(2013, Month::May, 24).unwrap(),
+                Time::from_hms(18, 0, 0).unwrap(),
+            )
+            .assume_utc(),
+        );
+        assert_eq!(first_imported_cell(&imported.value), expected);
+
         let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
         let sheet = package_text(&reexported.value, "xl/worksheets/sheet1.xml");
         assert!(
-            sheet.contains("t=\"d\"><v>2013-05-24T18:00:00Z</v>"),
+            sheet.contains("t=\"d\"><v>2013-05-24T18:00:00</v>"),
             "{sheet}"
+        );
+        assert!(reexported.report.is_lossless(), "{:?}", reexported.report);
+
+        // The completion rule makes the offsetless spelling a lossless codec
+        // for a UTC-offset value: the same scalar comes back, still reported
+        // once as an assumed offset because the file states none.
+        let reimported = import_xlsx(&reexported.value, ConversionLimits::default())
+            .expect("the re-exported offsetless spelling is still Strict content");
+        assert_eq!(first_imported_cell(&reimported.value), expected);
+        assert_eq!(
+            scalar_cell_approximations(&reimported.report),
+            vec![ASSUMED_UTC_DETAIL]
         );
     }
 

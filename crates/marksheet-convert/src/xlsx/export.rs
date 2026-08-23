@@ -15,7 +15,7 @@ use marksheet_model::{
     CellError, Color, Coordinate, FillTarget, HorizontalAlignment, NameTarget, NumberFormat,
     SheetItem, StyleProperties, TableId, Value, VerticalAlignment, Workbook, canonical_number,
 };
-use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use crate::{
@@ -476,12 +476,9 @@ fn cell_xml(
             ));
         }
         Some(Value::DateTime(value)) => {
-            let encoded = value
-                .format(&Rfc3339)
-                .map_err(|error| invalid_workbook(format!("invalid datetime: {error}")))?;
             xml.push_str(&format!(
                 "<c r=\"{coordinate}\"{style} t=\"d\"><v>{}</v></c>",
-                escape_text(&encoded)
+                escape_text(&iso_datetime_cell_text(*value)?)
             ));
         }
         Some(Value::Formula(formula)) => {
@@ -510,6 +507,34 @@ fn cell_xml(
         }
     }
     Ok(())
+}
+
+/// Spells a scalar datetime for the `<v>` of a `t="d"` cell.
+///
+/// ECMA-376 §18.17.4 defines that content as a local ISO 8601 datetime and
+/// is silent on offsets, so a UTC-offset value is written in that offsetless
+/// local spelling. Nothing is lost: import completes a missing
+/// offset with `Z`, so the offsetless spelling reads back as the identical
+/// value, and consumers that only accept the local profile keep seeing a
+/// datetime rather than a string.
+///
+/// A non-UTC offset is preserved exactly instead — shifting the instant to
+/// reach a local spelling would change the value, which the offset is part of
+/// — even though such a spelling stays outside §18.17.4's local profile.
+///
+/// `Rfc3339` already normalizes the fractional second to its minimal digits
+/// and spells a UTC offset as exactly the trailing `Z`, so dropping that
+/// suffix is the whole difference between the two spellings.
+fn iso_datetime_cell_text(value: OffsetDateTime) -> Result<String, ConvertError> {
+    let encoded = value
+        .format(&Rfc3339)
+        .map_err(|error| invalid_workbook(format!("invalid datetime: {error}")))?;
+    if value.offset().is_utc()
+        && let Some(local) = encoded.strip_suffix('Z')
+    {
+        return Ok(local.to_owned());
+    }
+    Ok(encoded)
 }
 
 fn table_xml(
@@ -1879,6 +1904,7 @@ mod tests {
         StyleId, Table, TableId,
     };
     use std::io::{Cursor, Read};
+    use time::{Date, Month, PrimitiveDateTime, Time, UtcOffset};
     use zip::ZipArchive;
 
     fn workbook() -> Workbook {
@@ -2378,6 +2404,126 @@ mod tests {
         let second = export_xlsx(&workbook(), ConversionLimits::default()).unwrap();
         assert_eq!(first.value, second.value);
         assert!(first.report.is_lossless());
+    }
+
+    fn scalar_row_workbook(values: Vec<Value>) -> Workbook {
+        Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![SheetItem::Block(
+                    Block::new(
+                        Coordinate::parse("A1").unwrap(),
+                        vec![values.into_iter().map(Cell::new).collect()],
+                    )
+                    .unwrap(),
+                )],
+                origin: None,
+            }],
+            ..Workbook::default()
+        }
+    }
+
+    fn may_24(nanosecond: u32, offset: UtcOffset) -> Value {
+        Value::DateTime(
+            PrimitiveDateTime::new(
+                Date::from_calendar_date(2013, Month::May, 24).unwrap(),
+                Time::from_hms_nano(18, 0, 0, nanosecond).unwrap(),
+            )
+            .assume_offset(offset),
+        )
+    }
+
+    #[test]
+    fn utc_datetime_cells_use_the_offsetless_local_spelling() {
+        // ECMA-376 §18.17.4 gives `t="d"` content no offset semantics, so a
+        // UTC-offset value is written in that local spelling. Import completes
+        // the missing offset with `Z`, so the pair round trips exactly.
+        let source = scalar_row_workbook(vec![
+            may_24(0, UtcOffset::UTC),
+            may_24(125_000_000, UtcOffset::UTC),
+            may_24(123_456_789, UtcOffset::UTC),
+        ]);
+
+        let conversion = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let sheet = package_text(&conversion.value, "xl/worksheets/sheet1.xml");
+        for expected in [
+            "<c r=\"A1\" t=\"d\"><v>2013-05-24T18:00:00</v></c>",
+            // The fractional second keeps its minimal spelling.
+            "<c r=\"B1\" t=\"d\"><v>2013-05-24T18:00:00.125</v></c>",
+            "<c r=\"C1\" t=\"d\"><v>2013-05-24T18:00:00.123456789</v></c>",
+        ] {
+            assert!(sheet.contains(expected), "{expected}\n{sheet}");
+        }
+        assert!(!sheet.contains("2013-05-24T18:00:00Z"), "{sheet}");
+    }
+
+    #[test]
+    fn non_utc_datetime_cells_keep_their_stored_offset() {
+        // A non-UTC offset has no local spelling that preserves the instant,
+        // and the offset is part of the Marksheet value, so it is written out
+        // rather than shifted away.
+        let source = scalar_row_workbook(vec![
+            may_24(0, UtcOffset::from_hms(-4, 0, 0).unwrap()),
+            may_24(0, UtcOffset::from_hms(5, 30, 0).unwrap()),
+        ]);
+
+        let conversion = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let sheet = package_text(&conversion.value, "xl/worksheets/sheet1.xml");
+        for expected in [
+            "<c r=\"A1\" t=\"d\"><v>2013-05-24T18:00:00-04:00</v></c>",
+            "<c r=\"B1\" t=\"d\"><v>2013-05-24T18:00:00+05:30</v></c>",
+        ] {
+            assert!(sheet.contains(expected), "{expected}\n{sheet}");
+        }
+    }
+
+    #[test]
+    fn date_cells_stay_date_only() {
+        // A date is never promoted to a midnight datetime: the scalar carries
+        // no clock time to write.
+        let source = scalar_row_workbook(vec![Value::Date(
+            Date::from_calendar_date(2013, Month::May, 24).unwrap(),
+        )]);
+
+        let conversion = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let sheet = package_text(&conversion.value, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains("<c r=\"A1\" t=\"d\"><v>2013-05-24</v></c>"),
+            "{sheet}"
+        );
+        assert!(!sheet.contains("2013-05-24T"), "{sheet}");
+    }
+
+    #[test]
+    fn datetime_cells_export_losslessly() {
+        // Both spellings are exact: the offsetless one because import's
+        // completion rule reads back the identical value, the offsetful one
+        // because it is stored verbatim. Reporting a loss here would make
+        // `--strict` refuse every workbook holding a datetime.
+        let source = scalar_row_workbook(vec![
+            may_24(0, UtcOffset::UTC),
+            may_24(0, UtcOffset::from_hms(-4, 0, 0).unwrap()),
+            Value::Date(Date::from_calendar_date(2013, Month::May, 24).unwrap()),
+        ]);
+
+        let conversion = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        assert_eq!(conversion.report.fidelity(), crate::Fidelity::Lossless);
+        assert!(conversion.report.is_lossless());
+        assert!(
+            conversion.report.outcomes().iter().any(|event| {
+                event.feature == "scalar_cells" && event.outcome == crate::FeatureOutcome::Exact
+            }),
+            "{:?}",
+            conversion.report.outcomes()
+        );
+        assert!(
+            !conversion.report.outcomes().iter().any(|event| {
+                event.feature == "scalar_cells" && event.outcome != crate::FeatureOutcome::Exact
+            }),
+            "{:?}",
+            conversion.report.outcomes()
+        );
     }
 
     #[test]
