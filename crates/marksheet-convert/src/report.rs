@@ -24,6 +24,14 @@ impl FormatDescriptor {
         Self::new("csv", "rfc4180-marksheet-scalars@1")
     }
     #[must_use]
+    pub fn aligned_grid() -> Self {
+        Self::new("marksheet", "aligned-grid@0.1")
+    }
+    #[must_use]
+    pub fn markdown_table() -> Self {
+        Self::new("marksheet", "markdown-table@0.1")
+    }
+    #[must_use]
     pub fn xlsx() -> Self {
         Self::new("xlsx", "office-open-xml@1")
     }
@@ -439,7 +447,7 @@ pub fn bare_csv_promotion_report() -> ConversionReport {
 #[must_use]
 pub fn aligned_grid_promotion_report() -> ConversionReport {
     let mut report = ConversionReport::new(
-        FormatDescriptor::marksheet_ir(),
+        FormatDescriptor::aligned_grid(),
         FormatDescriptor::marksheet_ir(),
     );
     report.exact_event(ConversionEvent::new(
@@ -454,7 +462,7 @@ pub fn aligned_grid_promotion_report() -> ConversionReport {
 #[must_use]
 pub fn markdown_table_promotion_report() -> ConversionReport {
     let mut report = ConversionReport::new(
-        FormatDescriptor::marksheet_ir(),
+        FormatDescriptor::markdown_table(),
         FormatDescriptor::marksheet_ir(),
     );
     report.exact_event(ConversionEvent::new(
@@ -621,6 +629,8 @@ impl ConvertError {
                 "MS4103"
             } else if feature == "csv_import_target" {
                 "MS4104"
+            } else if feature == "tabular_selection" {
+                "MS4106"
             } else {
                 "MS4105"
             }
@@ -895,7 +905,7 @@ mod tests {
     fn aligned_grid_promotion_report_discloses_the_semantic_transcode() {
         let report = aligned_grid_promotion_report();
 
-        assert_eq!(report.source(), &FormatDescriptor::marksheet_ir());
+        assert_eq!(report.source(), &FormatDescriptor::aligned_grid());
         assert_eq!(report.destination(), &FormatDescriptor::marksheet_ir());
         assert!(report.is_lossless());
         assert_eq!(report.outcomes().len(), 1);
@@ -912,6 +922,8 @@ mod tests {
     fn markdown_table_promotion_report_discloses_source_metadata_removal() {
         let report = markdown_table_promotion_report();
 
+        assert_eq!(report.source(), &FormatDescriptor::markdown_table());
+        assert_eq!(report.destination(), &FormatDescriptor::marksheet_ir());
         assert!(report.is_lossless());
         assert_eq!(report.outcomes()[0].feature, "markdown_table_promotion");
         assert!(

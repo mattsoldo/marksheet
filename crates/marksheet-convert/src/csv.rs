@@ -365,7 +365,7 @@ fn import_csv_inner(
     })
 }
 
-fn selected_value(
+pub(crate) fn selected_value(
     sheet: &PreparedSheet,
     coordinate: Coordinate,
     limits: ConversionLimits,
@@ -568,7 +568,7 @@ fn parse_csv(bytes: &[u8], limits: ConversionLimits) -> Result<Vec<Vec<Value>>, 
     Ok(rows)
 }
 
-fn range_has_selected_cell(sheet: &PreparedSheet, range: Range) -> bool {
+pub(crate) fn range_has_selected_cell(sheet: &PreparedSheet, range: Range) -> bool {
     sheet
         .authored_cells
         .keys()
@@ -614,7 +614,7 @@ fn validate_csv_formulas(
     Ok(())
 }
 
-fn validate_csv_export_formula(
+pub(crate) fn validate_csv_export_formula(
     source: &str,
     sheet: &SheetId,
     coordinate: Coordinate,
