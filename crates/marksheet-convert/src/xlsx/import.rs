@@ -651,16 +651,13 @@ fn import_xlsx_inner(
                     .cloned()
                     .collect();
                 // The table's calculated-column declaration owns every body
-                // row that the @fill replaces. Withdraw only the cached
-                // snapshot claim and its scalar coercion: other formula-mode
-                // evidence (such as array or shared-formula flattening) still
-                // describes lossy XLSX input and must survive the fill.
+                // row that the @fill replaces. Withdraw a cached snapshot's
+                // formula claim, but preserve other formula-mode evidence
+                // (such as array or shared-formula flattening) that still
+                // describes the lossy XLSX input after the fill takes over.
                 for location in superseded_snapshots {
                     report.retract(ConversionFeature::Formula, |candidate| {
                         *candidate == location
-                    });
-                    report.retract(ConversionFeature::Cell, |candidate| {
-                        snapshot_location_covers(&location, candidate)
                     });
                     let detail = if matches!(location, ConversionLocation::Range { .. }) {
                         "multi-cell array formula snapshot was superseded by the table calculated-column @fill"
@@ -673,6 +670,14 @@ fn import_xlsx_inner(
                             .at(location),
                     );
                 }
+                // A calculated-column fill replaces every body scalar, not
+                // just cells that carried an unsupported formula cache. Any
+                // per-cell scalar coercion (including the fictitious 1900
+                // serial recovery) would otherwise claim a value that the
+                // imported table no longer retains.
+                report.retract(ConversionFeature::Cell, |candidate| {
+                    fill_outcome.covers(candidate)
+                });
                 for row in cells.iter_mut().skip(1) {
                     row[column_index] = Cell::new(Value::Blank);
                 }
@@ -3280,6 +3285,22 @@ fn cell_value(
             let Some(format @ (NumberFormat::Date | NumberFormat::DateTime)) = style.number else {
                 return Ok(Value::Number(number));
             };
+            // Excel's 1900 calendar deliberately exposes serial 60 as the
+            // nonexistent 1900-02-29. Marksheet has no valid Date value for
+            // that day, so retain the original finite serial instead of
+            // shifting it onto a real date. Keep the imported date style: an
+            // XLSX re-export then preserves both the value and its display
+            // intent without inventing a calendar value.
+            if !date_1904 && (60.0..61.0).contains(&number) {
+                report.approximate(
+                    ConversionEvent::new(
+                        ConversionFeature::Cell,
+                        "1900 date-system serial for Excel's fictitious 1900-02-29 was preserved numerically",
+                    )
+                    .at(ConversionLocation::cell(sheet.clone(), coordinate)),
+                );
+                return Ok(Value::Number(number));
+            }
             // The serial only means a date because of its cell format, and
             // Excel's fictitious 1900 leap day makes the mapping approximate.
             let value = excel_serial(number, format == NumberFormat::DateTime, date_1904, part)?;
@@ -3845,7 +3866,8 @@ struct FillOutcome {
 }
 
 impl FillOutcome {
-    /// True for every snapshot location the fill's own formula superseded.
+    /// True for every body location the fill takes over, including scalar
+    /// coercion and formula-snapshot evidence from its first import pass.
     fn covers(&self, candidate: &ConversionLocation) -> bool {
         match candidate {
             ConversionLocation::Cell { sheet, cell } => {
@@ -3876,28 +3898,6 @@ impl FillOutcome {
             }
             other => *other == self.location,
         }
-    }
-}
-
-/// True when a scalar coercion was attached to a snapshot location the fill is
-/// about to replace. Array snapshots use one range-level formula outcome but
-/// scalar coercions remain attached to their individual cached cells.
-fn snapshot_location_covers(snapshot: &ConversionLocation, candidate: &ConversionLocation) -> bool {
-    match snapshot {
-        ConversionLocation::Cell { .. } => snapshot == candidate,
-        ConversionLocation::Range { sheet, range } => match candidate {
-            ConversionLocation::Cell {
-                sheet: candidate_sheet,
-                cell,
-            } => {
-                *sheet == *candidate_sheet
-                    && Range::parse(range).is_ok_and(|range| {
-                        Coordinate::parse(cell).is_ok_and(|cell| range.contains(cell))
-                    })
-            }
-            _ => false,
-        },
-        _ => false,
     }
 }
 
@@ -7605,7 +7605,16 @@ mod tests {
     #[test]
     fn calculated_column_fill_supersedes_a_body_snapshot_with_truthful_loss_evidence() {
         let table_id = TableId::parse("sales").unwrap();
+        let date_style = StyleId::parse("excel_date").unwrap();
         let source = Workbook {
+            styles: vec![Style {
+                id: date_style.clone(),
+                properties: StyleProperties {
+                    number: Some(NumberFormat::Date),
+                    ..StyleProperties::default()
+                },
+                origin: None,
+            }],
             sheets: vec![Sheet {
                 id: SheetId::parse("data").unwrap(),
                 label: "Data".to_owned(),
@@ -7622,6 +7631,7 @@ mod tests {
                                 vec![Cell::new(Value::Number(2.0)), Cell::new(Value::Blank)],
                                 vec![Cell::new(Value::Number(3.0)), Cell::new(Value::Blank)],
                                 vec![Cell::new(Value::Number(4.0)), Cell::new(Value::Blank)],
+                                vec![Cell::new(Value::Number(5.0)), Cell::new(Value::Blank)],
                             ],
                         )
                         .unwrap(),
@@ -7635,6 +7645,11 @@ mod tests {
                         formula: FormulaSource::new("=[@Amount]*2").unwrap(),
                         origin: None,
                     }),
+                    SheetItem::Apply(Apply {
+                        target: ApplyTarget::Range(Range::single(Coordinate::parse("B5").unwrap())),
+                        styles: vec![date_style],
+                        origin: None,
+                    }),
                 ],
                 origin: None,
             }],
@@ -7642,6 +7657,8 @@ mod tests {
         };
         let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
         let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml");
+        assert!(worksheet.contains("<c r=\"B5\" s=\"1\"><f>[@Amount]*2</f>"));
+        assert!(package_text(&exported.value, "xl/styles.xml").contains("<xf numFmtId=\"14\""));
         let changed_worksheet = worksheet
             .replacen("<f>[@Amount]*2</f>", "<f>XLOOKUP(1,1,1)</f><v>4</v>", 1)
             .replacen(
@@ -7649,8 +7666,10 @@ mod tests {
                 "<f t=\"array\" ref=\"B3:B4\">[@Amount]*2</f><v>6</v>",
                 1,
             )
-            .replacen("<f>[@Amount]*2</f>", "<v>8</v>", 1);
+            .replacen("<f>[@Amount]*2</f>", "<v>8</v>", 1)
+            .replacen("<f>[@Amount]*2</f>", "<v>60</v>", 1);
         assert_ne!(changed_worksheet, worksheet);
+        assert!(changed_worksheet.contains("<c r=\"B5\" s=\"1\"><v>60</v></c>"));
         let bytes = rewrite_package(
             &exported.value,
             &[("xl/worksheets/sheet1.xml", &changed_worksheet)],
@@ -7669,6 +7688,7 @@ mod tests {
         assert_eq!(table.block.cells[1][1].value, Value::Blank);
         assert_eq!(table.block.cells[2][1].value, Value::Blank);
         assert_eq!(table.block.cells[3][1].value, Value::Blank);
+        assert_eq!(table.block.cells[4][1].value, Value::Blank);
         assert!(
             imported.value.sheets[0]
                 .items
@@ -7695,8 +7715,14 @@ mod tests {
                 .as_deref()
                 .is_some_and(|detail| detail.contains("cached scalar snapshot"))
         );
+        let plain_scalar_location = ConversionLocation::cell(
+            SheetId::parse("data").unwrap(),
+            Coordinate::parse("B5").unwrap(),
+        );
         assert!(!imported.report.outcomes().iter().any(|outcome| {
-            outcome.feature == "scalar_cells" && outcome.locations == [body_location.clone()]
+            outcome.feature == "scalar_cells"
+                && (outcome.locations == [body_location.clone()]
+                    || outcome.locations == [plain_scalar_location.clone()])
         }));
 
         let array_location = ConversionLocation::range(
@@ -9779,6 +9805,384 @@ mod tests {
             "{:?}",
             imported.report.outcomes()
         );
+    }
+
+    #[test]
+    fn fictitious_1900_date_serials_are_preserved_as_numbers() {
+        let date = StyleProperties {
+            number: Some(NumberFormat::Date),
+            ..StyleProperties::default()
+        };
+        let datetime = StyleProperties {
+            number: Some(NumberFormat::DateTime),
+            ..StyleProperties::default()
+        };
+        let sheet = SheetId::parse("data").unwrap();
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        let mut coerce = |raw, style: &StyleProperties, date_1904, coordinate| {
+            cell_value(
+                None,
+                raw,
+                true,
+                "",
+                false,
+                None,
+                "",
+                style,
+                &[],
+                &sheet,
+                no_formula_names(),
+                date_1904,
+                coordinate,
+                "xl/worksheets/sheet1.xml",
+                ConversionLimits::default(),
+                &mut report,
+            )
+        };
+
+        assert_eq!(
+            coerce("59", &date, false, Coordinate::parse("A1").unwrap()).unwrap(),
+            Value::Date(Date::from_calendar_date(1900, Month::February, 28).unwrap())
+        );
+        assert_eq!(
+            coerce("60", &date, false, Coordinate::parse("B1").unwrap()).unwrap(),
+            Value::Number(60.0)
+        );
+        assert_eq!(
+            coerce("60.5", &datetime, false, Coordinate::parse("C1").unwrap()).unwrap(),
+            Value::Number(60.5)
+        );
+        assert_eq!(
+            coerce("61", &date, false, Coordinate::parse("D1").unwrap()).unwrap(),
+            Value::Date(Date::from_calendar_date(1900, Month::March, 1).unwrap())
+        );
+        assert_eq!(
+            coerce("60", &date, true, Coordinate::parse("E1").unwrap()).unwrap(),
+            Value::Date(Date::from_calendar_date(1904, Month::March, 1).unwrap())
+        );
+        assert!(coerce("-1", &date, false, Coordinate::parse("F1").unwrap()).is_err());
+        assert!(coerce("NaN", &date, false, Coordinate::parse("G1").unwrap()).is_err());
+
+        let report = report.finish();
+        let special_locations = [
+            ConversionLocation::cell(sheet.clone(), Coordinate::parse("B1").unwrap()),
+            ConversionLocation::cell(sheet, Coordinate::parse("C1").unwrap()),
+        ];
+        let special: Vec<_> = report
+            .outcomes()
+            .iter()
+            .filter(|outcome| {
+                outcome.feature == "scalar_cells"
+                    && outcome.outcome == crate::FeatureOutcome::Approximated
+                    && special_locations
+                        .iter()
+                        .any(|location| outcome.locations == [location.clone()])
+            })
+            .collect();
+        assert_eq!(special.len(), 2, "{special:?}");
+        assert!(special.iter().all(|outcome| {
+            outcome.detail.as_deref()
+                == Some(
+                    "1900 date-system serial for Excel's fictitious 1900-02-29 was preserved numerically",
+                )
+        }));
+    }
+
+    #[test]
+    fn fictitious_1900_date_serial_reexports_as_styled_numbers() {
+        let date_style = StyleId::parse("excel_date").unwrap();
+        let datetime_style = StyleId::parse("excel_datetime").unwrap();
+        let source = Workbook {
+            styles: vec![
+                Style {
+                    id: date_style.clone(),
+                    properties: StyleProperties {
+                        number: Some(NumberFormat::Date),
+                        ..StyleProperties::default()
+                    },
+                    origin: None,
+                },
+                Style {
+                    id: datetime_style.clone(),
+                    properties: StyleProperties {
+                        number: Some(NumberFormat::DateTime),
+                        ..StyleProperties::default()
+                    },
+                    origin: None,
+                },
+            ],
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![vec![
+                                Cell::new(Value::Number(60.0)),
+                                Cell::new(Value::Number(60.5)),
+                            ]],
+                        )
+                        .unwrap(),
+                    ),
+                    SheetItem::Apply(Apply {
+                        target: ApplyTarget::Range(Range::single(Coordinate::parse("A1").unwrap())),
+                        styles: vec![date_style],
+                        origin: None,
+                    }),
+                    SheetItem::Apply(Apply {
+                        target: ApplyTarget::Range(Range::single(Coordinate::parse("B1").unwrap())),
+                        styles: vec![datetime_style],
+                        origin: None,
+                    }),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let exported_sheet = package_text(&exported.value, "xl/worksheets/sheet1.xml");
+        assert!(exported_sheet.contains("<c r=\"A1\" s=\"1\"><v>60</v></c>"));
+        assert!(exported_sheet.contains("<c r=\"B1\" s=\"2\"><v>60.5</v></c>"));
+        let exported_styles = package_text(&exported.value, "xl/styles.xml");
+        assert!(exported_styles.contains("<xf numFmtId=\"14\""));
+        assert!(exported_styles.contains("<xf numFmtId=\"22\""));
+        let imported = import_xlsx(&exported.value, ConversionLimits::default()).unwrap();
+        assert_eq!(
+            imported.value.sheets[0]
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    SheetItem::Block(block) if block.anchor == Coordinate::parse("A1").unwrap() => {
+                        Some(&block.cells[0][0].value)
+                    }
+                    _ => None,
+                }),
+            Some(&Value::Number(60.0))
+        );
+        assert_eq!(
+            imported.value.sheets[0]
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    SheetItem::Block(block) if block.anchor == Coordinate::parse("B1").unwrap() => {
+                        Some(&block.cells[0][0].value)
+                    }
+                    _ => None,
+                }),
+            Some(&Value::Number(60.5))
+        );
+        let imported_date_style = imported
+            .value
+            .styles
+            .iter()
+            .find(|style| style.properties.number == Some(NumberFormat::Date))
+            .unwrap()
+            .id
+            .clone();
+        let imported_datetime_style = imported
+            .value
+            .styles
+            .iter()
+            .find(|style| style.properties.number == Some(NumberFormat::DateTime))
+            .unwrap()
+            .id
+            .clone();
+        assert!(imported.value.sheets[0].items.iter().any(|item| matches!(
+            item,
+            SheetItem::Apply(Apply {
+                target: ApplyTarget::Range(range),
+                styles,
+                ..
+            }) if *range == Range::single(Coordinate::parse("A1").unwrap())
+                && styles == std::slice::from_ref(&imported_date_style)
+        )));
+        assert!(imported.value.sheets[0].items.iter().any(|item| matches!(
+            item,
+            SheetItem::Apply(Apply {
+                target: ApplyTarget::Range(range),
+                styles,
+                ..
+            }) if *range == Range::single(Coordinate::parse("B1").unwrap())
+                && styles == std::slice::from_ref(&imported_datetime_style)
+        )));
+        assert_eq!(
+            imported
+                .value
+                .styles
+                .iter()
+                .filter(|style| {
+                    matches!(
+                        style.properties.number,
+                        Some(NumberFormat::Date | NumberFormat::DateTime)
+                    )
+                })
+                .count(),
+            2
+        );
+        let locations = [
+            ConversionLocation::cell(
+                SheetId::parse("data").unwrap(),
+                Coordinate::parse("A1").unwrap(),
+            ),
+            ConversionLocation::cell(
+                SheetId::parse("data").unwrap(),
+                Coordinate::parse("B1").unwrap(),
+            ),
+        ];
+        let outcomes: Vec<_> = imported
+            .report
+            .outcomes()
+            .iter()
+            .filter(|outcome| {
+                outcome.feature == "scalar_cells"
+                    && locations
+                        .iter()
+                        .any(|location| outcome.locations == [location.clone()])
+            })
+            .collect();
+        assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+        assert!(outcomes.iter().all(|outcome| outcome.detail.as_deref() == Some(
+            "1900 date-system serial for Excel's fictitious 1900-02-29 was preserved numerically",
+        )));
+
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        let reexported_sheet = package_text(&reexported.value, "xl/worksheets/sheet1.xml");
+        assert!(reexported_sheet.contains("<c r=\"A1\" s=\"1\"><v>60</v></c>"));
+        assert!(reexported_sheet.contains("<c r=\"B1\" s=\"2\"><v>60.5</v></c>"));
+        let reexported_styles = package_text(&reexported.value, "xl/styles.xml");
+        assert!(reexported_styles.contains("<xf numFmtId=\"14\""));
+        assert!(reexported_styles.contains("<xf numFmtId=\"22\""));
+        let reimported = import_xlsx(&reexported.value, ConversionLimits::default()).unwrap();
+        assert_eq!(
+            reimported.value.sheets[0]
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    SheetItem::Block(block) if block.anchor == Coordinate::parse("A1").unwrap() => {
+                        Some(&block.cells[0][0].value)
+                    }
+                    _ => None,
+                }),
+            Some(&Value::Number(60.0))
+        );
+        assert_eq!(
+            reimported.value.sheets[0]
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    SheetItem::Block(block) if block.anchor == Coordinate::parse("B1").unwrap() => {
+                        Some(&block.cells[0][0].value)
+                    }
+                    _ => None,
+                }),
+            Some(&Value::Number(60.5))
+        );
+    }
+
+    #[test]
+    fn fictitious_1900_date_serial_formula_snapshot_is_preserved_numerically() {
+        let style = StyleProperties {
+            number: Some(NumberFormat::Date),
+            ..StyleProperties::default()
+        };
+        let sheet = SheetId::parse("data").unwrap();
+        let coordinate = Coordinate::parse("A1").unwrap();
+        let location = ConversionLocation::cell(sheet.clone(), coordinate);
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+
+        assert_eq!(
+            cell_value(
+                None,
+                "60",
+                true,
+                "XLOOKUP(1,A1:A1,A1:A1)",
+                true,
+                None,
+                "",
+                &style,
+                &[],
+                &sheet,
+                no_formula_names(),
+                false,
+                coordinate,
+                "xl/worksheets/sheet1.xml",
+                ConversionLimits::default(),
+                &mut report,
+            )
+            .unwrap(),
+            Value::Number(60.0)
+        );
+
+        let report = report.finish();
+        let scalar: Vec<_> = report
+            .outcomes()
+            .iter()
+            .filter(|outcome| {
+                outcome.feature == "scalar_cells" && outcome.locations == [location.clone()]
+            })
+            .collect();
+        assert_eq!(scalar.len(), 1, "{scalar:?}");
+        assert_eq!(
+            scalar[0].detail.as_deref(),
+            Some(
+                "1900 date-system serial for Excel's fictitious 1900-02-29 was preserved numerically",
+            )
+        );
+        assert!(report.outcomes().iter().any(|outcome| {
+            outcome.feature == "portable_formulas"
+                && outcome.formula == Some(FormulaDisposition::Replaced)
+                && outcome.locations == [location.clone()]
+        }));
+    }
+
+    #[test]
+    fn supported_formula_ignores_a_fictitious_1900_date_cache() {
+        let style = StyleProperties {
+            number: Some(NumberFormat::Date),
+            ..StyleProperties::default()
+        };
+        let sheet = SheetId::parse("data").unwrap();
+        let coordinate = Coordinate::parse("A1").unwrap();
+        let location = ConversionLocation::cell(sheet.clone(), coordinate);
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+
+        assert_eq!(
+            cell_value(
+                None,
+                "60",
+                true,
+                "SUM(1,2)",
+                true,
+                None,
+                "",
+                &style,
+                &[],
+                &sheet,
+                no_formula_names(),
+                false,
+                coordinate,
+                "xl/worksheets/sheet1.xml",
+                ConversionLimits::default(),
+                &mut report,
+            )
+            .unwrap(),
+            Value::Formula(FormulaSource::new("=SUM(1,2)").unwrap())
+        );
+
+        let report = report.finish();
+        assert!(report.outcomes().iter().any(|outcome| {
+            outcome.feature == "portable_formulas"
+                && outcome.formula == Some(FormulaDisposition::Translated)
+                && outcome.locations == [location.clone()]
+        }));
+        assert!(!report.outcomes().iter().any(|outcome| {
+            outcome.feature == "scalar_cells" && outcome.locations == [location.clone()]
+        }));
     }
 
     #[test]

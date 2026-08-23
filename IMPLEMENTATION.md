@@ -772,6 +772,18 @@ when that supersedes a body snapshot, the reader retracts the stale
 snapshot/coercion events and records a lossy formula replacement at that cell
 or array range instead.
 
+The 1900-system interval `[60, 61)` is the one calendar-coercion exception:
+Excel assigns it to the fictitious 1900-02-29, which Marksheet must not invent.
+After ordinary style recognition identifies a `date` or `datetime` cell, the
+reader materializes that finite value as `Value::Number` under the imported
+style and records one serial-specific lossy `scalar_cells` outcome at the cell;
+unrelated style-normalization outcomes remain separate. A calculated-column
+`@fill` that later takes ownership of that body cell retracts this stale
+coercion outcome with all other replaced scalar evidence (and any superseded
+formula-cache snapshot). The exporter then writes the retained number under
+that recognized date or datetime style. Serial 59, serial 61 and later, and all
+1904-system serials retain ordinary date/datetime conversion.
+
 A defined name whose target Marksheet cannot express — a whole-column or
 whole-row range, a multi-area target, a reference to an unknown sheet or table,
 or any other non-finite A1 shape — is an omission of that one name, not a

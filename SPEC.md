@@ -1707,6 +1707,20 @@ body to an `@fill`; if doing so supersedes a body-cell snapshot, the importer
 MUST retain lossy `portable_formulas` replacement evidence at that cell
 or array range describing the supersession.
 
+For a finite numeric cell in Excel's 1900 date system whose normalized number
+format is `date` or `datetime`, a serial in `[60, 61)` denotes Excel's
+fictitious 1900-02-29. An importer MUST retain that value as a Number under its
+existing date or datetime style rather than map it to a real Marksheet calendar
+value. While that scalar is retained, it MUST report one serial-specific lossy
+scalar-cell outcome at that cell; style-normalization outcomes remain separate.
+If a later calculated-column `@fill` takes ownership of that body cell, the
+importer retracts its stale scalar outcome with all other replaced body-scalar
+evidence; it also retracts a superseded formula-cache snapshot. A
+corresponding XLSX re-export writes the retained Number under that style,
+preserving the serial's numeric value and Excel display intent. This exception
+does not apply to the 1904 date system or to other finite serials, which use the
+normal date and datetime coercion rules.
+
 An XLSX writer MUST produce deterministic package bytes: fixed ZIP member
 order, fixed timestamps, stable relationship identifiers, stable XML attribute
 ordering, LF XML line endings, and no generator, save-time, random, or host
