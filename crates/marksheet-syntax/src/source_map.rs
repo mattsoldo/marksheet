@@ -2,8 +2,8 @@
 //!
 //! The map is intentionally derived from the CST rather than the lowered
 //! workbook.  That keeps useful locations available when semantic validation
-//! fails, while the keyed lookup APIs only return unambiguous, parseable keys.
-//! A missing location is therefore meaningful: callers must not manufacture a
+//! fails. Sheet and cell keyed lookups only return semantically admitted sheet
+//! scopes, so a missing location is meaningful: callers must not manufacture a
 //! replacement span for a malformed or recovered construct.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +14,7 @@ use crate::cst::{
     AlignedGrid, BareCsv, Cst, CsvBlock, CsvKind, Directive, ExtensionBlock, Line, MarkdownTable,
     Node, Span,
 };
+use crate::tokens::split_tokens;
 use crate::{BARE_CSV_BLOCK_ANCHOR, BARE_CSV_SHEET_ID};
 
 /// A directive's exact outer-language source spelling.
@@ -205,11 +206,11 @@ struct CellKey {
 
 /// Source locations derived directly from a parsed CST.
 ///
-/// Recovered or invalid documents may have only a partial map.  In particular,
-/// a keyed lookup returns `None` for duplicate authored keys, because choosing
-/// one declaration would be a guess.  The ordered location collections still
-/// expose every syntactically recognized occurrence for diagnostics and repair
-/// tooling. For markerless tables, [`Self::aligned_grid`] and
+/// Recovered or invalid documents may have only a partial map. In particular,
+/// sheet and cell keyed lookups exclude a rejected `@sheet` declaration and
+/// its section, while the ordered location collections still expose every
+/// syntactically recognized occurrence for diagnostics and repair tooling. For
+/// markerless tables, [`Self::aligned_grid`] and
 /// [`Self::markdown_table`] identify the implicit payload while
 /// [`Self::cell`] exposes authored header and body cells.
 #[derive(Clone, Debug, Default)]
@@ -328,7 +329,7 @@ impl SourceMap {
             .copied()
     }
 
-    /// Looks up an unambiguous sheet declaration by stable identifier.
+    /// Looks up a semantically admitted sheet declaration by stable identifier.
     #[must_use]
     pub fn sheet(&self, id: &SheetId) -> Option<SheetLocation> {
         self.sheets_by_id.get(id).copied()
@@ -358,7 +359,8 @@ impl SourceMap {
         self.top_level_insertion
     }
 
-    /// Returns a safe sheet-scoped insertion point for an unambiguous sheet.
+    /// Returns a safe sheet-scoped insertion point for a semantically admitted
+    /// sheet.
     #[must_use]
     pub fn sheet_insertion(&self, id: &SheetId) -> Option<ByteSpan> {
         self.sheet(id).and_then(|location| location.insertion)
@@ -370,9 +372,9 @@ struct Builder<'a> {
     cst: &'a Cst,
     map: SourceMap,
     current_sheet: Option<SheetId>,
+    /// Declarations that established a keyed sheet scope.
     sheet_indexes: Vec<(SheetId, usize)>,
     ambiguous_cells: BTreeSet<CellKey>,
-    ambiguous_sheets: BTreeSet<SheetId>,
     ambiguous_names: BTreeSet<NameId>,
     ambiguous_styles: BTreeSet<StyleId>,
     ambiguous_tables: BTreeSet<TableId>,
@@ -387,7 +389,6 @@ impl<'a> Builder<'a> {
             current_sheet: None,
             sheet_indexes: Vec::new(),
             ambiguous_cells: BTreeSet::new(),
-            ambiguous_sheets: BTreeSet::new(),
             ambiguous_names: BTreeSet::new(),
             ambiguous_styles: BTreeSet::new(),
             ambiguous_tables: BTreeSet::new(),
@@ -438,26 +439,22 @@ impl<'a> Builder<'a> {
             insertion: None,
         };
         self.map.sheets.push(location);
+        let sheet_index = self.map.sheets.len() - 1;
 
-        let Some(id_span) = location.id else {
-            self.current_sheet = None;
+        // A recognized declaration ends the previous syntactic section even
+        // when it cannot establish a semantic sheet scope.
+        self.current_sheet = None;
+
+        let Some(id) = self.admitted_sheet_id(directive.arguments) else {
             return;
         };
-        let Some(id) = self
-            .text_byte_span(id_span)
-            .and_then(|value| SheetId::parse(value).ok())
-        else {
-            self.current_sheet = None;
+        if self.map.sheets_by_id.contains_key(&id) {
             return;
-        };
-        insert_unambiguous(
-            &mut self.map.sheets_by_id,
-            &mut self.ambiguous_sheets,
-            id.clone(),
-            location,
-        );
+        }
+
+        self.map.sheets_by_id.insert(id.clone(), location);
         self.current_sheet = Some(id.clone());
-        self.sheet_indexes.push((id, self.map.sheets.len() - 1));
+        self.sheet_indexes.push((id, sheet_index));
         // `index` records the syntactic boundary, not the semantic validity of
         // the declaration.  The next recognized @sheet is always a safe point
         // to insert a sheet-scoped directive before it.
@@ -780,14 +777,10 @@ impl<'a> Builder<'a> {
         for position in 0..self.sheet_indexes.len() {
             let (_, sheet_index) = self.sheet_indexes[position];
             let insertion = self
-                .sheet_indexes
-                .get(position + 1)
-                .and_then(|(_, next_index)| {
-                    self.map
-                        .sheets
-                        .get(*next_index)
-                        .map(|location| ByteSpan::empty(location.directive.line.start))
-                })
+                .map
+                .sheets
+                .get(sheet_index + 1)
+                .map(|location| ByteSpan::empty(location.directive.line.start))
                 .or_else(|| {
                     self.safe_eof()
                         .then(|| ByteSpan::empty(self.source.len() as u64))
@@ -796,12 +789,37 @@ impl<'a> Builder<'a> {
                 location.insertion = insertion;
             }
             let id = self.sheet_indexes[position].0.clone();
-            if !self.ambiguous_sheets.contains(&id) {
-                if let Some(location) = self.map.sheets.get(sheet_index).copied() {
-                    self.map.sheets_by_id.insert(id, location);
-                }
+            if let Some(location) = self.map.sheets.get(sheet_index).copied() {
+                self.map.sheets_by_id.insert(id, location);
             }
         }
+    }
+
+    /// Applies the same admission gate as `Lowerer::lower_sheet` without
+    /// emitting diagnostics. Locations remain available even when this fails.
+    fn admitted_sheet_id(&self, arguments: Span) -> Option<SheetId> {
+        let tokens = split_tokens(self.text(arguments)?).ok()?;
+        let [id, label] = tokens.as_slice() else {
+            return None;
+        };
+        if id.text.starts_with('"') {
+            return None;
+        }
+        let id = SheetId::parse(id.text).ok()?;
+        // `Lowerer::parse_json_string` deliberately rejects trailing ASCII
+        // whitespace inside a token.  A literal space is a token separator,
+        // but a tab remains part of the token and must not make a rejected
+        // declaration establish a keyed scope here.
+        if label
+            .text
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            return None;
+        }
+        serde_json::from_str::<String>(label.text).ok()?;
+        Some(id)
     }
 
     fn safe_eof(&self) -> bool {

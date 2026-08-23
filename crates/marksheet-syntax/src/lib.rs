@@ -1665,21 +1665,65 @@ mod tests {
     }
 
     #[test]
-    fn source_map_omits_ambiguous_and_unterminated_locations_without_guessing() {
-        let source = b"#!marksheet 0.1\n@sheet same \"First\"\n@block A1 csv\nvalue\n@end\n@sheet same \"Second\"\n@block A1 csv\nother\n";
+    fn source_map_keeps_only_lowerer_admitted_sheet_scopes() {
+        let source = b"#!marksheet 0.1\n@sheet same \"First\"\n@block A1 csv\nvalue\n@end\n@sheet bare Bare\n@block B1 csv\nignored\n@end\n@sheet extra \"Extra\" trailing\n@block C1 csv\nignored\n@end\n@sheet tab \"Tab\"\t\n@block D1 csv\nignored\n@end\n@sheet same \"Second\"\n@block E1 csv\nignored\n@end\n@sheet \"quoted\" \"Quoted\"\n@block F1 csv\nignored\n@end\n@sheet Bad \"Invalid\"\n@block G1 csv\nignored\n@end\n@sheet malformed \"Malformed\n@block H1 csv\nignored\n@end\n@sheet final \"Final\"\n@block I1 csv\nfinal\n@end\n";
         let document = parse(source);
+        assert!(document.has_non_formula_errors());
         let map = &document.source_map;
         let sheet = SheetId::parse("same").unwrap();
+        let bare_sheet = SheetId::parse("bare").unwrap();
+        let extra_sheet = SheetId::parse("extra").unwrap();
+        let tab_sheet = SheetId::parse("tab").unwrap();
+        let quoted_sheet = SheetId::parse("quoted").unwrap();
+        let invalid_sheet = SheetId::parse("bad").unwrap();
+        let malformed_sheet = SheetId::parse("malformed").unwrap();
+        let final_sheet = SheetId::parse("final").unwrap();
 
-        // Both declarations and both parsed CSV fields remain inspectable, but
-        // a keyed edit target would be ambiguous and is deliberately absent.
-        assert_eq!(map.sheets().len(), 2);
-        assert!(map.sheet(&sheet).is_none());
-        assert!(map.cell(&sheet, Coordinate::parse("A1").unwrap()).is_none());
-        assert_eq!(map.csv_blocks().len(), 2);
-        assert_eq!(map.csv_blocks()[1].terminator, None);
-        assert_eq!(map.csv_blocks()[1].insertion, None);
-        assert_eq!(map.sheet_insertion(&sheet), None);
+        // The ordered collections preserve every occurrence, but only the
+        // first `same` declaration and the final declaration establish
+        // semantic SourceMap scopes. Each rejected @sheet is a hard boundary,
+        // so its block cannot leak into the preceding accepted scope.
+        assert_eq!(map.sheets().len(), 9);
+        assert_eq!(map.csv_blocks().len(), 9);
+        assert_eq!(
+            span_bytes(source, map.sheet(&sheet).unwrap().label.unwrap()),
+            b"\"First\""
+        );
+        assert!(map.cell(&sheet, Coordinate::parse("A1").unwrap()).is_some());
+        for coordinate in ["B1", "C1", "D1", "E1", "F1", "G1", "H1"] {
+            assert!(
+                map.cell(&sheet, Coordinate::parse(coordinate).unwrap())
+                    .is_none(),
+                "rejected sheet payload {coordinate} must not be mapped to the prior sheet"
+            );
+        }
+        for (rejected_sheet, coordinate) in [
+            (&bare_sheet, "B1"),
+            (&extra_sheet, "C1"),
+            (&tab_sheet, "D1"),
+            (&quoted_sheet, "F1"),
+            (&invalid_sheet, "G1"),
+            (&malformed_sheet, "H1"),
+        ] {
+            assert!(map.sheet(rejected_sheet).is_none());
+            assert!(
+                map.cell(rejected_sheet, Coordinate::parse(coordinate).unwrap())
+                    .is_none(),
+                "rejected sheet {rejected_sheet} must not have keyed cells"
+            );
+        }
+        assert!(
+            map.cell(&final_sheet, Coordinate::parse("I1").unwrap())
+                .is_some()
+        );
+        assert_eq!(
+            map.sheet_insertion(&sheet),
+            Some(ByteSpan::empty(offset(source, b"@sheet bare Bare")))
+        );
+        assert_eq!(
+            map.sheet_insertion(&final_sheet),
+            Some(ByteSpan::empty(source.len() as u64))
+        );
     }
 
     #[test]
