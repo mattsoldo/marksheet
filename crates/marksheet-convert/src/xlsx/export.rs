@@ -849,7 +849,7 @@ fn export_sheet_labels(workbook: &ProjectedWorkbook, report: &mut ConversionRepo
     let mut labels = Vec::new();
     for (index, sheet) in workbook.sheets.iter().enumerate() {
         let mut label = sheet.label.clone();
-        if !valid_sheet_label(&label) || used.contains(&label.to_ascii_lowercase()) {
+        if !valid_sheet_label(&label) || used.contains(&sheet_label_key(&label)) {
             label = sanitized_sheet_label(&sheet.label, index + 1, &used);
             report.approximate(
                 ConversionEvent::new(
@@ -876,7 +876,7 @@ fn export_sheet_labels(workbook: &ProjectedWorkbook, report: &mut ConversionRepo
                 }),
             );
         }
-        used.insert(label.to_ascii_lowercase());
+        used.insert(sheet_label_key(&label));
         labels.push(label);
     }
     labels
@@ -1486,11 +1486,21 @@ fn sanitized_sheet_label(label: &str, ordinal: usize, used: &BTreeSet<String>) -
     }
     for suffix in ordinal.. {
         let candidate = format!("{base}_{suffix}");
-        if candidate.chars().count() <= 31 && !used.contains(&candidate.to_ascii_lowercase()) {
+        if candidate.chars().count() <= 31 && !used.contains(&sheet_label_key(&candidate)) {
             return candidate;
         }
     }
     unreachable!("unbounded suffix space")
+}
+
+/// Returns the worksheet-name key used for XLSX case-insensitive comparisons.
+///
+/// The importer uses Unicode lowercase keys when it resolves worksheet labels
+/// and rejects duplicates. Keep export allocation on that exact key so an
+/// exported package cannot contain a pair of labels that the importer rejects
+/// on its next pass (for example, Ä and ä).
+fn sheet_label_key(label: &str) -> String {
+    label.to_lowercase()
 }
 
 fn valid_defined_name(value: &str) -> bool {
@@ -2658,6 +2668,87 @@ mod tests {
             .expect_err("XML has no spelling for a C0 control other than tab, LF, and CR");
         assert_eq!(failure.error.code, ConvertErrorCode::UnsupportedPackage);
         assert!(failure.error.message.contains("control character"));
+    }
+
+    #[test]
+    fn unicode_case_colliding_sheet_labels_remain_importable_and_calculable() {
+        let source = Workbook {
+            sheets: vec![
+                Sheet {
+                    id: SheetId::parse("upper").unwrap(),
+                    label: "Ä".to_owned(),
+                    items: vec![SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![vec![Cell::new(Value::Number(2.0))]],
+                        )
+                        .unwrap(),
+                    )],
+                    origin: None,
+                },
+                Sheet {
+                    id: SheetId::parse("lower").unwrap(),
+                    label: "ä".to_owned(),
+                    items: vec![SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![vec![Cell::new(Value::Number(3.0))]],
+                        )
+                        .unwrap(),
+                    )],
+                    origin: None,
+                },
+                Sheet {
+                    id: SheetId::parse("summary").unwrap(),
+                    label: "Summary".to_owned(),
+                    items: vec![SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![vec![Cell::new(Value::Formula(
+                                FormulaSource::new("=upper!A1+lower!A1").unwrap(),
+                            ))]],
+                        )
+                        .unwrap(),
+                    )],
+                    origin: None,
+                },
+            ],
+            ..Workbook::default()
+        };
+
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let workbook_xml = package_text(&exported.value, "xl/workbook.xml");
+        assert!(workbook_xml.contains("name=\"Ä\""), "{workbook_xml}");
+        assert!(workbook_xml.contains("name=\"ä_2\""), "{workbook_xml}");
+
+        let imported = crate::import_xlsx(&exported.value, ConversionLimits::default())
+            .expect("Unicode case-colliding labels must export to distinct XLSX labels");
+        assert_eq!(
+            imported
+                .value
+                .sheets
+                .iter()
+                .map(|sheet| sheet.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Ä", "ä_2", "Summary"]
+        );
+
+        let summary = imported
+            .value
+            .sheets
+            .iter()
+            .find(|sheet| sheet.label == "Summary")
+            .expect("summary sheet survives the round trip");
+        let engine = ReferenceCalcEngine;
+        let mut calculation = engine
+            .prepare(&imported.value, CalcLimits::default())
+            .calculation
+            .expect("round-tripped cross-sheet references must prepare");
+        let calculated = engine.calculate(
+            &mut calculation,
+            &CalculationRequest::new(summary.id.clone(), Range::parse("A1").unwrap()),
+        );
+        assert_eq!(calculated.cells[0].value, CalcValue::Number(5.0));
     }
 
     #[test]
