@@ -436,6 +436,83 @@ fn transaction_fixtures_execute_through_the_public_edit_api() {
 }
 
 #[test]
+fn quoted_multiline_crlf_formula_rewrites_remain_focused_and_reversible() {
+    let cases = [
+        (
+            b"#!marksheet 0.1\r\n@name target = old!A1\r\n@sheet old \"Old\"\r\n@block A1 csv\r\n\"=1+\r\nold!A1\"\r\n@end\r\n".as_slice(),
+            EditOperation::RenameSheetId {
+                old: SheetId::parse("old").expect("valid old sheet id"),
+                new: SheetId::parse("new").expect("valid new sheet id"),
+            },
+            b"#!marksheet 0.1\r\n@name target = new!A1\r\n@sheet new \"Old\"\r\n@block A1 csv\r\n\"=1+\r\nnew!A1\"\r\n@end\r\n".as_slice(),
+            vec![(32, 35, b"new".to_vec()), (47, 50, b"new".to_vec()), (79, 82, b"new".to_vec())],
+        ),
+        (
+            b"#!marksheet 0.1\r\n@name old = data!A1\r\n@sheet data \"Data\"\r\n@block A1 csv\r\n\"=IF(old>0, \"\"\xE2\x98\x95 old text\"\",\r\nold)\"\r\n@end\r\n".as_slice(),
+            EditOperation::RenameNameId {
+                old: NameId::parse("old").expect("valid old name id"),
+                new: NameId::parse("new").expect("valid new name id"),
+            },
+            b"#!marksheet 0.1\r\n@name new = data!A1\r\n@sheet data \"Data\"\r\n@block A1 csv\r\n\"=IF(new>0, \"\"\xE2\x98\x95 old text\"\",\r\nnew)\"\r\n@end\r\n".as_slice(),
+            vec![(23, 26, b"new".to_vec()), (78, 81, b"new".to_vec()), (104, 107, b"new".to_vec())],
+        ),
+        (
+            b"#!marksheet 0.1\r\n@sheet data \"Data\"\r\n@block A1 csv\r\n1,\"=1+\r\nA1\"\r\n@end\r\n".as_slice(),
+            EditOperation::MoveBlock {
+                sheet: SheetId::parse("data").expect("valid sheet id"),
+                source: Range::parse("A1:B1").expect("valid source range"),
+                destination: Coordinate::parse("C3").expect("valid destination coordinate"),
+            },
+            b"#!marksheet 0.1\r\n@sheet data \"Data\"\r\n@block C3 csv\r\n1,\"=1+\r\nC3\"\r\n@end\r\n".as_slice(),
+            vec![(44, 46, b"C3".to_vec()), (60, 62, b"C3".to_vec())],
+        ),
+    ];
+
+    for (source, operation, expected, expected_patches) in cases {
+        let result = EditTransaction::single(operation)
+            .execute(source)
+            .expect("valid CRLF transaction commits");
+
+        assert_eq!(result.source, expected);
+        assert_eq!(
+            result
+                .patches
+                .patches()
+                .iter()
+                .map(|patch| (patch.span.start, patch.span.end, patch.replacement.clone()))
+                .collect::<Vec<_>>(),
+            expected_patches,
+            "only the identifier or moved anchor/formula token should be patched"
+        );
+        assert!(
+            result
+                .source
+                .iter()
+                .enumerate()
+                .all(|(index, byte)| *byte != b'\n'
+                    || (index > 0 && result.source[index - 1] == b'\r')),
+            "a focused patch must preserve every CRLF line ending"
+        );
+
+        let reparsed = marksheet_syntax::parse(&result.source);
+        assert!(
+            !reparsed.has_errors(),
+            "the focused result must reparse: {:#?}",
+            reparsed.diagnostics
+        );
+        assert_eq!(
+            result
+                .inverse_transaction
+                .patch_set()
+                .apply(&result.source)
+                .expect("undo patches apply"),
+            source,
+            "undo must restore the exact CRLF source"
+        );
+    }
+}
+
+#[test]
 fn semantic_equivalence_fixture_uses_the_real_semantic_diff() {
     let manifest = manifest();
     let case = manifest

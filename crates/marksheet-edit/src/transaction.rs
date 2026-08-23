@@ -3008,6 +3008,17 @@ fn csv_formula_span(
         if content[raw] == b'"' && content.get(raw + 1) == Some(&b'"') {
             decoded.push(b'"');
             raw += 2;
+        } else if content[raw] == b'\r' {
+            // Keep these decoded boundaries in lockstep with the CSV scanner:
+            // an embedded CRLF (and its malformed lone-CR recovery) is one
+            // decoded LF.  The boundary after that LF must be after both raw
+            // bytes of a CRLF so a formula token following a physical line
+            // break maps to its actual source offset.
+            decoded.push(b'\n');
+            raw += 1;
+            if content.get(raw) == Some(&b'\n') {
+                raw += 1;
+            }
         } else {
             decoded.push(content[raw]);
             raw += 1;
@@ -4464,6 +4475,39 @@ mod tests {
             b"#!marksheet 0.1\n@name tax_rate = data!A2\n@sheet data \"Data\"\n@block A1 csv\nValue,Formula\n1,\"=IF(tax_rate>0, \"\"rate text\"\", tax_rate)\"\n@end\n"
         );
         assert_undo(&result, source);
+    }
+
+    #[test]
+    fn quoted_formula_span_matches_csv_newline_normalization() {
+        let crlf = b"\"=1+\r\nold!A1\"";
+        assert_eq!(
+            csv_formula_span(
+                crlf,
+                ByteSpan {
+                    start: 0,
+                    end: u64::try_from(crlf.len()).unwrap(),
+                },
+                "=1+\nold!A1",
+                ByteSpan { start: 4, end: 7 },
+            ),
+            Some(ByteSpan { start: 6, end: 9 }),
+            "the boundary after a decoded LF must be after both CRLF bytes"
+        );
+
+        let lone_carriage_return = b"\"=1+\rA1\"";
+        assert_eq!(
+            csv_formula_span(
+                lone_carriage_return,
+                ByteSpan {
+                    start: 0,
+                    end: u64::try_from(lone_carriage_return.len()).unwrap(),
+                },
+                "=1+\nA1",
+                ByteSpan { start: 4, end: 6 },
+            ),
+            Some(ByteSpan { start: 5, end: 7 }),
+            "the mapper must retain the scanner's malformed lone-CR recovery"
+        );
     }
 
     #[test]
