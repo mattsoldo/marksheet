@@ -12,8 +12,6 @@
   "main": "./extension.js",
   "activationEvents": [
     "onLanguage:marksheet",
-    "onLanguage:csv",
-    "onLanguage:markdown",
     "onCommand:marksheet.validate",
     "onCommand:marksheet.preview",
     "workspaceContains:**/*.ms"

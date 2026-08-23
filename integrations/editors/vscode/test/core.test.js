@@ -2,7 +2,7 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { canPublishValidation, columnName, createValidationGeneration, isCandidateDocument, parseProtocol, previewGrid, previewHtml, utf8ByteOffsetsToUtf16Offsets, utf8ByteToUtf16Offset } = require("../core");
+const { canPublishValidation, columnName, createValidationGeneration, isAutomaticDocument, isCandidateDocument, parseProtocol, previewGrid, previewHtml, utf8ByteOffsetsToUtf16Offsets, utf8ByteToUtf16Offset } = require("../core");
 
 test("maps multiple UTF-8 diagnostic spans to VS Code UTF-16 offsets", () => {
   const text = "α│😀\\né";
@@ -17,6 +17,9 @@ test("filters documents to Marksheet candidate file names or language mode", () 
   assert.equal(isCandidateDocument({ languageId: "plaintext", fileName: "book.csv" }), true);
   assert.equal(isCandidateDocument({ languageId: "plaintext", fileName: "notes.txt" }), false);
   assert.equal(isCandidateDocument({ languageId: "marksheet", fileName: "book.data" }), true);
+  assert.equal(isAutomaticDocument({ languageId: "csv", fileName: "book.csv" }), false);
+  assert.equal(isAutomaticDocument({ languageId: "markdown", fileName: "book.md" }), false);
+  assert.equal(isAutomaticDocument({ languageId: "marksheet", fileName: "book.csv" }), true);
 });
 
 test("invalidates superseded and closed document validations", () => {

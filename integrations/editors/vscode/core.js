@@ -20,6 +20,10 @@ function isCandidateDocument(document) {
   return document.languageId === "marksheet" || isCandidateFileName(document.fileName);
 }
 
+function isAutomaticDocument(document) {
+  return document.languageId === "marksheet";
+}
+
 function normalizeByteOffset(byteOffset, byteLength) {
   const numericOffset = Number(byteOffset);
   const truncated = Number.isNaN(numericOffset) ? 0 : Math.trunc(numericOffset);
@@ -147,6 +151,7 @@ module.exports = {
   columnName,
   canPublishValidation,
   createValidationGeneration,
+  isAutomaticDocument,
   isCandidateDocument,
   isCandidateFileName,
   parseProtocol,

@@ -8,10 +8,11 @@ const test = require("node:test");
 const extensionDirectory = path.resolve(__dirname, "..");
 const manifest = JSON.parse(fs.readFileSync(path.join(extensionDirectory, "package.json"), "utf8"));
 
-test("activates for CSV and Markdown documents", () => {
+test("activates automatically only for the Marksheet language", () => {
   assert.ok(manifest.activationEvents.includes("onLanguage:marksheet"));
-  assert.ok(manifest.activationEvents.includes("onLanguage:csv"));
-  assert.ok(manifest.activationEvents.includes("onLanguage:markdown"));
+  assert.equal(manifest.activationEvents.includes("onLanguage:csv"), false);
+  assert.equal(manifest.activationEvents.includes("onLanguage:markdown"), false);
+  assert.equal(manifest.activationEvents.includes("onLanguage:plaintext"), false);
 });
 
 test("ships the repository MIT license with the extension", () => {

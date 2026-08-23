@@ -5,7 +5,7 @@ const childProcess = require("node:child_process");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
-const { canPublishValidation, columnName, createValidationGeneration, isCandidateDocument, isCandidateFileName, parseProtocol, previewHtml, utf8ByteOffsetsToUtf16Offsets } = require("./core");
+const { canPublishValidation, columnName, createValidationGeneration, isAutomaticDocument, isCandidateDocument, isCandidateFileName, parseProtocol, previewHtml, utf8ByteOffsetsToUtf16Offsets } = require("./core");
 
 function run(command, args) {
   return new Promise((resolve, reject) => {
@@ -95,7 +95,7 @@ function activate(context) {
   const validationGeneration = createValidationGeneration();
   const documentKey = (document) => document.uri.toString();
   const queueValidation = (document, immediate = false) => {
-    if (!isCandidateDocument(document)) return;
+    if (!isAutomaticDocument(document)) return;
     const key = documentKey(document);
     const generation = validationGeneration.begin(key);
     clearTimeout(timers.get(key));
