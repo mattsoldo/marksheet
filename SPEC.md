@@ -1680,6 +1680,22 @@ choices, rich text, data validation, hidden/grouped dimensions, and other
 advanced formatting. Importers MUST also report any unsupported OOXML part
 instead of assuming it is harmless.
 
+Calculators never rely on XLSX formula caches: a Marksheet formula has no
+authoritative cached result. During XLSX import only, an importer MAY materialize
+an explicitly present formula-cell `<v>` cache as a typed scalar snapshot when
+that ordinary formula body cannot be parsed or is outside `portable-a1@1`.
+The snapshot uses the normal XLSX scalar and date/format coercion rules, and
+the importer MUST report that formula location as a lossy `portable_formulas`
+replacement. An explicitly present empty `<v></v>` still authorizes a snapshot
+and is typed by those normal scalar rules (an untyped numeric cache is Blank);
+an absent `<v>` does not authorize a snapshot and retains the importer's
+ordinary formula-rejection behavior. This XLSX import recovery does not make malformed
+Marksheet formula source valid: authored Marksheet formulas remain subject to
+section 13.2. A portable XLSX table calculated-column declaration MAY lower
+its body to an `@fill`; if doing so supersedes a body-cell snapshot, the
+importer MUST retain lossy `portable_formulas` replacement evidence at that
+cell describing the supersession.
+
 An XLSX writer MUST produce deterministic package bytes: fixed ZIP member
 order, fixed timestamps, stable relationship identifiers, stable XML attribute
 ordering, LF XML line endings, and no generator, save-time, random, or host

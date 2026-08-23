@@ -733,6 +733,20 @@ arbitrary symbol or literal text to a currency code.
 Macros, external links, unsupported formula functions, advanced conditional
 formatting, pivots, and charts must appear in the conversion report.
 
+The calculator never consumes XLSX formula caches. As an import-only recovery,
+the XLSX reader may materialize an explicitly present `<v>` on an ordinary
+formula cell as a typed scalar snapshot only when that formula fails
+portable-a1@1 parsing or profile compatibility. This is lossy: it records a
+`portable_formulas` replaced outcome at the cell, retains normal scalar and
+date/number-format coercion, and distinguishes an empty present `<v></v>`
+(which follows the normal scalar coercion rules) from an absent cache (the
+formula's normal replacement error). It is not a calculator cache or an
+exception to malformed Marksheet formula validation; it produces a scalar in
+the imported IR. A portable table calculated-column may still materialize as an
+`@fill` that owns every body cell; when that supersedes a body snapshot, the
+reader retracts the stale snapshot/coercion events and records a lossy formula
+replacement at that cell instead.
+
 A defined name whose target Marksheet cannot express — a whole-column or
 whole-row range, a multi-area target, a reference to an unknown sheet or table,
 or any other non-finite A1 shape — is an omission of that one name, not a

@@ -616,6 +616,56 @@ fn import_xlsx_inner(
                         &format!("invalid calculated-column formula: {error}"),
                     )
                 })?;
+                let outcome_location = xlsx_location(&part, Some(header));
+                let column_offset = u64::try_from(column_index)
+                    .map_err(|error| invalid(&part, &error.to_string()))?;
+                let body_top = table
+                    .range
+                    .start
+                    .offset(column_offset, 1)
+                    .map_err(|error| invalid(&part, &error.to_string()))?;
+                let body_bottom = Coordinate::new(body_top.column, table.range.end.row)
+                    .map_err(|error| invalid(&part, &error.to_string()))?;
+                let fill_outcome = FillOutcome {
+                    location: outcome_location.clone(),
+                    sheet: sheet_ids[sheet_index].clone(),
+                    body: Range::new(body_top, body_bottom),
+                };
+                let superseded_snapshots: Vec<_> = report
+                    .outcomes()
+                    .iter()
+                    .filter(|outcome| {
+                        outcome.feature == "portable_formulas"
+                            && outcome.formula == Some(FormulaDisposition::Replaced)
+                            && outcome.detail.as_deref().is_some_and(|detail| {
+                                detail.starts_with(
+                                    "unsupported Excel formula was replaced by its explicit cached scalar snapshot",
+                                )
+                            })
+                    })
+                    .flat_map(|outcome| outcome.locations.iter())
+                    .filter(|location| fill_outcome.covers(location))
+                    .cloned()
+                    .collect();
+                // The table's calculated-column declaration owns every body
+                // row that the @fill replaces. Withdraw only the cached
+                // snapshot claim and its scalar coercion: other formula-mode
+                // evidence (such as array or shared-formula flattening) still
+                // describes lossy XLSX input and must survive the fill.
+                for location in superseded_snapshots {
+                    report.retract(ConversionFeature::Formula, |candidate| {
+                        *candidate == location
+                    });
+                    report.retract(ConversionFeature::Cell, |candidate| *candidate == location);
+                    report.approximate(
+                        ConversionEvent::new(
+                            ConversionFeature::Formula,
+                            "unsupported worksheet body formula result was superseded by the table calculated-column @fill",
+                        )
+                        .formula(FormulaDisposition::Replaced)
+                        .at(location),
+                    );
+                }
                 for row in cells.iter_mut().skip(1) {
                     row[column_index] = Cell::new(Value::Blank);
                 }
@@ -627,24 +677,7 @@ fn import_xlsx_inner(
                     formula,
                     origin: None,
                 });
-                let outcome_location = xlsx_location(&part, Some(header));
-                let column_offset = u64::try_from(column_index)
-                    .map_err(|error| invalid(&part, &error.to_string()))?;
-                let body_top = table
-                    .range
-                    .start
-                    .offset(column_offset, 1)
-                    .map_err(|error| invalid(&part, &error.to_string()))?;
-                let body_bottom = Coordinate::new(body_top.column, table.range.end.row)
-                    .map_err(|error| invalid(&part, &error.to_string()))?;
-                fill_outcomes.insert(
-                    (table_id.clone(), header.clone()),
-                    FillOutcome {
-                        location: outcome_location.clone(),
-                        sheet: sheet_ids[sheet_index].clone(),
-                        body: Range::new(body_top, body_bottom),
-                    },
-                );
+                fill_outcomes.insert((table_id.clone(), header.clone()), fill_outcome);
                 report.exact_event(
                     ConversionEvent::new(
                         ConversionFeature::Formula,
@@ -2218,17 +2251,27 @@ fn parse_worksheet(
         &mut worksheet.omitted_features,
     );
     let mut cell: Option<CellBuilder> = None;
+    // Counts open elements below the current `<c>`. Only a direct `<v>` child
+    // is a cell value cache; a value-looking element nested in unsupported
+    // markup must not turn an absent cache into a formula snapshot.
+    let mut cell_content_depth = 0_usize;
     let mut shared_formula_cells = Vec::<CellBuilder>::new();
     loop {
         match reader.read_event() {
             Ok(Event::Start(element)) => {
+                let qualified_name = element.name();
+                let name = local_name(qualified_name.as_ref());
+                if cell.is_some() && name != b"c" {
+                    cell_content_depth += 1;
+                }
+                let direct_cell_child = cell.is_some() && cell_content_depth == 1;
                 record_unsupported_worksheet_element(
                     &reader,
                     &element,
                     part,
                     &mut worksheet.omitted_features,
                 )?;
-                match local_name(element.name().as_ref()) {
+                match name {
                     b"c" => {
                         let coordinate =
                             Coordinate::parse(&required_attribute(&reader, &element, b"r", part)?)
@@ -2241,8 +2284,9 @@ fn parse_worksheet(
                                 .unwrap_or(0),
                             ..CellBuilder::default()
                         });
+                        cell_content_depth = 0;
                     }
-                    b"v" => {
+                    b"v" if direct_cell_child => {
                         if let Some(cell) = &mut cell {
                             cell.has_value = true;
                             cell.text_state = CellTextState::Value;
@@ -2336,6 +2380,7 @@ fn parse_worksheet(
                 }
             }
             Ok(Event::Empty(element)) => {
+                let direct_cell_child = cell.is_some() && cell_content_depth == 0;
                 record_unsupported_worksheet_element(
                     &reader,
                     &element,
@@ -2360,7 +2405,7 @@ fn parse_worksheet(
                             context.limits,
                         )?;
                     }
-                    b"v" => {
+                    b"v" if direct_cell_child => {
                         if let Some(cell) = &mut cell {
                             cell.has_value = true;
                         }
@@ -2483,99 +2528,111 @@ fn parse_worksheet(
                     }
                 }
             }
-            Ok(Event::End(element)) => match local_name(element.name().as_ref()) {
-                b"v" | b"f" | b"t" => {
-                    if let Some(cell) = &mut cell {
-                        cell.text_state = CellTextState::None;
-                    }
-                }
-                b"c" => {
-                    let builder = cell
-                        .take()
-                        .ok_or_else(|| invalid(part, "cell closes without opening"))?;
-                    let coordinate = builder.coordinate.expect("cell builder has coordinate");
-                    if builder.style >= context.styles.len() {
-                        return Err(invalid(part, "cell style index is out of bounds"));
-                    }
-                    if builder.has_formula {
-                        worksheet.formula_count = worksheet
-                            .formula_count
-                            .checked_add(1)
-                            .ok_or_else(|| resource(part, "worksheet formula count overflow"))?;
-                        if worksheet.formula_count > context.limits.max_formulas {
-                            return Err(resource(
-                                part,
-                                "worksheet formula count exceeds the configured limit",
-                            ));
+            Ok(Event::End(element)) => {
+                let qualified_name = element.name();
+                let name = local_name(qualified_name.as_ref());
+                match name {
+                    b"v" | b"f" | b"t" => {
+                        if let Some(cell) = &mut cell {
+                            cell.text_state = CellTextState::None;
                         }
                     }
-                    let style_only = !builder.has_value
-                        && !builder.has_formula
-                        && matches!(builder.kind.as_deref(), None | Some("n"));
-                    // Shared-formula cells are deferred so followers can see
-                    // a master written later in the XML. Charge that bounded
-                    // staging area alongside already-materialized records;
-                    // otherwise a low `max_cells` limit would only fail after
-                    // retaining an unbounded number of builders.
-                    if !style_only || builder.style != 0 || context.default_format_is_significant {
-                        check_worksheet_record_capacity(
-                            &worksheet,
-                            shared_formula_cells.len(),
-                            part,
-                            context.limits,
-                        )?;
+                    b"c" => {
+                        let builder = cell
+                            .take()
+                            .ok_or_else(|| invalid(part, "cell closes without opening"))?;
+                        let coordinate = builder.coordinate.expect("cell builder has coordinate");
+                        if builder.style >= context.styles.len() {
+                            return Err(invalid(part, "cell style index is out of bounds"));
+                        }
+                        if builder.has_formula {
+                            worksheet.formula_count =
+                                worksheet.formula_count.checked_add(1).ok_or_else(|| {
+                                    resource(part, "worksheet formula count overflow")
+                                })?;
+                            if worksheet.formula_count > context.limits.max_formulas {
+                                return Err(resource(
+                                    part,
+                                    "worksheet formula count exceeds the configured limit",
+                                ));
+                            }
+                        }
+                        let style_only = !builder.has_value
+                            && !builder.has_formula
+                            && matches!(builder.kind.as_deref(), None | Some("n"));
+                        // Shared-formula cells are deferred so followers can see
+                        // a master written later in the XML. Charge that bounded
+                        // staging area alongside already-materialized records;
+                        // otherwise a low `max_cells` limit would only fail after
+                        // retaining an unbounded number of builders.
+                        if !style_only
+                            || builder.style != 0
+                            || context.default_format_is_significant
+                        {
+                            check_worksheet_record_capacity(
+                                &worksheet,
+                                shared_formula_cells.len(),
+                                part,
+                                context.limits,
+                            )?;
+                        }
+                        if style_only {
+                            insert_style_only(
+                                &mut worksheet,
+                                coordinate,
+                                builder.style,
+                                context.styles,
+                                context.default_format_is_significant,
+                                part,
+                                context.limits,
+                            )?;
+                        } else if builder.formula_kind.as_deref() == Some("shared") {
+                            // OOXML permits a shared-formula follower to appear
+                            // before its master. Keep the complete cell record
+                            // until the part has been read, rather than treating
+                            // an empty follower body as a permanently missing
+                            // formula and collapsing it to Excel's cached value.
+                            shared_formula_cells.push(builder);
+                        } else {
+                            let value = cell_value(
+                                builder.kind.as_deref(),
+                                &builder.value,
+                                builder.has_value,
+                                &builder.formula,
+                                builder.has_formula,
+                                builder.formula_kind.as_deref(),
+                                &builder.inline_text,
+                                context
+                                    .styles
+                                    .get(builder.style)
+                                    .unwrap_or(&StyleProperties::default()),
+                                context.shared_strings,
+                                context.sheet_id,
+                                context.formula_names,
+                                context.date_1904,
+                                coordinate,
+                                part,
+                                context.limits,
+                                report,
+                            )?;
+                            insert_cell(
+                                &mut worksheet,
+                                coordinate,
+                                value,
+                                builder.style,
+                                context.styles,
+                                part,
+                                context.limits,
+                            )?;
+                        }
+                        cell_content_depth = 0;
                     }
-                    if style_only {
-                        insert_style_only(
-                            &mut worksheet,
-                            coordinate,
-                            builder.style,
-                            context.styles,
-                            context.default_format_is_significant,
-                            part,
-                            context.limits,
-                        )?;
-                    } else if builder.formula_kind.as_deref() == Some("shared") {
-                        // OOXML permits a shared-formula follower to appear
-                        // before its master. Keep the complete cell record
-                        // until the part has been read, rather than treating
-                        // an empty follower body as a permanently missing
-                        // formula and collapsing it to Excel's cached value.
-                        shared_formula_cells.push(builder);
-                    } else {
-                        let value = cell_value(
-                            builder.kind.as_deref(),
-                            &builder.value,
-                            &builder.formula,
-                            builder.has_formula,
-                            builder.formula_kind.as_deref(),
-                            &builder.inline_text,
-                            context
-                                .styles
-                                .get(builder.style)
-                                .unwrap_or(&StyleProperties::default()),
-                            context.shared_strings,
-                            context.sheet_id,
-                            context.formula_names,
-                            context.date_1904,
-                            coordinate,
-                            part,
-                            context.limits,
-                            report,
-                        )?;
-                        insert_cell(
-                            &mut worksheet,
-                            coordinate,
-                            value,
-                            builder.style,
-                            context.styles,
-                            part,
-                            context.limits,
-                        )?;
-                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+                if name != b"c" && cell.is_some() && cell_content_depth > 0 {
+                    cell_content_depth -= 1;
+                }
+            }
             Ok(Event::Eof) => break,
             Ok(_) => {}
             Err(error) => return Err(invalid(part, &format!("malformed worksheet XML: {error}"))),
@@ -2683,6 +2740,10 @@ fn resolve_shared_formulas(
         let value = cell_value(
             builder.kind.as_deref(),
             &builder.value,
+            // Shared formulas have a separate cached-follower policy below.
+            // Do not promote a rejected group master into an ordinary scalar:
+            // doing so would make an unavailable group appear to have a source.
+            false,
             &builder.formula,
             true,
             if builder.shared_formula_index.is_some() {
@@ -2880,6 +2941,7 @@ fn shared_formula_cached_value(
     cell_value(
         builder.kind.as_deref(),
         &builder.value,
+        builder.has_value,
         "",
         false,
         None,
@@ -2924,6 +2986,7 @@ fn check_worksheet_record_capacity(
 fn cell_value(
     kind: Option<&str>,
     raw: &str,
+    has_value: bool,
     formula: &str,
     has_formula: bool,
     formula_kind: Option<&str>,
@@ -2965,6 +3028,39 @@ fn cell_value(
                 || "formula is outside portable-a1@1 syntax".to_owned(),
                 ToString::to_string,
             );
+            if has_value && matches!(formula_kind, None | Some("normal")) {
+                report.approximate(
+                    ConversionEvent::new(
+                        ConversionFeature::Formula,
+                        format!(
+                            "unsupported Excel formula was replaced by its explicit cached scalar snapshot ({reason})"
+                        ),
+                    )
+                    .formula(FormulaDisposition::Replaced)
+                    .at(ConversionLocation::cell(sheet.clone(), coordinate)),
+                );
+                // Cached XLSX formula results are never calculator inputs. This
+                // import-only, explicitly lossy snapshot is materialized only
+                // when the original formula cannot enter portable-a1@1.
+                return cell_value(
+                    kind,
+                    raw,
+                    false,
+                    "",
+                    false,
+                    None,
+                    inline,
+                    style,
+                    shared_strings,
+                    sheet,
+                    formula_names,
+                    date_1904,
+                    coordinate,
+                    part,
+                    limits,
+                    report,
+                );
+            }
             report.approximate(
                 ConversionEvent::new(
                     ConversionFeature::Formula,
@@ -6418,12 +6514,13 @@ mod tests {
     }
 
     #[test]
-    fn syntax_valid_unsupported_functions_are_replaced() {
+    fn unsupported_formulas_without_an_explicit_cache_are_replaced() {
         let mut report =
             ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
         let value = cell_value(
             None,
             "0",
+            false,
             "XLOOKUP(A1,B1:B2,C1:C2)",
             true,
             None,
@@ -6450,6 +6547,7 @@ mod tests {
             cell_value(
                 None,
                 "0",
+                false,
                 "SUM(A1,XFE1)",
                 true,
                 None,
@@ -6475,6 +6573,7 @@ mod tests {
         let value = cell_value(
             None,
             "0",
+            false,
             "IF(TRUE,1)",
             true,
             None,
@@ -6500,6 +6599,243 @@ mod tests {
     }
 
     #[test]
+    fn rejected_formulas_materialize_explicit_typed_cached_scalar_snapshots() {
+        let styles = vec![
+            StyleProperties::default(),
+            StyleProperties {
+                number: Some(NumberFormat::Date),
+                ..StyleProperties::default()
+            },
+        ];
+        let sheet_id = SheetId::parse("data").unwrap();
+        let context = WorksheetParseContext {
+            shared_strings: &[],
+            styles: &styles,
+            default_format_is_significant: false,
+            sheet_id: &sheet_id,
+            formula_names: no_formula_names(),
+            date_1904: false,
+            limits: ConversionLimits::default(),
+        };
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        let worksheet = parse_worksheet(
+            br#"<worksheet><sheetData><row r="1"><c r="A1" t="str"><f>XLOOKUP(1,1,1)</f><v>cached text</v></c><c r="B1" t="b"><f>XLOOKUP(1,1,1)</f><v>1</v></c><c r="C1" t="e"><f>XLOOKUP(1,1,1)</f><v>#N/A</v></c><c r="D1" s="1"><f>XLOOKUP(1,1,1)</f><v>2</v></c><c r="E1"><f>XLOOKUP(1,1,1)</f><v></v></c><c r="F1"><f t="normal">SUM(</f><v>73</v></c><c r="G1"><f>XLOOKUP(1,1,1)</f></c><c r="H1"><f>IF(TRUE,1)</f></c></row></sheetData></worksheet>"#,
+            "xl/worksheets/sheet1.xml",
+            &context,
+            &mut report,
+        )
+        .unwrap();
+
+        assert_eq!(
+            worksheet_value(&worksheet, "A1"),
+            &Value::Text("cached text".to_owned())
+        );
+        assert_eq!(worksheet_value(&worksheet, "B1"), &Value::Boolean(true));
+        assert_eq!(
+            worksheet_value(&worksheet, "C1"),
+            &Value::Error(CellError::NotAvailable)
+        );
+        assert_eq!(
+            worksheet_value(&worksheet, "D1"),
+            &excel_serial(2.0, false, false, "xl/worksheets/sheet1.xml").unwrap()
+        );
+        // `<v></v>` is distinct from an absent `<v>` and is an explicit blank
+        // snapshot, while cells G1 and H1 retain their no-cache errors.
+        assert_eq!(worksheet_value(&worksheet, "E1"), &Value::Blank);
+        assert_eq!(worksheet_value(&worksheet, "F1"), &Value::Number(73.0));
+        assert_eq!(
+            worksheet_value(&worksheet, "G1"),
+            &Value::Error(CellError::Name)
+        );
+        assert_eq!(
+            worksheet_value(&worksheet, "H1"),
+            &Value::Error(CellError::Value)
+        );
+
+        let report = report.finish();
+        for coordinate in ["A1", "B1", "C1", "D1", "E1", "F1"] {
+            let location =
+                ConversionLocation::cell(sheet_id.clone(), Coordinate::parse(coordinate).unwrap());
+            let outcomes = formula_outcomes_at(&report, &location);
+            assert_eq!(outcomes.len(), 1, "{coordinate}: {outcomes:?}");
+            assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+            assert!(
+                outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("explicit cached scalar snapshot")),
+                "{coordinate}: {outcomes:?}"
+            );
+        }
+        let no_cache_locations = ["G1", "H1"];
+        for coordinate in no_cache_locations {
+            let location =
+                ConversionLocation::cell(sheet_id.clone(), Coordinate::parse(coordinate).unwrap());
+            let outcomes = formula_outcomes_at(&report, &location);
+            assert_eq!(outcomes.len(), 1, "{coordinate}: {outcomes:?}");
+            assert!(
+                !outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("cached scalar snapshot")),
+                "{coordinate}: {outcomes:?}"
+            );
+        }
+        // Scalar coercion still reports its date reinterpretation exactly once;
+        // snapshot handling must not call the scalar path twice.
+        let date_location = ConversionLocation::cell(sheet_id, Coordinate::parse("D1").unwrap());
+        assert_eq!(
+            report
+                .outcomes()
+                .iter()
+                .filter(|outcome| {
+                    outcome.feature == "scalar_cells"
+                        && outcome.locations == [date_location.clone()]
+                })
+                .count(),
+            1,
+            "{:?}",
+            report.outcomes()
+        );
+    }
+
+    #[test]
+    fn rejected_formula_snapshot_keeps_portable_dependents_calculable() {
+        let source = Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![SheetItem::Block(
+                    Block::new(
+                        Coordinate::parse("A1").unwrap(),
+                        vec![vec![
+                            Cell::new(Value::Formula(FormulaSource::new("=1").unwrap())),
+                            Cell::new(Value::Formula(FormulaSource::new("=A1+1").unwrap())),
+                        ]],
+                    )
+                    .unwrap(),
+                )],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml");
+        let changed = worksheet.replace(
+            "<c r=\"A1\"><f>1</f></c>",
+            "<c r=\"A1\"><f>XLOOKUP(1,1,1)</f><v>41</v></c>",
+        );
+        assert_ne!(changed, worksheet);
+        let bytes = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", &changed)],
+            &[],
+        );
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+        let imported_cells: BTreeMap<_, _> = imported.value.sheets[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SheetItem::Block(block) => Some(block),
+                _ => None,
+            })
+            .flat_map(|block| {
+                block
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .flat_map(move |(row_offset, row)| {
+                        row.iter().enumerate().map(move |(column_offset, cell)| {
+                            (
+                                block
+                                    .anchor
+                                    .offset(column_offset as u64, row_offset as u64)
+                                    .unwrap(),
+                                cell.value.clone(),
+                            )
+                        })
+                    })
+            })
+            .collect();
+        assert_eq!(
+            imported_cells[&Coordinate::parse("A1").unwrap()],
+            Value::Number(41.0)
+        );
+        assert_eq!(
+            imported_cells[&Coordinate::parse("B1").unwrap()],
+            Value::Formula(FormulaSource::new("=A1+1").unwrap())
+        );
+        let master = ConversionLocation::cell(
+            SheetId::parse("data").unwrap(),
+            Coordinate::parse("A1").unwrap(),
+        );
+        let outcomes = formula_outcomes_at(&imported.report, &master);
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+        assert!(
+            outcomes[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("explicit cached scalar snapshot"))
+        );
+
+        let engine = ReferenceCalcEngine;
+        let prepared = engine.prepare(&imported.value, CalcLimits::default());
+        assert!(
+            prepared.diagnostics.is_empty(),
+            "{:?}",
+            prepared.diagnostics
+        );
+        let mut calculation = prepared.calculation.unwrap();
+        let result = engine.calculate(
+            &mut calculation,
+            &CalculationRequest::new(SheetId::parse("data").unwrap(), Range::parse("B1").unwrap()),
+        );
+        assert_eq!(result.cells[0].value, CalcValue::Number(42.0));
+    }
+
+    #[test]
+    fn nested_value_element_does_not_authorize_a_formula_snapshot() {
+        let styles = vec![StyleProperties::default()];
+        let sheet_id = SheetId::parse("data").unwrap();
+        let context = WorksheetParseContext {
+            shared_strings: &[],
+            styles: &styles,
+            default_format_is_significant: false,
+            sheet_id: &sheet_id,
+            formula_names: no_formula_names(),
+            date_1904: false,
+            limits: ConversionLimits::default(),
+        };
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        let worksheet = parse_worksheet(
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f>XLOOKUP(1,1,1)</f><unknown><v>41</v></unknown></c></row></sheetData></worksheet>",
+            "xl/worksheets/sheet1.xml",
+            &context,
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(
+            worksheet_value(&worksheet, "A1"),
+            &Value::Error(CellError::Name)
+        );
+
+        let location = ConversionLocation::cell(sheet_id, Coordinate::parse("A1").unwrap());
+        let report = report.finish();
+        let outcomes = formula_outcomes_at(&report, &location);
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(
+            !outcomes[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("cached scalar snapshot")),
+            "{outcomes:?}"
+        );
+    }
+
+    #[test]
     fn iso_date_cells_preserve_date_only_and_offset_datetime_values() {
         let sheet = SheetId::parse("data").unwrap();
         let coordinate = Coordinate::parse("A1").unwrap();
@@ -6508,6 +6844,7 @@ mod tests {
         let date = cell_value(
             Some("d"),
             "2026-08-17",
+            true,
             "",
             false,
             None,
@@ -6532,6 +6869,7 @@ mod tests {
         let datetime = cell_value(
             Some("d"),
             timestamp,
+            true,
             "",
             false,
             None,
@@ -6844,11 +7182,23 @@ mod tests {
         };
         let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
         let table_xml = package_text(&exported.value, "xl/tables/table1.xml");
-        let changed = table_xml.replace(
+        let changed_table = table_xml.replace(
             "[@Amount]*2",
             "XLOOKUP([@Amount],sales[Amount],sales[Total])",
         );
-        let bytes = rewrite_package(&exported.value, &[("xl/tables/table1.xml", &changed)], &[]);
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml");
+        let changed_worksheet =
+            worksheet.replace("<f>[@Amount]*2</f>", "<f>XLOOKUP(1,1,1)</f><v>4</v>");
+        assert_ne!(changed_table, table_xml);
+        assert_ne!(changed_worksheet, worksheet);
+        let bytes = rewrite_package(
+            &exported.value,
+            &[
+                ("xl/tables/table1.xml", &changed_table),
+                ("xl/worksheets/sheet1.xml", &changed_worksheet),
+            ],
+            &[],
+        );
         let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
         assert!(!imported.report.is_lossless());
         assert!(
@@ -6856,6 +7206,134 @@ mod tests {
                 .items
                 .iter()
                 .any(|item| matches!(item, SheetItem::Fill(_)))
+        );
+        let table = imported.value.sheets[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SheetItem::Table(table) => Some(table),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(table.block.cells[1][1].value, Value::Number(4.0));
+        let body_location = ConversionLocation::cell(
+            SheetId::parse("data").unwrap(),
+            Coordinate::parse("B2").unwrap(),
+        );
+        let outcomes = formula_outcomes_at(&imported.report, &body_location);
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+        assert!(
+            outcomes[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("explicit cached scalar snapshot"))
+        );
+    }
+
+    #[test]
+    fn calculated_column_fill_supersedes_a_body_snapshot_with_truthful_loss_evidence() {
+        let table_id = TableId::parse("sales").unwrap();
+        let source = Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Table(Table {
+                        id: table_id.clone(),
+                        block: Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![
+                                vec![
+                                    Cell::new(Value::Text("Amount".to_owned())),
+                                    Cell::new(Value::Text("Total".to_owned())),
+                                ],
+                                vec![Cell::new(Value::Number(2.0)), Cell::new(Value::Blank)],
+                                vec![Cell::new(Value::Number(3.0)), Cell::new(Value::Blank)],
+                            ],
+                        )
+                        .unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Fill(Fill {
+                        target: FillTarget::TableColumn {
+                            table: table_id,
+                            header: "Total".to_owned(),
+                        },
+                        formula: FormulaSource::new("=[@Amount]*2").unwrap(),
+                        origin: None,
+                    }),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml");
+        let changed_worksheet = worksheet
+            .replacen("<f>[@Amount]*2</f>", "<f>XLOOKUP(1,1,1)</f><v>4</v>", 1)
+            .replacen("<f>[@Amount]*2</f>", "<f t=\"array\">[@Amount]*2</f>", 1);
+        assert_ne!(changed_worksheet, worksheet);
+        let bytes = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", &changed_worksheet)],
+            &[],
+        );
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+
+        let table = imported.value.sheets[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SheetItem::Table(table) => Some(table),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(table.block.cells[1][1].value, Value::Blank);
+        assert_eq!(table.block.cells[2][1].value, Value::Blank);
+        assert!(
+            imported.value.sheets[0]
+                .items
+                .iter()
+                .any(|item| matches!(item, SheetItem::Fill(_)))
+        );
+
+        let body_location = ConversionLocation::cell(
+            SheetId::parse("data").unwrap(),
+            Coordinate::parse("B2").unwrap(),
+        );
+        let outcomes = formula_outcomes_at(&imported.report, &body_location);
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+        assert!(
+            outcomes[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("superseded"))
+        );
+        assert!(
+            !outcomes[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("cached scalar snapshot"))
+        );
+        assert!(!imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "scalar_cells" && outcome.locations == [body_location.clone()]
+        }));
+
+        let array_location = ConversionLocation::cell(
+            SheetId::parse("data").unwrap(),
+            Coordinate::parse("B3").unwrap(),
+        );
+        let outcomes = formula_outcomes_at(&imported.report, &array_location);
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Translated));
+        assert!(
+            outcomes[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("array")),
+            "{outcomes:?}"
         );
     }
 
