@@ -292,6 +292,7 @@ fn export_visual_source(
     options: &ConvertOptions<'_>,
     limits: marksheet_convert::ConversionLimits,
 ) -> marksheet_convert::ConversionResult<Vec<u8>> {
+    let source_document = parse_with_extensions(source);
     let workbook = validated_workbook(source, options.strict)
         .map_err(|error| cli_conversion_failure(source_format, options.target, error, options))?;
     let selection = grid_export_selection(source_format, options, &workbook)
@@ -307,7 +308,113 @@ fn export_visual_source(
     }?;
     validate_visual_export(&conversion.value, options.target)
         .map_err(|error| cli_conversion_failure(source_format, options.target, error, options))?;
+    reject_new_visual_evaluation_outcomes(
+        &source_document,
+        &workbook,
+        &selection,
+        &conversion.value,
+    )
+    .map_err(|error| cli_conversion_failure(source_format, options.target, error, options))?;
     Ok(conversion)
+}
+
+fn reject_new_visual_evaluation_outcomes(
+    source: &CliParsedDocument,
+    workbook: &marksheet_model::Workbook,
+    selection: &marksheet_convert::GridExportSelection,
+    candidate_source: &[u8],
+) -> Result<(), marksheet_convert::ConvertError> {
+    let (source_sheet, source_range) = grid_selection_extent(workbook, selection)?;
+    let source_workbook = source.parsed.workbook.as_ref().ok_or_else(|| {
+        marksheet_convert::ConvertError::invalid_workbook(
+            "visual export source did not retain a semantic workbook",
+        )
+    })?;
+    let candidate = parse_with_extensions(candidate_source);
+    let candidate_workbook = candidate.parsed.workbook.as_ref().ok_or_else(|| {
+        marksheet_convert::ConvertError::invalid_workbook(
+            "visual export candidate did not retain a semantic workbook",
+        )
+    })?;
+    let candidate_anchor = csv_item_anchor(candidate_workbook, "visual export candidate")?;
+
+    let mut unresolved = BTreeMap::<String, usize>::new();
+    let mut cycles = BTreeMap::<Vec<(u64, u64)>, usize>::new();
+    for diagnostic in validate_parsed_formulas(&source.parsed, source_workbook)
+        .into_iter()
+        .filter(|diagnostic| {
+            diagnostic.severity == Severity::Error
+                && is_evaluation_outcome(&diagnostic.code)
+                && diagnostic.context.as_ref().is_some_and(|context| {
+                    context.sheet.as_ref() == Some(&source_sheet)
+                        && context.cell.is_some_and(|cell| source_range.contains(cell))
+                })
+        })
+    {
+        if diagnostic.code.as_str() == marksheet_calc::UNRESOLVED_REFERENCE_DIAGNOSTIC {
+            *unresolved.entry(diagnostic.message).or_default() += 1;
+        } else if let Ok(shape) = normalized_cycle_shape(&diagnostic, source_range.start) {
+            *cycles.entry(shape).or_default() += 1;
+        }
+    }
+
+    for diagnostic in validate_parsed_formulas(&candidate.parsed, candidate_workbook)
+        .into_iter()
+        .filter(|diagnostic| {
+            diagnostic.severity == Severity::Error && is_evaluation_outcome(&diagnostic.code)
+        })
+    {
+        if diagnostic.code.as_str() == marksheet_calc::UNRESOLVED_REFERENCE_DIAGNOSTIC {
+            if !consume_existing_evaluation_outcome(&mut unresolved, &diagnostic.message) {
+                return Err(marksheet_convert::ConvertError::invalid_workbook(format!(
+                    "visual export introduced {}: {}",
+                    diagnostic.code, diagnostic.message
+                )));
+            }
+        } else if !consume_existing_evaluation_outcome(
+            &mut cycles,
+            &normalized_cycle_shape(&diagnostic, candidate_anchor)?,
+        ) {
+            return Err(marksheet_convert::ConvertError::invalid_workbook(format!(
+                "visual export introduced {}: {}",
+                diagnostic.code, diagnostic.message
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn grid_selection_extent(
+    workbook: &marksheet_model::Workbook,
+    selection: &marksheet_convert::GridExportSelection,
+) -> Result<(SheetId, Range), marksheet_convert::ConvertError> {
+    match selection {
+        marksheet_convert::GridExportSelection::Range { sheet, range } => {
+            Ok((sheet.clone(), *range))
+        }
+        marksheet_convert::GridExportSelection::Table { table } => workbook
+            .sheets
+            .iter()
+            .find_map(|sheet| {
+                sheet.items.iter().find_map(|item| {
+                    let marksheet_model::SheetItem::Table(candidate) = item else {
+                        return None;
+                    };
+                    (candidate.id == *table).then_some((sheet, candidate))
+                })
+            })
+            .ok_or_else(invalid_grid_export_selection)
+            .and_then(|(sheet, table)| {
+                table
+                    .block
+                    .footprint()
+                    .and_then(marksheet_model::Footprint::range)
+                    .map(|range| (sheet.id.clone(), range))
+                    .map_err(|error| {
+                        marksheet_convert::ConvertError::invalid_workbook(error.to_string())
+                    })
+            }),
+    }
 }
 
 fn grid_export_selection(

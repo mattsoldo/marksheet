@@ -128,6 +128,49 @@ fn visual_export_rejects_one_column_without_artifact() {
     }
 }
 
+#[test]
+fn visual_export_rejects_a_cycle_created_by_selection_relocation() {
+    let temporary = TempDirectory::new("visual-relocation-cycle");
+    let source = temporary.path().join("cycle.ms");
+    fs::write(
+        &source,
+        "#!marksheet 0.1\n@sheet data \"Data\"\n@block B2 csv\n1,=B1\n@end\n",
+    )
+    .unwrap();
+    let output = temporary.path().join("cycle.aligned.ms");
+    let result = convert(
+        &source,
+        "aligned-grid",
+        &output,
+        &["--sheet", "data", "--range", "B2:C2"],
+    );
+    assert_eq!(result.status.code(), Some(1));
+    let report = report(&result);
+    assert_eq!(report["fidelity"], "unsupported");
+    assert!(
+        report["diagnostics"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("MS2303"))
+    );
+    assert!(!output.exists());
+}
+
+#[test]
+fn visual_export_keeps_an_existing_cycle_in_lenient_mode() {
+    let temporary = TempDirectory::new("visual-existing-cycle");
+    let source = temporary.path().join("cycle.csv");
+    fs::write(&source, "A,=B1\n").unwrap();
+    let output = temporary.path().join("cycle.aligned.ms");
+    let result = convert(&source, "aligned-grid", &output, &[]);
+    assert!(
+        result.status.success(),
+        "stdout: {}; stderr: {}",
+        text(&result.stdout),
+        text(&result.stderr)
+    );
+    assert_eq!(fs::read_to_string(output).unwrap(), "A │ =B1\n");
+}
+
 fn convert(source: &Path, target: &str, output: &Path, options: &[&str]) -> std::process::Output {
     marksheet()
         .args(["convert", "--to", target, "--output"])
