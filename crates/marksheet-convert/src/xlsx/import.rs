@@ -1399,15 +1399,22 @@ fn parse_workbook(
                 });
             }
             Ok(Event::Start(element)) if local_name(element.name().as_ref()) == b"definedName" => {
-                current_name_scope = attribute(&reader, &element, b"localSheetId", part)?
-                    .map(|value| {
-                        value
-                            .parse::<usize>()
-                            .map_err(|_| invalid(part, "definedName localSheetId is invalid"))
-                    })
-                    .transpose()?;
-                current_name = Some(required_attribute(&reader, &element, b"name", part)?);
+                let (name, local_sheet) = parse_defined_name_header(&reader, &element, part)?;
+                current_name_scope = local_sheet;
+                current_name = Some(name);
                 name_text.clear();
+            }
+            // `<definedName name="Foo"/>` declares the same empty target as
+            // `<definedName name="Foo"></definedName>`. Both spellings have to
+            // reach the name importer, which reports the unrepresentable
+            // target, rather than dropping the declaration unreported.
+            Ok(Event::Empty(element)) if local_name(element.name().as_ref()) == b"definedName" => {
+                let (name, local_sheet) = parse_defined_name_header(&reader, &element, part)?;
+                info.names.push(DefinedName {
+                    name,
+                    expression: String::new(),
+                    local_sheet,
+                });
             }
             Ok(Event::Text(text)) if current_name.is_some() => {
                 append_text(&mut name_text, &text, part, limits)?;
@@ -1431,6 +1438,24 @@ fn parse_workbook(
         }
     }
     Ok(info)
+}
+
+/// Reads the identity a `<definedName>` declares. Shared by the paired and
+/// self-closing spellings so both agree on the attribute order they validate.
+fn parse_defined_name_header(
+    reader: &Reader<&[u8]>,
+    element: &quick_xml::events::BytesStart<'_>,
+    part: &str,
+) -> Result<(String, Option<usize>), ConvertError> {
+    let local_sheet = attribute(reader, element, b"localSheetId", part)?
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .map_err(|_| invalid(part, "definedName localSheetId is invalid"))
+        })
+        .transpose()?;
+    let name = required_attribute(reader, element, b"name", part)?;
+    Ok((name, local_sheet))
 }
 
 fn scan_workbook_unsupported(bytes: &[u8], part: &str) -> Result<BTreeSet<String>, ConvertError> {
@@ -1522,6 +1547,12 @@ fn parse_shared_strings(
             Ok(Event::Start(element)) if local_name(element.name().as_ref()) == b"si" => {
                 current = Some(String::new());
             }
+            // `<si/>` is a valid empty shared string. It still occupies an
+            // index, so skipping it would shift every later string onto the
+            // wrong cell.
+            Ok(Event::Empty(element)) if local_name(element.name().as_ref()) == b"si" => {
+                push_shared_string(&mut strings, "", &mut unsupported, part, limits)?;
+            }
             Ok(Event::Start(element)) if local_name(element.name().as_ref()) == b"t" => {
                 inside_text = phonetic_run_depth == 0;
             }
@@ -1568,16 +1599,7 @@ fn parse_shared_strings(
                 let text = current
                     .take()
                     .ok_or_else(|| invalid(part, "shared string closes without opening"))?;
-                if text.contains('\r') {
-                    unsupported.insert("xlsx_text_line_endings".to_owned());
-                }
-                strings.push(normalize_cell_text(&text).into_owned());
-                if strings.len() > limits.max_shared_strings {
-                    return Err(resource(
-                        part,
-                        "shared string count exceeds the configured limit",
-                    ));
-                }
+                push_shared_string(&mut strings, &text, &mut unsupported, part, limits)?;
             }
             Ok(Event::DocType(_)) => {
                 return Err(ConvertError::new(
@@ -1596,6 +1618,28 @@ fn parse_shared_strings(
         }
     }
     Ok((strings, unsupported))
+}
+
+/// Appends one completed shared string, whatever spelling declared it, so the
+/// normalization, line-ending evidence, and count limit apply to every entry.
+fn push_shared_string(
+    strings: &mut Vec<String>,
+    text: &str,
+    unsupported: &mut BTreeSet<String>,
+    part: &str,
+    limits: ConversionLimits,
+) -> Result<(), ConvertError> {
+    if text.contains('\r') {
+        unsupported.insert("xlsx_text_line_endings".to_owned());
+    }
+    strings.push(normalize_cell_text(text).into_owned());
+    if strings.len() > limits.max_shared_strings {
+        return Err(resource(
+            part,
+            "shared string count exceeds the configured limit",
+        ));
+    }
+    Ok(())
 }
 
 fn scan_shared_string_unsupported(
@@ -15317,6 +15361,146 @@ mod tests {
     }
 
     #[test]
+    fn self_closing_shared_string_keeps_later_indexes_aligned() {
+        let source = Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![SheetItem::Block(
+                    Block::new(
+                        Coordinate::parse("A1").unwrap(),
+                        vec![
+                            vec![Cell::new(Value::Text("placeholder".to_owned()))],
+                            vec![Cell::new(Value::Text("Beta".to_owned()))],
+                        ],
+                    )
+                    .unwrap(),
+                )],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml")
+            .replace(
+                "<c r=\"A1\" t=\"inlineStr\"><is><t>placeholder</t></is></c>",
+                "<c r=\"A1\" t=\"s\"><v>0</v></c>",
+            )
+            .replace(
+                "<c r=\"A2\" t=\"inlineStr\"><is><t>Beta</t></is></c>",
+                "<c r=\"A2\" t=\"s\"><v>1</v></c>",
+            );
+        assert!(!worksheet.contains("inlineStr"), "{worksheet}");
+        let relationships = package_text(&exported.value, "xl/_rels/workbook.xml.rels").replace(
+            "</Relationships>",
+            "<Relationship Id=\"rSharedStrings\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>",
+        );
+        let content_types = package_text(&exported.value, "[Content_Types].xml").replace(
+            "</Types>",
+            "<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/></Types>",
+        );
+        // The empty entry composes with a following rich-text `<si>`: the run
+        // is still flattened and still reported, at the index the empty entry
+        // left it on.
+        for (shared_strings, rich) in [
+            (
+                "<sst count=\"2\" uniqueCount=\"2\"><si/><si><t>Beta</t></si></sst>",
+                false,
+            ),
+            (
+                "<sst count=\"2\" uniqueCount=\"2\"><si/><si><r><rPr><b/></rPr><t>Beta</t></r></si></sst>",
+                true,
+            ),
+        ] {
+            let bytes = rewrite_package(
+                &exported.value,
+                &[
+                    ("xl/worksheets/sheet1.xml", &worksheet),
+                    ("xl/_rels/workbook.xml.rels", &relationships),
+                    ("[Content_Types].xml", &content_types),
+                ],
+                &[("xl/sharedStrings.xml", shared_strings)],
+            );
+            let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+
+            // The self-closing spelling must be indistinguishable from the
+            // expanded empty-body form, values and report alike.
+            let expanded_bytes = rewrite_package(
+                &exported.value,
+                &[
+                    ("xl/worksheets/sheet1.xml", &worksheet),
+                    ("xl/_rels/workbook.xml.rels", &relationships),
+                    ("[Content_Types].xml", &content_types),
+                ],
+                &[(
+                    "xl/sharedStrings.xml",
+                    &shared_strings.replace("<si/>", "<si></si>"),
+                )],
+            );
+            let expanded = import_xlsx(&expanded_bytes, ConversionLimits::default()).unwrap();
+            assert_eq!(imported.value, expanded.value, "{shared_strings}");
+            assert_eq!(
+                imported.report.outcomes(),
+                expanded.report.outcomes(),
+                "{shared_strings}"
+            );
+
+            let values: Vec<_> = imported.value.sheets[0]
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    SheetItem::Block(block) => Some(&block.cells),
+                    _ => None,
+                })
+                .flat_map(|rows| rows.iter())
+                .flat_map(|row| row.iter())
+                .map(|cell| cell.value.clone())
+                .collect();
+            assert_eq!(
+                values,
+                vec![Value::Text(String::new()), Value::Text("Beta".to_owned())],
+                "{shared_strings}: {:?}",
+                imported.report.outcomes()
+            );
+            assert_eq!(
+                imported.report.outcomes().iter().any(|outcome| {
+                    outcome.feature == "xlsx_shared_string_rich_text"
+                        && outcome.outcome == crate::FeatureOutcome::Omitted
+                }),
+                rich,
+                "{shared_strings}: {:?}",
+                imported.report.outcomes()
+            );
+        }
+
+        // An empty entry occupies a slot against the shared-string budget the
+        // same way a populated one does.
+        assert_eq!(
+            parse_shared_strings(
+                b"<sst><si/></sst>",
+                "xl/sharedStrings.xml",
+                ConversionLimits {
+                    max_shared_strings: 0,
+                    ..ConversionLimits::default()
+                },
+            )
+            .unwrap_err()
+            .code,
+            ConvertErrorCode::ResourceLimit
+        );
+        assert_eq!(
+            parse_shared_strings(
+                b"<sst><si/></sst>",
+                "xl/sharedStrings.xml",
+                ConversionLimits::default(),
+            )
+            .unwrap()
+            .0,
+            vec![String::new()]
+        );
+    }
+
+    #[test]
     fn consumed_workbook_worksheet_and_table_features_are_lossy() {
         let source = Workbook {
             sheets: vec![Sheet {
@@ -17429,6 +17613,39 @@ mod tests {
             package_text(&exported.value, "xl/workbook.xml").replace("'Data'!$A$1:$A$2", target);
         let bytes = rewrite_package(&exported.value, &[("xl/workbook.xml", &workbook)], &[]);
         import_xlsx(&bytes, ConversionLimits::default())
+    }
+
+    #[test]
+    fn self_closing_defined_name_matches_its_expanded_empty_form() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let workbook = package_text(&exported.value, "xl/workbook.xml");
+        assert!(workbook.contains("<calcPr"), "{workbook}");
+        let import_spelling = |spelling: &str| {
+            let patched = workbook.replace(
+                "<calcPr",
+                &format!("<definedNames>{spelling}</definedNames><calcPr"),
+            );
+            let bytes = rewrite_package(&exported.value, &[("xl/workbook.xml", &patched)], &[]);
+            import_xlsx(&bytes, ConversionLimits::default()).unwrap()
+        };
+        for attributes in ["name=\"Foo\"", "name=\"Foo\" localSheetId=\"0\""] {
+            let expanded = import_spelling(&format!("<definedName {attributes}></definedName>"));
+            let self_closing = import_spelling(&format!("<definedName {attributes}/>"));
+
+            let details = omitted_name_details(&expanded.report);
+            assert_eq!(details.len(), 1, "{:?}", expanded.report.outcomes());
+            assert!(
+                details[0].contains("\"Foo\"")
+                    && details[0].contains("not a supported cell, range, or table column"),
+                "{details:?}"
+            );
+            assert_eq!(self_closing.value, expanded.value, "{attributes}");
+            assert_eq!(
+                self_closing.report.outcomes(),
+                expanded.report.outcomes(),
+                "{attributes}"
+            );
+        }
     }
 
     #[test]
