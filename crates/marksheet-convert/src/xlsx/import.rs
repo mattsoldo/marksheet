@@ -101,6 +101,30 @@ enum CellTextState {
     Inline,
 }
 
+/// The worksheet elements whose position authorizes the streaming parser to
+/// materialize data or topology. Other `SpreadsheetML` content is deliberately
+/// retained as opaque, reportable worksheet content.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WorksheetHierarchyElement {
+    Worksheet,
+    SheetData,
+    Row,
+    Cell,
+    Cols,
+    Col,
+    TableParts,
+    TablePart,
+    MergeCells,
+    MergeCell,
+    Value,
+    Formula,
+    InlineString,
+    RichTextRun,
+    PhoneticRun,
+    Text,
+    Other,
+}
+
 #[derive(Default)]
 struct CellBuilder {
     coordinate: Option<Coordinate>,
@@ -1380,13 +1404,22 @@ fn parse_shared_strings(
     );
     let mut current: Option<String> = None;
     let mut inside_text = false;
+    // A phonetic run annotates the adjacent visible spelling; it is not part
+    // of the cell value. Keep its nested `<t>` out of the flattened string.
+    let mut phonetic_run_depth = 0_usize;
     loop {
         match reader.read_event() {
             Ok(Event::Start(element)) if local_name(element.name().as_ref()) == b"si" => {
                 current = Some(String::new());
             }
             Ok(Event::Start(element)) if local_name(element.name().as_ref()) == b"t" => {
-                inside_text = true;
+                inside_text = phonetic_run_depth == 0;
+            }
+            Ok(Event::Start(element)) if local_name(element.name().as_ref()) == b"rPh" => {
+                phonetic_run_depth = phonetic_run_depth
+                    .checked_add(1)
+                    .ok_or_else(|| resource(part, "shared-string phonetic nesting overflow"))?;
+                unsupported.insert("xlsx_shared_string_phonetics".to_owned());
             }
             Ok(Event::Start(element) | Event::Empty(element))
                 if matches!(local_name(element.name().as_ref()), b"r" | b"rPr") =>
@@ -1403,6 +1436,11 @@ fn parse_shared_strings(
                     append_text(current, &text, part, limits)?;
                 }
             }
+            Ok(Event::CData(text)) if inside_text => {
+                if let Some(current) = &mut current {
+                    append_cdata(current, &text, part, limits)?;
+                }
+            }
             Ok(Event::GeneralRef(reference)) if inside_text => {
                 if let Some(current) = &mut current {
                     append_reference(current, &reference, part, limits)?;
@@ -1410,6 +1448,11 @@ fn parse_shared_strings(
             }
             Ok(Event::End(element)) if local_name(element.name().as_ref()) == b"t" => {
                 inside_text = false;
+            }
+            Ok(Event::End(element)) if local_name(element.name().as_ref()) == b"rPh" => {
+                phonetic_run_depth = phonetic_run_depth
+                    .checked_sub(1)
+                    .ok_or_else(|| invalid(part, "phonetic run closes without opening"))?;
             }
             Ok(Event::End(element)) if local_name(element.name().as_ref()) == b"si" => {
                 let text = current
@@ -2802,6 +2845,7 @@ fn parse_worksheet(
     let prepared = prepare_consumed_part(bytes, part)?;
     let bytes = prepared.bytes.as_ref();
     validate_consumed_part_namespaces(bytes, part)?;
+    validate_worksheet_hierarchy(bytes, part)?;
     let mut reader = Reader::from_reader(bytes);
     let mut worksheet = WorksheetData::default();
     prepared.record(
@@ -2814,6 +2858,9 @@ fn parse_worksheet(
     // is a cell value cache; a value-looking element nested in unsupported
     // markup must not turn an absent cache into a formula snapshot.
     let mut cell_content_depth = 0_usize;
+    // OOXML `<rPh>` runs annotate an inline string's visible spelling. Their
+    // nested text is phonetic metadata, not a second cell-text fragment.
+    let mut inline_phonetic_depth = 0_usize;
     let mut shared_formula_cells = Vec::<CellBuilder>::new();
     let mut xml_depth = 0_usize;
     let mut merge_cells = None;
@@ -2849,6 +2896,7 @@ fn parse_worksheet(
                             ..CellBuilder::default()
                         });
                         cell_content_depth = 0;
+                        inline_phonetic_depth = 0;
                     }
                     b"v" if direct_cell_child => {
                         if let Some(cell) = &mut cell {
@@ -2887,7 +2935,13 @@ fn parse_worksheet(
                             cell.text_state = CellTextState::Formula;
                         }
                     }
-                    b"t" => {
+                    b"rPh" => {
+                        inline_phonetic_depth =
+                            inline_phonetic_depth.checked_add(1).ok_or_else(|| {
+                                resource(part, "inline-string phonetic nesting overflow")
+                            })?;
+                    }
+                    b"t" if inline_phonetic_depth == 0 => {
                         if let Some(cell) = &mut cell {
                             cell.text_state = CellTextState::Inline;
                         }
@@ -3147,6 +3201,22 @@ fn parse_worksheet(
                     }
                 }
             }
+            Ok(Event::CData(text)) => {
+                if let Some(cell) = &mut cell {
+                    match cell.text_state {
+                        CellTextState::None => {}
+                        CellTextState::Value => {
+                            append_cdata(&mut cell.value, &text, part, context.limits)?;
+                        }
+                        CellTextState::Formula => {
+                            append_cdata(&mut cell.formula, &text, part, context.limits)?;
+                        }
+                        CellTextState::Inline => {
+                            append_cdata(&mut cell.inline_text, &text, part, context.limits)?;
+                        }
+                    }
+                }
+            }
             Ok(Event::GeneralRef(reference)) => {
                 if let Some(cell) = &mut cell {
                     match cell.text_state {
@@ -3180,6 +3250,12 @@ fn parse_worksheet(
                             return Err(invalid(part, "mergeCells nesting is invalid"));
                         }
                         finish_merge_cells(state, part)?;
+                    }
+                    b"rPh" => {
+                        inline_phonetic_depth =
+                            inline_phonetic_depth.checked_sub(1).ok_or_else(|| {
+                                invalid(part, "inline phonetic run closes without opening")
+                            })?;
                     }
                     b"v" | b"f" | b"t" => {
                         if let Some(cell) = &mut cell {
@@ -3391,6 +3467,7 @@ fn parse_worksheet(
                             )?;
                         }
                         cell_content_depth = 0;
+                        inline_phonetic_depth = 0;
                     }
                     _ => {}
                 }
@@ -3414,6 +3491,217 @@ fn parse_worksheet(
     }
     resolve_shared_formulas(&mut worksheet, &shared_formula_cells, context, part, report)?;
     Ok(worksheet)
+}
+
+/// Rejects worksheet XML whose semantic elements have been moved out of their
+/// `SpreadsheetML` parents. The streaming importer below intentionally matches
+/// local names so it can support both strict and transitional OOXML. Without
+/// this pass, a `row`, `c`, `col`, or `tablePart` hidden beneath unrelated
+/// markup could be mistaken for the real worksheet content.
+fn validate_worksheet_hierarchy(bytes: &[u8], part: &str) -> Result<(), ConvertError> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut open = Vec::new();
+    let mut saw_root = false;
+    let mut closed_root = false;
+    let mut saw_sheet_data = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) => {
+                let node = worksheet_hierarchy_element(local_name(element.name().as_ref()));
+                admit_worksheet_hierarchy_element(
+                    node,
+                    open.last().copied(),
+                    &mut saw_root,
+                    closed_root,
+                    &mut saw_sheet_data,
+                    part,
+                )?;
+                open.try_reserve(1)
+                    .map_err(|_| resource(part, "worksheet XML hierarchy exceeds memory"))?;
+                open.push(node);
+            }
+            Ok(Event::Empty(element)) => {
+                let node = worksheet_hierarchy_element(local_name(element.name().as_ref()));
+                admit_worksheet_hierarchy_element(
+                    node,
+                    open.last().copied(),
+                    &mut saw_root,
+                    closed_root,
+                    &mut saw_sheet_data,
+                    part,
+                )?;
+                if node == WorksheetHierarchyElement::Worksheet {
+                    closed_root = true;
+                }
+            }
+            Ok(Event::End(element)) => {
+                let node = worksheet_hierarchy_element(local_name(element.name().as_ref()));
+                let opened = open.pop().ok_or_else(|| {
+                    invalid(part, "worksheet closes an element that was not open")
+                })?;
+                if opened != node
+                    && (opened != WorksheetHierarchyElement::Other
+                        || node != WorksheetHierarchyElement::Other)
+                {
+                    return Err(invalid(part, "worksheet XML closes a mismatched element"));
+                }
+                if opened == WorksheetHierarchyElement::Worksheet {
+                    closed_root = true;
+                }
+            }
+            Ok(Event::Text(text)) => {
+                let text_bytes: &[u8] = text.as_ref();
+                if open.is_empty() && contains_non_whitespace(text_bytes) {
+                    return Err(invalid(part, "worksheet has text outside its root element"));
+                }
+            }
+            Ok(Event::CData(_)) => {
+                // XML permits whitespace character data around a document
+                // element, but not a CDATA section in the prolog or epilog.
+                if open.is_empty() {
+                    return Err(invalid(part, "worksheet has text outside its root element"));
+                }
+            }
+            Ok(Event::GeneralRef(_)) if open.is_empty() => {
+                return Err(invalid(part, "worksheet has text outside its root element"));
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => {
+                return Err(invalid(
+                    part,
+                    &format!("malformed worksheet XML during hierarchy validation: {error}"),
+                ));
+            }
+        }
+    }
+
+    if !open.is_empty() {
+        return Err(invalid(
+            part,
+            "worksheet ended before its root element closed",
+        ));
+    }
+    if !saw_root || !closed_root {
+        return Err(invalid(
+            part,
+            "worksheet is missing its worksheet root element",
+        ));
+    }
+    if !saw_sheet_data {
+        return Err(invalid(
+            part,
+            "worksheet must contain exactly one direct sheetData child",
+        ));
+    }
+    Ok(())
+}
+
+fn contains_non_whitespace(bytes: &[u8]) -> bool {
+    bytes.iter().any(|byte| !byte.is_ascii_whitespace())
+}
+
+fn worksheet_hierarchy_element(name: &[u8]) -> WorksheetHierarchyElement {
+    match name {
+        b"worksheet" => WorksheetHierarchyElement::Worksheet,
+        b"sheetData" => WorksheetHierarchyElement::SheetData,
+        b"row" => WorksheetHierarchyElement::Row,
+        b"c" => WorksheetHierarchyElement::Cell,
+        b"cols" => WorksheetHierarchyElement::Cols,
+        b"col" => WorksheetHierarchyElement::Col,
+        b"tableParts" => WorksheetHierarchyElement::TableParts,
+        b"tablePart" => WorksheetHierarchyElement::TablePart,
+        b"mergeCells" => WorksheetHierarchyElement::MergeCells,
+        b"mergeCell" => WorksheetHierarchyElement::MergeCell,
+        b"v" => WorksheetHierarchyElement::Value,
+        b"f" => WorksheetHierarchyElement::Formula,
+        b"is" => WorksheetHierarchyElement::InlineString,
+        b"r" => WorksheetHierarchyElement::RichTextRun,
+        b"rPh" => WorksheetHierarchyElement::PhoneticRun,
+        b"t" => WorksheetHierarchyElement::Text,
+        _ => WorksheetHierarchyElement::Other,
+    }
+}
+
+fn admit_worksheet_hierarchy_element(
+    node: WorksheetHierarchyElement,
+    parent: Option<WorksheetHierarchyElement>,
+    saw_root: &mut bool,
+    closed_root: bool,
+    saw_sheet_data: &mut bool,
+    part: &str,
+) -> Result<(), ConvertError> {
+    if !*saw_root {
+        if node != WorksheetHierarchyElement::Worksheet || parent.is_some() {
+            return Err(invalid(
+                part,
+                "worksheet is missing its worksheet root element",
+            ));
+        }
+        *saw_root = true;
+        return Ok(());
+    }
+    if closed_root || parent.is_none() {
+        return Err(invalid(part, "worksheet has more than one root element"));
+    }
+    if node == WorksheetHierarchyElement::Worksheet {
+        return Err(invalid(part, "worksheet root element cannot be nested"));
+    }
+
+    let required_parent = match node {
+        WorksheetHierarchyElement::SheetData
+        | WorksheetHierarchyElement::Cols
+        | WorksheetHierarchyElement::TableParts
+        | WorksheetHierarchyElement::MergeCells => Some(WorksheetHierarchyElement::Worksheet),
+        WorksheetHierarchyElement::Row => Some(WorksheetHierarchyElement::SheetData),
+        WorksheetHierarchyElement::Cell => Some(WorksheetHierarchyElement::Row),
+        WorksheetHierarchyElement::Col => Some(WorksheetHierarchyElement::Cols),
+        WorksheetHierarchyElement::TablePart => Some(WorksheetHierarchyElement::TableParts),
+        WorksheetHierarchyElement::MergeCell => Some(WorksheetHierarchyElement::MergeCells),
+        WorksheetHierarchyElement::Value
+        | WorksheetHierarchyElement::Formula
+        | WorksheetHierarchyElement::InlineString => Some(WorksheetHierarchyElement::Cell),
+        WorksheetHierarchyElement::RichTextRun | WorksheetHierarchyElement::PhoneticRun => {
+            Some(WorksheetHierarchyElement::InlineString)
+        }
+        WorksheetHierarchyElement::Text
+        | WorksheetHierarchyElement::Worksheet
+        | WorksheetHierarchyElement::Other => None,
+    };
+    if let Some(required_parent) = required_parent {
+        if parent != Some(required_parent) {
+            return Err(invalid(
+                part,
+                "worksheet semantic element appears below an invalid parent",
+            ));
+        }
+    }
+    if node == WorksheetHierarchyElement::Text
+        && !matches!(
+            parent,
+            Some(
+                WorksheetHierarchyElement::InlineString
+                    | WorksheetHierarchyElement::RichTextRun
+                    | WorksheetHierarchyElement::PhoneticRun
+            )
+        )
+    {
+        return Err(invalid(
+            part,
+            "worksheet text element appears below an invalid parent",
+        ));
+    }
+    if node == WorksheetHierarchyElement::SheetData {
+        if *saw_sheet_data {
+            return Err(invalid(
+                part,
+                "worksheet must contain exactly one direct sheetData child",
+            ));
+        }
+        *saw_sheet_data = true;
+    }
+    Ok(())
 }
 
 fn record_merge_cell(
@@ -6305,6 +6593,8 @@ fn record_unsupported_worksheet_element(
         ],
         b"f" => &[b"t"],
         b"t" => &[b"space"],
+        b"rPh" => &[b"sb", b"eb"],
+        b"phoneticPr" => &[b"fontId", b"type", b"alignment"],
         // `count` is inventory metadata, like `tableParts@count`; the
         // individual merge references below carry the semantic validation.
         b"tableParts" | b"mergeCells" => &[b"count"],
@@ -6353,6 +6643,9 @@ fn record_unsupported_worksheet_element(
         | b"ext" => {}
         b"r" | b"rPr" => {
             output.insert("inline_rich_text".to_owned());
+        }
+        b"rPh" | b"phoneticPr" => {
+            output.insert("inline_phonetics".to_owned());
         }
         _ => {
             output.insert("unknown_worksheet_content".to_owned());
@@ -7166,6 +7459,20 @@ fn append_text(
         .map_err(|error| invalid(part, &format!("invalid text encoding: {error}")))?;
     let decoded = unescape(&decoded)
         .map_err(|error| invalid(part, &format!("invalid XML entity: {error}")))?;
+    append_bounded(output, &decoded, part, limits)
+}
+
+/// Appends a CDATA section, which has ordinary XML character-data semantics
+/// but deliberately bypasses entity unescaping.
+fn append_cdata(
+    output: &mut String,
+    text: &quick_xml::events::BytesCData<'_>,
+    part: &str,
+    limits: ConversionLimits,
+) -> Result<(), ConvertError> {
+    let decoded = text
+        .decode()
+        .map_err(|error| invalid(part, &format!("invalid CDATA encoding: {error}")))?;
     append_bounded(output, &decoded, part, limits)
 }
 
@@ -11051,7 +11358,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_value_element_does_not_authorize_a_formula_snapshot() {
+    fn nested_value_element_is_rejected_before_it_can_authorize_a_formula_snapshot() {
         let styles = vec![StyleProperties::default()];
         let sheet_id = SheetId::parse("data").unwrap();
         let context = WorksheetParseContext {
@@ -11065,29 +11372,302 @@ mod tests {
         };
         let mut report =
             ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
-        let worksheet = parse_worksheet(
+        let error = parse_worksheet(
             b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f>XLOOKUP(1,1,1)</f><unknown><v>41</v></unknown></c></row></sheetData></worksheet>",
             "xl/worksheets/sheet1.xml",
             &context,
             &mut report,
         )
+        .unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::InvalidPackage);
+        assert!(error.message.contains("invalid parent"), "{error:?}");
+    }
+
+    #[test]
+    fn worksheet_hierarchy_requires_direct_semantic_parents() {
+        let valid = b"<worksheet><cols><col min=\"1\" max=\"1\" width=\"12\"/></cols><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\" t=\"inlineStr\"><is><r><t>rich</t></r><rPh sb=\"0\" eb=\"4\"><t>phonetic</t></rPh></is></c></row></sheetData><tableParts><tablePart id=\"rId1\"/></tableParts><mergeCells><mergeCell ref=\"C1:D1\"/></mergeCells><futureFeature/></worksheet>";
+        validate_worksheet_hierarchy(valid, "xl/worksheets/sheet1.xml").unwrap();
+
+        for (name, xml) in [
+            ("missing root", "<sheetData/>"),
+            ("wrong root", "<root><sheetData/></root>"),
+            (
+                "multiple roots",
+                "<worksheet><sheetData/></worksheet><worksheet><sheetData/></worksheet>",
+            ),
+            (
+                "leading character data",
+                "<![CDATA[leading]]><worksheet><sheetData/></worksheet>",
+            ),
+            (
+                "trailing character data",
+                "<worksheet><sheetData/></worksheet><![CDATA[trailing]]>",
+            ),
+            (
+                "leading whitespace CDATA",
+                "<![CDATA[  ]]><worksheet><sheetData/></worksheet>",
+            ),
+            (
+                "trailing whitespace CDATA",
+                "<worksheet><sheetData/></worksheet><![CDATA[  ]]>",
+            ),
+            (
+                "leading character reference",
+                "&#32;<worksheet><sheetData/></worksheet>",
+            ),
+            (
+                "trailing character reference",
+                "<worksheet><sheetData/></worksheet>&#32;",
+            ),
+            (
+                "missing sheetData",
+                "<worksheet><futureFeature/></worksheet>",
+            ),
+            (
+                "duplicate sheetData",
+                "<worksheet><sheetData/><sheetData/></worksheet>",
+            ),
+            (
+                "nested sheetData",
+                "<worksheet><unknown><sheetData/></unknown></worksheet>",
+            ),
+            (
+                "row outside sheetData",
+                "<worksheet><sheetData/><row r=\"1\"/></worksheet>",
+            ),
+            (
+                "cell outside row",
+                "<worksheet><sheetData><c r=\"A1\"/></sheetData></worksheet>",
+            ),
+            (
+                "cell under unknown wrapper",
+                "<worksheet><sheetData><row r=\"1\"><unknown><c r=\"A1\"/></unknown></row></sheetData></worksheet>",
+            ),
+            (
+                "value under unknown wrapper",
+                "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><unknown><v>1</v></unknown></c></row></sheetData></worksheet>",
+            ),
+            (
+                "formula under unknown wrapper",
+                "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><unknown><f>1</f></unknown></c></row></sheetData></worksheet>",
+            ),
+            (
+                "column under unknown wrapper",
+                "<worksheet><cols><unknown><col min=\"1\" max=\"1\"/></unknown></cols><sheetData/></worksheet>",
+            ),
+            (
+                "table part under unknown wrapper",
+                "<worksheet><sheetData/><tableParts><unknown><tablePart id=\"rId1\"/></unknown></tableParts></worksheet>",
+            ),
+            (
+                "merge cell under unknown wrapper",
+                "<worksheet><sheetData/><mergeCells><unknown><mergeCell ref=\"A1:B1\"/></unknown></mergeCells></worksheet>",
+            ),
+        ] {
+            let error = validate_worksheet_hierarchy(xml.as_bytes(), "xl/worksheets/sheet1.xml")
+                .unwrap_err();
+            assert_eq!(
+                error.code,
+                ConvertErrorCode::InvalidPackage,
+                "{name}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn worksheet_hierarchy_is_enforced_for_packaged_xlsx_parts() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let worksheet = |body: &str| {
+            format!(
+                "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">{body}</worksheet>"
+            )
+        };
+
+        for (name, body, expected) in [
+            ("missing sheetData", "<futureFeature/>", "sheetData"),
+            (
+                "duplicate sheetData",
+                "<sheetData/><sheetData/>",
+                "sheetData",
+            ),
+            (
+                "nested sheetData",
+                "<unknown><sheetData/></unknown>",
+                "invalid parent",
+            ),
+            (
+                "row outside sheetData",
+                "<sheetData/><row r=\"1\"/>",
+                "invalid parent",
+            ),
+            (
+                "cell outside row",
+                "<sheetData><c r=\"A1\"/></sheetData>",
+                "invalid parent",
+            ),
+            (
+                "cell beneath unknown wrapper",
+                "<sheetData><row r=\"1\"><unknown><c r=\"A1\"/></unknown></row></sheetData>",
+                "invalid parent",
+            ),
+        ] {
+            let sheet = worksheet(body);
+            let bytes = rewrite_package(
+                &exported.value,
+                &[("xl/worksheets/sheet1.xml", &sheet)],
+                &[],
+            );
+            let error = import_xlsx(&bytes, ConversionLimits::default()).unwrap_err();
+            assert_eq!(
+                error.code,
+                ConvertErrorCode::InvalidPackage,
+                "{name}: {error:?}"
+            );
+            assert!(error.message.contains(expected), "{name}: {error:?}");
+        }
+
+        for empty_sheet_data in ["<sheetData/>", "<sheetData></sheetData>"] {
+            let empty = worksheet(empty_sheet_data);
+            let imported = import_xlsx(
+                &rewrite_package(
+                    &exported.value,
+                    &[("xl/worksheets/sheet1.xml", &empty)],
+                    &[],
+                ),
+                ConversionLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(imported.value.sheets.len(), 1, "{empty_sheet_data}");
+        }
+
+        let unknown_sibling = worksheet("<sheetData/><futureFeature/>");
+        let imported = import_xlsx(
+            &rewrite_package(
+                &exported.value,
+                &[("xl/worksheets/sheet1.xml", &unknown_sibling)],
+                &[],
+            ),
+            ConversionLimits::default(),
+        )
         .unwrap();
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "unknown_worksheet_content"
+                && outcome.outcome == crate::FeatureOutcome::Omitted
+        }));
+
+        let markup_compatibility = concat!(
+            "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" ",
+            "xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" ",
+            "xmlns:x=\"urn:example\" mc:Ignorable=\"x\" ",
+            "mc:ProcessContent=\"x:wrapper\"><x:wrapper><sheetData/></x:wrapper></worksheet>"
+        );
+        let imported = import_xlsx(
+            &rewrite_package(
+                &exported.value,
+                &[("xl/worksheets/sheet1.xml", markup_compatibility)],
+                &[],
+            ),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(imported.value.sheets.len(), 1);
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "unknown_worksheet_content"
+                && outcome.outcome == crate::FeatureOutcome::Omitted
+        }));
+    }
+
+    #[test]
+    fn worksheet_cdata_preserves_scalar_formula_and_inline_text() {
+        let (worksheet, _) = parse_shared_formula_worksheet(
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v><![CDATA[41]]></v></c><c r=\"B1\"><f><![CDATA[1+1]]></f></c><c r=\"C1\" t=\"inlineStr\"><is><t><![CDATA[inline text]]></t></is></c></row></sheetData></worksheet>",
+            ConversionLimits::default(),
+        );
+        assert_eq!(worksheet_value(&worksheet, "A1"), &Value::Number(41.0));
+        assert_eq!(
+            worksheet_value(&worksheet, "B1"),
+            &Value::Formula(FormulaSource::new("=1+1").unwrap())
+        );
+        assert_eq!(
+            worksheet_value(&worksheet, "C1"),
+            &Value::Text("inline text".to_owned())
+        );
+    }
+
+    #[test]
+    fn inline_phonetic_runs_are_omitted_without_changing_visible_text() {
+        let xml = b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>visible</t><r><t> rich</t></r><rPh sb=\"0\" eb=\"7\"><t> phonetic</t></rPh><phoneticPr fontId=\"1\"/></is></c></row></sheetData></worksheet>";
+        let (worksheet, _) = parse_shared_formula_worksheet(xml, ConversionLimits::default());
         assert_eq!(
             worksheet_value(&worksheet, "A1"),
-            &Value::Error(CellError::Name)
+            &Value::Text("visible rich".to_owned())
+        );
+        assert!(worksheet.omitted_features.contains("inline_rich_text"));
+        assert!(worksheet.omitted_features.contains("inline_phonetics"));
+        assert!(
+            !worksheet
+                .omitted_features
+                .contains("unknown_worksheet_content")
         );
 
-        let location = ConversionLocation::cell(sheet_id, Coordinate::parse("A1").unwrap());
-        let report = report.finish();
-        let outcomes = formula_outcomes_at(&report, &location);
-        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-        assert!(
-            !outcomes[0]
-                .detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("cached scalar snapshot")),
-            "{outcomes:?}"
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let worksheet_xml = format!(
+            "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">{}</worksheet>",
+            std::str::from_utf8(xml)
+                .unwrap()
+                .strip_prefix("<worksheet>")
+                .unwrap()
+                .strip_suffix("</worksheet>")
+                .unwrap()
         );
+        let imported = import_xlsx(
+            &rewrite_package(
+                &exported.value,
+                &[("xl/worksheets/sheet1.xml", &worksheet_xml)],
+                &[],
+            ),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "inline_phonetics"
+                && outcome.outcome == crate::FeatureOutcome::Omitted
+        }));
+    }
+
+    #[test]
+    fn corpus_phonetic_annotations_do_not_become_shared_string_text() {
+        let imported = import_xlsx(
+            include_bytes!("../../../../test-corpus/real-world/xlsx/xlnt/15_phonetics.xlsx"),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        let a1 = imported.value.sheets[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SheetItem::Block(block) => Some(block),
+                _ => None,
+            })
+            .flat_map(|block| {
+                block
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .flat_map(move |(row, cells)| {
+                        cells.iter().enumerate().filter_map(move |(column, cell)| {
+                            let coordinate = block.anchor.offset(column as u64, row as u64).ok()?;
+                            (coordinate == Coordinate::parse("A1").unwrap()).then_some(&cell.value)
+                        })
+                    })
+            })
+            .next()
+            .expect("the phonetics corpus must retain A1");
+        assert_eq!(a1, &Value::Text("秀".to_owned()));
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "xlsx_shared_string_phonetics"
+                && outcome.outcome == crate::FeatureOutcome::Omitted
+        }));
     }
 
     #[test]
@@ -11226,7 +11806,7 @@ mod tests {
         let mut report =
             ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
         let worksheet = parse_worksheet(
-            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1:A2\">SUM(1,2)</f><v></v></c><c r=\"B1\"><f t=\"array\" ref=\"B1:B2\">SUM(1,2)</f></c><c r=\"C1\"><f t=\"array\" ref=\"C1::C2\">SUM(1,2)</f><v>8</v></c><c r=\"F1\"><f t=\"array\" ref=\"F1:F2\">SUM(1,2)</f><unknown><v>10</v></unknown></c><c r=\"G1\"><f t=\"array\" ref=\"XFE1:XFE2\">SUM(1,2)</f><v>11</v></c><c r=\"H1\"><unknown><f t=\"array\" ref=\"H1:H2\">SUM(1,2)</f></unknown><v>12</v></c></row><row r=\"2\"><c r=\"A2\"><v>2</v></c><c r=\"B2\"><v>2</v></c><c r=\"E2\"><f t=\"array\" ref=\"E1:E3\">SUM(1,2)</f><v>9</v></c><c r=\"F2\"><v>2</v></c></row></sheetData></worksheet>",
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1:A2\">SUM(1,2)</f><v></v></c><c r=\"B1\"><f t=\"array\" ref=\"B1:B2\">SUM(1,2)</f></c><c r=\"C1\"><f t=\"array\" ref=\"C1::C2\">SUM(1,2)</f><v>8</v></c><c r=\"F1\"><f t=\"array\" ref=\"F1:F2\">SUM(1,2)</f></c><c r=\"G1\"><f t=\"array\" ref=\"XFE1:XFE2\">SUM(1,2)</f><v>11</v></c><c r=\"H1\"><v>12</v></c></row><row r=\"2\"><c r=\"A2\"><v>2</v></c><c r=\"B2\"><v>2</v></c><c r=\"E2\"><f t=\"array\" ref=\"E1:E3\">SUM(1,2)</f><v>9</v></c><c r=\"F2\"><v>2</v></c></row></sheetData></worksheet>",
             "xl/worksheets/sheet1.xml",
             &context,
             &mut report,
@@ -11463,7 +12043,7 @@ mod tests {
         let mut report =
             ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
         let worksheet = parse_worksheet(
-            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"dataTable\" ref=\"A1:B2\" dtr=\"0\" r1=\"C1\"/></c><c r=\"C1\"><f t=\"dataTable\" ref=\"A1:B2\" dtr=\"0\" r1=\"A1\">SUM(A1:A1)</f><v>7</v></c><c r=\"D1\"><f t=\"dataTable\" ref=\"D$$1\" dtr=\"0\" r1=\"A1\"/><v>8</v></c><c r=\"E1\"><f t=\"dataTable\" ref=\"E1:E2\" dtr=\"0\" r1=\"A1\"/><unknown><v>9</v></unknown></c></row></sheetData></worksheet>",
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"dataTable\" ref=\"A1:B2\" dtr=\"0\" r1=\"C1\"/></c><c r=\"C1\"><f t=\"dataTable\" ref=\"A1:B2\" dtr=\"0\" r1=\"A1\">SUM(A1:A1)</f><v>7</v></c><c r=\"D1\"><f t=\"dataTable\" ref=\"D$$1\" dtr=\"0\" r1=\"A1\"/><v>8</v></c><c r=\"E1\"><f t=\"dataTable\" ref=\"E1:E2\" dtr=\"0\" r1=\"A1\"/></c></row></sheetData></worksheet>",
             "xl/worksheets/sheet1.xml",
             &context,
             &mut report,

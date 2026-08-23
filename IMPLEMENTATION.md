@@ -736,6 +736,24 @@ The XLSX converter should initially target:
 - core styles; and
 - row and column geometry.
 
+Worksheet XML is structurally admitted before its streaming semantic pass. A
+part has one outer `worksheet` and one direct `sheetData`; only direct
+`sheetData` rows and direct row cells can materialize the grid. The same parent
+check protects `cols`/`col`, `tableParts`/`tablePart`, merged-cell declarations,
+and cell value/formula children, so a local-name match under unknown markup
+cannot create workbook content. Direct unsupported worksheet siblings remain
+lossy rather than fatal. This admission runs after the bounded OOXML
+markup-compatibility preprocessing, which intentionally unwraps valid
+`mc:ProcessContent` content first.
+
+Inline-string rich-text runs concatenate their visible `<t>` children, but
+`<rPh>` phonetic runs and `phoneticPr` metadata are annotations rather than
+cell text; they are omitted with explicit loss evidence. XML CDATA is ordinary
+character data inside a cell's direct `<v>`, `<f>`, or inline-string `<t>` and
+uses the same bounded decoding path as text. CDATA and entity references
+outside the worksheet document element are rejected during structural
+admission.
+
 SpreadsheetML permits `row/@ht` and `col/@width` to contain any XML Schema
 double, while Marksheet geometry requires a positive finite value. The XLSX
 reader therefore accepts a finite zero (including negative zero) but does not
