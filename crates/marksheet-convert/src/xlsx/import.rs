@@ -3376,13 +3376,7 @@ fn cell_value(
             "1" => Ok(Value::Boolean(true)),
             _ => Err(invalid(part, "Boolean cell value must be 0 or 1")),
         },
-        Some("e") => CellError::parse(raw).map(Value::Error).ok_or_else(|| {
-            ConvertError::new(
-                ConvertErrorCode::UnsupportedPackage,
-                format!("unsupported XLSX error token {raw:?}"),
-            )
-            .at(xlsx_location(part, Some(&coordinate.to_string())))
-        }),
+        Some("e") => import_xlsx_error_token(raw, sheet, coordinate, part, report),
         Some("d") => {
             if raw.len() == 10 {
                 return parse_iso_date(raw, part).map(Value::Date);
@@ -3439,6 +3433,58 @@ fn cell_value(
         )
         .at(xlsx_location(part, Some(&coordinate.to_string())))),
     }
+}
+
+/// Current Excel error categories that are not part of Marksheet's core model.
+///
+/// Keep this whitelist exact and closed: accepting arbitrary `t="e"` content
+/// would turn a malformed package into an undisclosed generic error.
+const UNREPRESENTABLE_XLSX_ERROR_TOKENS: [&str; 11] = [
+    "#NULL!",
+    "#GETTING_DATA",
+    "#SPILL!",
+    "#CALC!",
+    "#FIELD!",
+    "#BLOCKED!",
+    "#CONNECT!",
+    "#UNKNOWN!",
+    "#BUSY!",
+    "#PYTHON!",
+    "#TIMEOUT!",
+];
+
+/// Imports one direct XLSX error token without broadening Marksheet's core
+/// error language. Excel has error categories outside Marksheet's core subset;
+/// each listed category is still an error scalar, but has no
+/// distinct portable-a1@1 meaning. Keep the error behavior as `#VALUE!` and
+/// report the lost category rather than rejecting the entire package.
+fn import_xlsx_error_token(
+    raw: &str,
+    sheet: &SheetId,
+    coordinate: Coordinate,
+    part: &str,
+    report: &mut ConversionReport,
+) -> Result<Value, ConvertError> {
+    if let Some(error) = CellError::parse(raw) {
+        return Ok(Value::Error(error));
+    }
+    if UNREPRESENTABLE_XLSX_ERROR_TOKENS.contains(&raw) {
+        report.approximate(
+            ConversionEvent::new(
+                ConversionFeature::Cell,
+                format!(
+                    "XLSX error token {raw} has no Marksheet core equivalent and was represented as #VALUE!"
+                ),
+            )
+            .at(ConversionLocation::cell(sheet.clone(), coordinate)),
+        );
+        return Ok(Value::Error(CellError::Value));
+    }
+    Err(ConvertError::new(
+        ConvertErrorCode::UnsupportedPackage,
+        format!("unsupported XLSX error token {raw:?}"),
+    )
+    .at(xlsx_location(part, Some(&coordinate.to_string()))))
 }
 
 fn parse_iso_date(raw: &str, part: &str) -> Result<Date, ConvertError> {
@@ -6923,6 +6969,250 @@ mod tests {
     }
 
     #[test]
+    fn modern_xlsx_error_tokens_become_reported_value_errors() {
+        let sheet = SheetId::parse("data").unwrap();
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        for (index, token) in UNREPRESENTABLE_XLSX_ERROR_TOKENS.iter().enumerate() {
+            let coordinate = Coordinate::parse(&format!("A{}", index + 1)).unwrap();
+            assert_eq!(
+                cell_value(
+                    Some("e"),
+                    token,
+                    true,
+                    "",
+                    false,
+                    None,
+                    "",
+                    &StyleProperties::default(),
+                    &[],
+                    &sheet,
+                    no_formula_names(),
+                    false,
+                    coordinate,
+                    "xl/worksheets/sheet1.xml",
+                    ConversionLimits::default(),
+                    &mut report,
+                )
+                .unwrap(),
+                Value::Error(CellError::Value),
+                "{token}"
+            );
+        }
+        let report = report.finish();
+        assert_eq!(
+            report
+                .outcomes()
+                .iter()
+                .filter(|outcome| outcome.feature == "scalar_cells")
+                .count(),
+            UNREPRESENTABLE_XLSX_ERROR_TOKENS.len(),
+            "{:?}",
+            report.outcomes()
+        );
+        for (index, token) in UNREPRESENTABLE_XLSX_ERROR_TOKENS.iter().enumerate() {
+            let location = ConversionLocation::cell(
+                sheet.clone(),
+                Coordinate::parse(&format!("A{}", index + 1)).unwrap(),
+            );
+            let outcomes: Vec<_> = report
+                .outcomes()
+                .iter()
+                .filter(|outcome| {
+                    outcome.feature == "scalar_cells" && outcome.locations == [location.clone()]
+                })
+                .collect();
+            assert_eq!(outcomes.len(), 1, "{token}: {outcomes:?}");
+            assert_eq!(
+                outcomes[0].detail.as_deref(),
+                Some(
+                    format!(
+                        "XLSX error token {token} has no Marksheet core equivalent and was represented as #VALUE!"
+                    )
+                    .as_str()
+                )
+            );
+        }
+        assert!(!report.is_lossless());
+
+        let mut core_report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        for (token, error) in [
+            ("#DIV/0!", CellError::DivisionByZero),
+            ("#N/A", CellError::NotAvailable),
+            ("#NAME?", CellError::Name),
+            ("#NUM!", CellError::Number),
+            ("#REF!", CellError::Reference),
+            ("#VALUE!", CellError::Value),
+            ("#CIRC!", CellError::Circular),
+        ] {
+            assert_eq!(
+                cell_value(
+                    Some("e"),
+                    token,
+                    true,
+                    "",
+                    false,
+                    None,
+                    "",
+                    &StyleProperties::default(),
+                    &[],
+                    &sheet,
+                    no_formula_names(),
+                    false,
+                    Coordinate::parse("B1").unwrap(),
+                    "xl/worksheets/sheet1.xml",
+                    ConversionLimits::default(),
+                    &mut core_report,
+                )
+                .unwrap(),
+                Value::Error(error),
+                "{token}"
+            );
+        }
+        assert!(core_report.finish().is_lossless());
+    }
+
+    #[test]
+    fn unrecognized_xlsx_error_tokens_remain_rejected() {
+        let sheet = SheetId::parse("data").unwrap();
+        for token in ["", "#spill!", "#SPILL", "#SPILL!!", " #SPILL!", "#VENDOR!"] {
+            let mut report =
+                ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+            let error = cell_value(
+                Some("e"),
+                token,
+                true,
+                "",
+                false,
+                None,
+                "",
+                &StyleProperties::default(),
+                &[],
+                &sheet,
+                no_formula_names(),
+                false,
+                Coordinate::parse("A1").unwrap(),
+                "xl/worksheets/sheet1.xml",
+                ConversionLimits::default(),
+                &mut report,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.code,
+                ConvertErrorCode::UnsupportedPackage,
+                "{token:?}"
+            );
+            assert!(report.finish().is_lossless(), "{token:?}");
+        }
+    }
+
+    #[test]
+    fn modern_xlsx_error_cell_reexports_as_value_error() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let worksheet = r#"<worksheet><sheetData><row r="1"><c r="A1" t="e"><v>#SPILL!</v></c></row></sheetData></worksheet>"#;
+        let bytes = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", worksheet)],
+            &[],
+        );
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+        let block = imported.value.sheets[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SheetItem::Block(block) if block.anchor == Coordinate::parse("A1").unwrap() => {
+                    Some(block)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(block.cells[0][0].value, Value::Error(CellError::Value));
+        let location = ConversionLocation::cell(
+            SheetId::parse("data").unwrap(),
+            Coordinate::parse("A1").unwrap(),
+        );
+        let outcomes: Vec<_> = imported
+            .report
+            .outcomes()
+            .iter()
+            .filter(|outcome| {
+                outcome.feature == "scalar_cells" && outcome.locations == [location.clone()]
+            })
+            .collect();
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(
+            outcomes[0].detail.as_deref(),
+            Some(
+                "XLSX error token #SPILL! has no Marksheet core equivalent and was represented as #VALUE!"
+            )
+        );
+
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        let reexported_sheet = package_text(&reexported.value, "xl/worksheets/sheet1.xml");
+        assert!(reexported_sheet.contains("<c r=\"A1\" t=\"e\"><v>#VALUE!</v></c>"));
+        assert!(!reexported_sheet.contains("#SPILL!"));
+    }
+
+    #[test]
+    fn unsupported_formula_error_cache_is_recovered_but_portable_formula_ignores_it() {
+        let styles = vec![StyleProperties::default()];
+        let sheet_id = SheetId::parse("data").unwrap();
+        let context = WorksheetParseContext {
+            shared_strings: &[],
+            styles: &styles,
+            default_format_is_significant: false,
+            sheet_id: &sheet_id,
+            formula_names: no_formula_names(),
+            date_1904: false,
+            limits: ConversionLimits::default(),
+        };
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        let worksheet = parse_worksheet(
+            br#"<worksheet><sheetData><row r="1"><c r="A1" t="e"><f>XLOOKUP(1,1,1)</f><v>#SPILL!</v></c><c r="B1" t="e"><f>SUM(1,2)</f><v>#SPILL!</v></c></row></sheetData></worksheet>"#,
+            "xl/worksheets/sheet1.xml",
+            &context,
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(
+            worksheet_value(&worksheet, "A1"),
+            &Value::Error(CellError::Value)
+        );
+        assert_eq!(
+            worksheet_value(&worksheet, "B1"),
+            &Value::Formula(FormulaSource::new("=SUM(1,2)").unwrap())
+        );
+        let report = report.finish();
+        let cached_location =
+            ConversionLocation::cell(sheet_id.clone(), Coordinate::parse("A1").unwrap());
+        assert_eq!(formula_outcomes_at(&report, &cached_location).len(), 1);
+        assert_eq!(
+            report
+                .outcomes()
+                .iter()
+                .filter(|outcome| {
+                    outcome.feature == "scalar_cells"
+                        && outcome.locations == [cached_location.clone()]
+                })
+                .count(),
+            1,
+            "{:?}",
+            report.outcomes()
+        );
+        let live_location = ConversionLocation::cell(sheet_id, Coordinate::parse("B1").unwrap());
+        assert!(report.outcomes().iter().any(|outcome| {
+            outcome.feature == "portable_formulas"
+                && outcome.formula == Some(FormulaDisposition::Translated)
+                && outcome.locations == [live_location.clone()]
+        }));
+        assert!(!report.outcomes().iter().any(|outcome| {
+            outcome.feature == "scalar_cells" && outcome.locations == [live_location.clone()]
+        }));
+    }
+
+    #[test]
     fn rejected_formulas_materialize_explicit_typed_cached_scalar_snapshots() {
         let styles = vec![
             StyleProperties::default(),
@@ -7975,7 +8265,7 @@ mod tests {
     }
 
     #[test]
-    fn calculated_column_fill_keeps_data_table_loss_and_retracts_its_scalar_evidence() {
+    fn calculated_column_fill_keeps_data_table_loss_and_retracts_all_scalar_evidence() {
         let table_id = TableId::parse("sales").unwrap();
         let date_style = StyleId::parse("excel_date").unwrap();
         let source = Workbook {
@@ -8040,13 +8330,13 @@ mod tests {
             )
             .replacen("<f>[@Amount]*2</f>", "<v>8</v>", 1)
             .replacen(
-                "<f>[@Amount]*2</f>",
-                "<f t=\"dataTable\" ref=\"B5\" dtr=\"0\" r1=\"A2\"/><v>60</v>",
+                "<c r=\"B5\" s=\"1\"><f>[@Amount]*2</f></c>",
+                "<c r=\"B5\" s=\"1\" t=\"e\"><f t=\"dataTable\" ref=\"B5\" dtr=\"0\" r1=\"A2\"/><v>#SPILL!</v></c>",
                 1,
             );
         assert_ne!(changed_worksheet, worksheet);
         assert!(changed_worksheet.contains(
-            "<c r=\"B5\" s=\"1\"><f t=\"dataTable\" ref=\"B5\" dtr=\"0\" r1=\"A2\"/><v>60</v></c>"
+            "<c r=\"B5\" s=\"1\" t=\"e\"><f t=\"dataTable\" ref=\"B5\" dtr=\"0\" r1=\"A2\"/><v>#SPILL!</v></c>"
         ));
         let bytes = rewrite_package(
             &exported.value,

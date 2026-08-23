@@ -1731,6 +1731,23 @@ the importer retracts stale scalar coercion evidence. Its data-table
 `portable_formulas` replacement remains, because it records discarded source
 semantics rather than a scalar value the fill may have replaced.
 
+An XLSX `t="e"` cell whose direct nonempty value is a Marksheet core error
+token uses that core Error value. Excel-only error tokens `#NULL!`,
+`#GETTING_DATA`, `#SPILL!`, `#CALC!`, `#FIELD!`, `#BLOCKED!`, `#CONNECT!`,
+`#UNKNOWN!`, `#BUSY!`, `#PYTHON!`, and `#TIMEOUT!` have no separate core error
+categories. An importer MUST retain each of those exact spellings as the core
+`#VALUE!` Error, emit one lossy `scalar_cells` outcome at that cell which names
+both the source token and its `#VALUE!` replacement, and re-export the retained
+value as native `t="e"` / `#VALUE!`. The mapping preserves ordinary Error
+propagation but not Excel's category. It does not extend Marksheet scalar or
+formula-error syntax: every other `t="e"` spelling, including an empty,
+malformed, or case-variant value, remains a rejected XLSX package. A live
+portable formula ignores its XLSX cache as usual; when an unsupported formula
+is recovered from one of these error caches, its formula-replacement outcome
+and scalar-error outcome are both retained. A calculated-column `@fill` that
+later owns the body cell retracts the scalar-error outcome with other replaced
+body-scalar evidence.
+
 For a finite numeric cell in Excel's 1900 date system whose normalized number
 format is `date` or `datetime`, a serial in `[60, 61)` denotes Excel's
 fictitious 1900-02-29. An importer MUST retain that value as a Number under its

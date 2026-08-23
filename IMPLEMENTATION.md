@@ -794,6 +794,21 @@ or array range instead. A data-table formula-loss outcome stays in the report:
 it documents discarded what-if semantics, not a scalar cache that the fill may
 supersede.
 
+The XLSX reader maps direct `t="e"` values through the core error model first.
+The exact Excel-only spellings `#NULL!`, `#GETTING_DATA`, `#SPILL!`, `#CALC!`,
+`#FIELD!`, `#BLOCKED!`, `#CONNECT!`, `#UNKNOWN!`, `#BUSY!`, `#PYTHON!`, and
+`#TIMEOUT!` are deliberately a closed import-only compatibility set: each
+becomes `Value::Error(CellError::Value)` and records one per-cell lossy
+`scalar_cells` outcome naming the original token and `#VALUE!` replacement.
+That retains Error propagation and lets re-export use a native XLSX error cell
+without pretending Marksheet has the distinct Excel category. Other, empty,
+or case-variant `t="e"` values remain package rejections; neither `CellError`
+nor the portable formula lexer accepts these spellings. A supported formula
+still ignores any cached error, while an unsupported formula recovered from a
+listed cached error records both its existing formula replacement and the
+scalar compatibility loss. Calculated-column fills retract the scalar outcome
+when they replace that body cell, as for other scalar coercions.
+
 The 1900-system interval `[60, 61)` is the one calendar-coercion exception:
 Excel assigns it to the fictitious 1900-02-29, which Marksheet must not invent.
 After ordinary style recognition identifies a `date` or `datetime` cell, the
