@@ -219,8 +219,9 @@ fn format_aligned_grid(output: &mut Vec<u8>, grid: &AlignedGrid, canonicalize_fo
                 canonicalize_formulas,
             );
             let protect_source_form = row_index == 0
-                && column_index == 0
-                && (scalar.starts_with("#!marksheet") || scalar.starts_with('\u{feff}'));
+                && (scalar.contains(',')
+                    || (column_index == 0
+                        && (scalar.starts_with("#!marksheet") || scalar.starts_with('\u{feff}'))));
             output.extend_from_slice(
                 aligned_quote(&scalar, protect_source_form)
                     .expect("validated UTF-8 scalar values always JSON-encode")

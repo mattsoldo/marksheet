@@ -181,6 +181,21 @@ fn canonical_aligned_output_is_compact_idempotent_and_preserves_trailing_blank_r
 }
 
 #[test]
+fn canonical_aligned_output_quotes_first_row_commas_to_preserve_its_profile() {
+    let document = parse("\"Last, First\" │ Age\nDoe, Jane │ 30\n".as_bytes());
+    assert!(document.is_aligned_grid());
+
+    let canonical = canonicalize(&document).expect("valid aligned grid canonicalizes");
+    assert_eq!(
+        canonical,
+        "\"Last, First\" │ Age\nDoe, Jane │ 30\n".as_bytes()
+    );
+    let reparsed = parse(&canonical);
+    assert!(reparsed.is_aligned_grid());
+    assert!(!reparsed.has_errors(), "{:?}", reparsed.diagnostics);
+}
+
+#[test]
 fn canonical_bare_output_keeps_a_one_cell_aligned_signature_quoted() {
     let document = parse("\"A │ B\"\n".as_bytes());
     assert_eq!(document.source_form(), SourceForm::BareCsv);

@@ -21,7 +21,9 @@ pub fn encode_field(value: &Value, protect_source_form: bool) -> Result<Vec<u8>,
         value => encode_scalar(value)?,
     };
     let must_quote = protect_source_form
-        && (scalar.starts_with("#!marksheet") || scalar.starts_with('\u{feff}'));
+        && (scalar.contains(',')
+            || scalar.starts_with("#!marksheet")
+            || scalar.starts_with('\u{feff}'));
     if must_quote || aligned_token_requires_quotes(&scalar) {
         Ok(quote_json_string(&scalar))
     } else {
@@ -79,6 +81,10 @@ mod tests {
         assert_eq!(
             encode_field(&Value::Text("#!marksheet 0.1".to_owned()), true).unwrap(),
             b"\"#!marksheet 0.1\""
+        );
+        assert_eq!(
+            encode_field(&Value::Text("Last, First".to_owned()), true).unwrap(),
+            b"\"Last, First\""
         );
     }
 

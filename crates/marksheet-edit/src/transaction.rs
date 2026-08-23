@@ -903,8 +903,7 @@ fn plan_set_cell(
             )
         })?;
     if base.document.is_aligned_grid() {
-        let protect_source_form =
-            coordinate == Coordinate::parse(marksheet_syntax::BARE_CSV_BLOCK_ANCHOR).unwrap();
+        let protect_source_form = coordinate.row == 1;
         let encoded = encode_aligned_field(value, protect_source_form)
             .map_err(|error| encode_error(index, error))?;
         if location.token.is_empty() {
@@ -3447,6 +3446,26 @@ mod tests {
 
         assert!(result.patches.is_empty());
         assert_eq!(result.source, source);
+        assert_undo(&result, source);
+    }
+
+    #[test]
+    fn aligned_grid_first_row_comma_edit_stays_aligned() {
+        let source = "Name │ Label\nAda │ Person\n".as_bytes();
+        let result = execute_one(
+            source,
+            EditOperation::SetCell {
+                sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+                coordinate: coordinate("B1"),
+                value: Value::Text("Last, First".to_owned()),
+            },
+        );
+
+        assert_eq!(
+            result.source,
+            "Name │ \"Last, First\"\nAda │ Person\n".as_bytes()
+        );
+        assert!(marksheet_syntax::parse(&result.source).is_aligned_grid());
         assert_undo(&result, source);
     }
 
