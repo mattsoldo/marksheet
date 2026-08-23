@@ -450,6 +450,19 @@ mod tests {
         messages
     }
 
+    fn naive_position(source: &str, byte_offset: u64) -> Value {
+        let mut offset = usize::try_from(byte_offset)
+            .unwrap_or(source.len())
+            .min(source.len());
+        while !source.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        let prefix = &source[..offset];
+        let line = prefix.bytes().filter(|byte| *byte == b'\n').count();
+        let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
+        json!({"line": line, "character": prefix[line_start..].encode_utf16().count()})
+    }
+
     #[test]
     fn positions_count_utf16_code_units() {
         let positions = SourcePositions::new("A│😀B");
@@ -621,6 +634,23 @@ mod tests {
             positions.position(u64::try_from(source.len()).unwrap()),
             json!({"line": 10_000, "character": 0})
         );
+    }
+
+    #[test]
+    fn sparse_positions_match_naive_utf16_conversion() {
+        let source = format!(
+            "{}😀{}\n{}\n{}",
+            "a".repeat(POSITION_CHECKPOINT_BYTES * 2),
+            "b".repeat(POSITION_CHECKPOINT_BYTES),
+            "│".repeat(POSITION_CHECKPOINT_BYTES),
+            "😀".repeat(POSITION_CHECKPOINT_BYTES),
+        );
+        let positions = SourcePositions::new(&source);
+
+        for offset in 0..=source.len() {
+            let offset = u64::try_from(offset).unwrap();
+            assert_eq!(positions.position(offset), naive_position(&source, offset));
+        }
     }
 
     #[test]
