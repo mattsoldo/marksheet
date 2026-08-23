@@ -777,6 +777,37 @@ class ByteLevelTests(unittest.TestCase):
 
 
 class PropertyProvenanceTests(unittest.TestCase):
+    def test_book_property_provenance_ignores_json_string_substrings(self) -> None:
+        cases = [
+            (
+                b'#!marksheet 0.1\n@book locale="en-GB" timezone="Europe/London" '
+                b'formula-profile="portable-a1@1"\n@sheet s "S"\n',
+                {"locale": "en-GB", "timezone": "Europe/London", "formula-profile": "portable-a1@1"},
+                [],
+            ),
+            (
+                b'#!marksheet 0.1\n@book timezone="UTC locale=bogus"\n@sheet s "S"\n',
+                {"timezone": "UTC locale=bogus"},
+                [],
+            ),
+            (
+                b'#!marksheet 0.1\n@book timezone="UTC \\" locale=bogus"\n@sheet s "S"\n',
+                {"timezone": 'UTC " locale=bogus'},
+                [],
+            ),
+            (
+                b'#!marksheet 0.1\n@book\tlocale="x" timezone="Mars"\n@sheet s "S"\n',
+                {"locale": "en-US", "timezone": "Mars"},
+                ["MS1101"],
+            ),
+        ]
+
+        for source, expected, expected_codes in cases:
+            with self.subTest(source=source):
+                projection = project_bytes(source)
+                self.assertEqual(projection["workbook"]["book"]["properties"], expected)
+                self.assertEqual(codes(projection), expected_codes, dump_projection(projection))
+
     def test_book_properties_require_json_strings(self) -> None:
         valid = project_bytes(
             b'#!marksheet 0.1\n@book locale="en-GB" timezone="Europe/London" '

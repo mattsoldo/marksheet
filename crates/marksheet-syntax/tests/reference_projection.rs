@@ -461,14 +461,64 @@ fn authored_book_properties(source: &[u8], span: ByteSpan, workbook: &Workbook) 
             workbook.settings.formula_profile.as_str(),
         ),
     ] {
-        if line
-            .split_ascii_whitespace()
-            .any(|token| token.starts_with(&format!("{key}=")))
-        {
+        if has_top_level_book_property(line, key) {
             properties.insert(key.to_owned(), json!(value));
         }
     }
     JsonValue::Object(properties)
+}
+
+/// Reports whether a recognized book property begins an outer token.
+///
+/// This is deliberately a source-provenance scan rather than another semantic
+/// property parser: recovery retains a recognized key from a malformed token
+/// (for example a tab before `locale=`), while using the final lowered setting
+/// as its projected value. JSON strings remain opaque to this scan, so a
+/// directive-like substring in an authored value cannot invent a property.
+fn has_top_level_book_property(line: &str, key: &str) -> bool {
+    let mut index = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut token_start = true;
+
+    while index < line.len() {
+        let character = line[index..]
+            .chars()
+            .next()
+            .expect("index stays at a UTF-8 character boundary");
+
+        if in_string {
+            match character {
+                '"' if !escaped => {
+                    in_string = false;
+                    escaped = false;
+                }
+                '\\' => escaped = !escaped,
+                _ => escaped = false,
+            }
+        } else {
+            if token_start
+                && line[index..]
+                    .strip_prefix(key)
+                    .is_some_and(|tail| tail.starts_with('='))
+            {
+                return true;
+            }
+            match character {
+                '"' => {
+                    in_string = true;
+                    escaped = false;
+                    token_start = false;
+                }
+                _ if character.is_ascii_whitespace() => token_start = true,
+                _ => token_start = false,
+            }
+        }
+
+        index += character.len_utf8();
+    }
+
+    false
 }
 
 fn style_properties(properties: &StyleProperties) -> JsonValue {
@@ -1231,6 +1281,49 @@ fn rust_reference_projection_matches_every_manifest_fixture_exactly() {
         "Rust projection diverged from independent projections:\n{}",
         failures.join("\n")
     );
+}
+
+#[test]
+fn book_property_provenance_ignores_json_string_substrings() {
+    let cases = [
+        (
+            b"#!marksheet 0.1\n@book locale=\"en-GB\" timezone=\"Europe/London\" formula-profile=\"portable-a1@1\"\n@sheet s \"S\"\n"
+                .as_slice(),
+            json!({
+                "locale": "en-GB",
+                "timezone": "Europe/London",
+                "formula-profile": "portable-a1@1",
+            }),
+            json!([]),
+        ),
+        (
+            b"#!marksheet 0.1\n@book timezone=\"UTC locale=bogus\"\n@sheet s \"S\"\n"
+                .as_slice(),
+            json!({"timezone": "UTC locale=bogus"}),
+            json!([]),
+        ),
+        (
+            b"#!marksheet 0.1\n@book timezone=\"UTC \\\" locale=bogus\"\n@sheet s \"S\"\n"
+                .as_slice(),
+            json!({"timezone": "UTC \" locale=bogus"}),
+            json!([]),
+        ),
+        (
+            b"#!marksheet 0.1\n@book\tlocale=\"x\" timezone=\"Mars\"\n@sheet s \"S\"\n"
+                .as_slice(),
+            json!({"locale": "en-US", "timezone": "Mars"}),
+            json!([{"code": "MS1101", "severity": "error", "span": [16, 48]}]),
+        ),
+    ];
+
+    for (source, expected_properties, expected_diagnostics) in cases {
+        let projection = reference_projection(source, &[]);
+        assert_eq!(
+            projection["workbook"]["book"]["properties"],
+            expected_properties
+        );
+        assert_eq!(projection["diagnostics"], expected_diagnostics);
+    }
 }
 
 // A compact, dependency-free SHA-256 implementation keeps this test portable

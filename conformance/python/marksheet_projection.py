@@ -1462,10 +1462,48 @@ class MarksheetProjection:
         text = self.data[line.start:line.content_end].decode("utf-8")
         properties: dict[str, str] = {}
         for key in ("locale", "timezone", "formula-profile"):
-            if any(token.startswith(f"{key}=") for token in text.split()):
+            if self._has_top_level_book_property(text, key):
                 settings_key = key.replace("-", "_")
                 properties[key] = self.workbook["settings"][settings_key]
         return properties
+
+    @staticmethod
+    def _has_top_level_book_property(text: str, key: str) -> bool:
+        """Find a recognized key outside JSON strings without normalizing recovery.
+
+        This intentionally records a recognized key in a malformed outer token
+        (such as a tab before ``locale=``), matching Rust's recovery-backed
+        provenance. It must not treat text inside a JSON value as another
+        property, including after an escaped quote.
+        """
+
+        index = 0
+        in_string = False
+        escaped = False
+        token_start = True
+        while index < len(text):
+            character = text[index]
+            if in_string:
+                if character == '"' and not escaped:
+                    in_string = False
+                    escaped = False
+                elif character == "\\":
+                    escaped = not escaped
+                else:
+                    escaped = False
+            else:
+                if token_start and text.startswith(f"{key}=", index):
+                    return True
+                if character == '"':
+                    in_string = True
+                    escaped = False
+                    token_start = False
+                elif character in " \t\r\n\v\f":
+                    token_start = True
+                else:
+                    token_start = False
+            index += 1
+        return False
 
     def _parse_directive(self, directive: str, remainder: str, line: PhysicalLine) -> None:
         if directive == "book":

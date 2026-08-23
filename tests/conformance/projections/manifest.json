@@ -227,6 +227,11 @@
       "source": "tests/conformance/valid/bare_directive_text.ms"
     },
     {
+      "id": "tests/conformance/valid/book_property_lexical_provenance",
+      "projection": "book_property_lexical_provenance.json",
+      "source": "tests/conformance/valid/book_property_lexical_provenance.ms"
+    },
+    {
       "id": "tests/conformance/valid/csv_edge_cases",
       "projection": "csv_edge_cases.json",
       "source": "tests/conformance/valid/csv_edge_cases.ms"
