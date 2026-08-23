@@ -25,3 +25,16 @@ widely used extensions.
 The plugin writes the current unsaved buffer to a private temporary file only
 for `inspect` and `calc`, deletes it after the request, and never parses or
 rewrites workbook source itself.
+
+## Headless verification
+
+With Neovim installed, run the focused integration check from the repository
+root:
+
+```sh
+nvim --headless -u NONE -l integrations/editors/neovim/tests/headless.lua
+```
+
+It exercises explicit setup after the default bootstrap, repeated preview
+updates of one scratch buffer, command-launch failure cleanup, and the syntax
+rules for version headers, comments, and decimal numbers.
