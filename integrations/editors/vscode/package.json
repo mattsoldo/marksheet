@@ -4,7 +4,7 @@
   "description": "Validate and preview CSV, aligned-grid, Markdown-table, and extended Marksheet workbooks.",
   "version": "0.1.0",
   "publisher": "marksheet",
-  "license": "MIT OR Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "engines": {
     "vscode": "^1.96.0"
   },
@@ -12,6 +12,8 @@
   "main": "./extension.js",
   "activationEvents": [
     "onLanguage:marksheet",
+    "onLanguage:csv",
+    "onLanguage:markdown",
     "onCommand:marksheet.validate",
     "onCommand:marksheet.preview",
     "workspaceContains:**/*.ms"

@@ -8,10 +8,72 @@ function parseProtocol(stdout, version) {
   return value;
 }
 
+function createUtf8ByteToUtf16Mapper(text) {
+  const source = String(text);
+  const nonAsciiSpans = [];
+  let byteLength = 0;
+
+  for (let utf16Offset = 0; utf16Offset < source.length;) {
+    const codePoint = source.codePointAt(utf16Offset);
+    const utf16Width = codePoint > 0xffff ? 2 : 1;
+    const byteWidth = codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
+    if (byteWidth !== utf16Width) {
+      nonAsciiSpans.push({
+        byteStart: byteLength,
+        byteEnd: byteLength + byteWidth,
+        utf16Start: utf16Offset,
+        offsetAfter: utf16Offset + utf16Width - (byteLength + byteWidth),
+      });
+    }
+    byteLength += byteWidth;
+    utf16Offset += utf16Width;
+  }
+
+  return (byteOffset) => {
+    const numericOffset = Number(byteOffset);
+    const bounded = Number.isFinite(numericOffset)
+      ? Math.max(0, Math.min(Math.trunc(numericOffset), byteLength))
+      : 0;
+    let low = 0;
+    let high = nonAsciiSpans.length - 1;
+    let span = undefined;
+    while (low <= high) {
+      const middle = low + Math.floor((high - low) / 2);
+      const candidate = nonAsciiSpans[middle];
+      if (candidate.byteStart <= bounded) {
+        span = candidate;
+        low = middle + 1;
+      } else {
+        high = middle - 1;
+      }
+    }
+    if (!span) return bounded;
+    if (bounded < span.byteEnd) return span.utf16Start;
+    return bounded + span.offsetAfter;
+  };
+}
+
 function utf8ByteToUtf16Offset(text, byteOffset) {
-  const bytes = Buffer.from(text, "utf8");
-  const bounded = Math.max(0, Math.min(Number(byteOffset) || 0, bytes.length));
-  return bytes.subarray(0, bounded).toString("utf8").length;
+  return createUtf8ByteToUtf16Mapper(text)(byteOffset);
+}
+
+function createValidationGeneration() {
+  let nextGeneration = 0;
+  const generations = new Map();
+  const advance = (key) => {
+    const generation = ++nextGeneration;
+    generations.set(key, generation);
+    return generation;
+  };
+  return {
+    begin: advance,
+    invalidate: advance,
+    isCurrent: (key, generation) => generations.get(key) === generation,
+  };
+}
+
+function canPublishValidation(document, version, isCurrent) {
+  return isCurrent() && !document.isClosed && document.version === version;
 }
 
 function columnName(index) {
@@ -75,6 +137,9 @@ function previewHtml(fileName, sheet, range, calculation) {
 
 module.exports = {
   columnName,
+  canPublishValidation,
+  createUtf8ByteToUtf16Mapper,
+  createValidationGeneration,
   parseProtocol,
   previewGrid,
   previewHtml,
