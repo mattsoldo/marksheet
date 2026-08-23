@@ -1762,6 +1762,14 @@ preserving the serial's numeric value and Excel display intent. This exception
 does not apply to the 1904 date system or to other finite serials, which use the
 normal date and datetime coercion rules.
 
+For an eligible XLSX numeric date or datetime serial, an importer MUST round
+the fractional day to the nearest Marksheet nanosecond before constructing a
+datetime. When that rounding equals one whole day, it MUST carry into the next
+serial day and use `00:00:00`, rather than rejecting or serializing an invalid
+`24:00:00` time. This carry does not widen the 1900-system `[60, 61)` exception:
+the immediately preceding binary64 serial remains before the fictitious day and
+uses ordinary conversion.
+
 An XLSX sheet-scoped defined name has no direct Draft 0.1 representation. When
 its target is otherwise a supported fully absolute cell, fully absolute finite
 range, or table column, an XLSX importer MUST promote it to a uniquely assigned

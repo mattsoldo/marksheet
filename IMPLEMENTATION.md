@@ -821,6 +821,13 @@ formula-cache snapshot). The exporter then writes the retained number under
 that recognized date or datetime style. Serial 59, serial 61 and later, and all
 1904-system serials retain ordinary date/datetime conversion.
 
+For every other eligible numeric date or datetime serial, the reader rounds the
+fractional day to Marksheet's nanosecond precision before calendar construction.
+If the rounded fraction is a full day, it increments the serial day and uses
+midnight, avoiding an invalid hour 24. That normal carry does not expand the
+fictitious-date policy: the binary64 immediately before serial 60 remains
+1900-02-28 23:59:59.999999999 and receives ordinary conversion.
+
 Sheet-scoped XLSX defined names are recovered through scope-aware promotion,
 because Marksheet's core has only workbook-scoped names. Workbook names claim
 their stable IDs first. Every local name then receives a distinct generated ID

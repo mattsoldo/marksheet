@@ -5547,26 +5547,17 @@ fn excel_serial(
     date_1904: bool,
     part: &str,
 ) -> Result<Value, ConvertError> {
-    if value < 0.0 {
-        return Err(ConvertError::new(
-            ConvertErrorCode::UnsupportedPackage,
-            "negative Excel date serial is outside the initial profile",
-        ));
-    }
-    let whole_float = value.floor();
-    let whole = format!("{whole_float:.0}")
-        .parse::<i64>()
-        .map_err(|_| invalid(part, "Excel date serial is out of range"))?;
-    if !date_1904 && whole == 60 {
+    let serial = rounded_excel_serial(value, part)?;
+    if !date_1904 && serial.whole == 60 {
         return Err(ConvertError::new(
             ConvertErrorCode::UnsupportedPackage,
             "Excel's fictitious 1900-02-29 cannot be represented",
         ));
     }
-    let adjusted = if !date_1904 && whole > 60 {
-        whole - 1
+    let adjusted = if !date_1904 && serial.whole > 60 {
+        serial.whole - 1
     } else {
-        whole
+        serial.whole
     };
     let (epoch_year, epoch_month, epoch_day) = if date_1904 {
         (1904, Month::January, 1)
@@ -5578,16 +5569,12 @@ fn excel_serial(
     let date = epoch
         .checked_add(Duration::days(adjusted))
         .ok_or_else(|| invalid(part, "Excel date serial is out of range"))?;
-    let fraction = value - value.floor();
-    if !force_datetime && fraction.abs() < f64::EPSILON {
+    if !force_datetime && serial.fraction.abs() < f64::EPSILON {
         return Ok(Value::Date(date));
     }
-    let nanoseconds = format!("{:.0}", (fraction * 86_400_000_000_000.0).round())
-        .parse::<u64>()
-        .map_err(|_| invalid(part, "Excel datetime fraction is out of range"))?;
-    let hour = u8::try_from(nanoseconds / 3_600_000_000_000)
+    let hour = u8::try_from(serial.nanoseconds / 3_600_000_000_000)
         .map_err(|_| invalid(part, "datetime hour overflow"))?;
-    let remainder = nanoseconds % 3_600_000_000_000;
+    let remainder = serial.nanoseconds % 3_600_000_000_000;
     let minute = u8::try_from(remainder / 60_000_000_000)
         .map_err(|_| invalid(part, "datetime minute overflow"))?;
     let remainder = remainder % 60_000_000_000;
@@ -5600,6 +5587,48 @@ fn excel_serial(
     Ok(Value::DateTime(
         PrimitiveDateTime::new(date, time).assume_utc(),
     ))
+}
+
+const EXCEL_DAY_NANOSECONDS: u64 = 86_400_000_000_000;
+const EXCEL_DAY_NANOSECONDS_F64: f64 = 86_400_000_000_000.0;
+
+struct RoundedExcelSerial {
+    whole: i64,
+    fraction: f64,
+    nanoseconds: u64,
+}
+
+/// Rounds the time portion to the precision of Marksheet's datetime value.
+/// A fractional day that rounds to midnight belongs to the following serial
+/// day, never to an invalid 24:00 time.
+fn rounded_excel_serial(value: f64, part: &str) -> Result<RoundedExcelSerial, ConvertError> {
+    if value < 0.0 {
+        return Err(ConvertError::new(
+            ConvertErrorCode::UnsupportedPackage,
+            "negative Excel date serial is outside the initial profile",
+        ));
+    }
+    let whole_float = value.floor();
+    let whole = format!("{whole_float:.0}")
+        .parse::<i64>()
+        .map_err(|_| invalid(part, "Excel date serial is out of range"))?;
+    let fraction = value - value.floor();
+    let mut nanoseconds = format!("{:.0}", (fraction * EXCEL_DAY_NANOSECONDS_F64).round())
+        .parse::<u64>()
+        .map_err(|_| invalid(part, "Excel datetime fraction is out of range"))?;
+    let whole = if nanoseconds == EXCEL_DAY_NANOSECONDS {
+        nanoseconds = 0;
+        whole
+            .checked_add(1)
+            .ok_or_else(|| invalid(part, "Excel date serial is out of range"))?
+    } else {
+        whole
+    };
+    Ok(RoundedExcelSerial {
+        whole,
+        fraction,
+        nanoseconds,
+    })
 }
 
 fn update_font_component(
@@ -11692,6 +11721,173 @@ mod tests {
             }),
             "{:?}",
             imported.report.outcomes()
+        );
+    }
+
+    #[test]
+    fn fractional_day_rounding_carries_to_the_next_midnight() {
+        let part = "xl/worksheets/sheet1.xml";
+        let carrying_serial = 1.999_999_999_999_999_8;
+        let midnight = |year, month, day| {
+            Value::DateTime(
+                PrimitiveDateTime::new(
+                    Date::from_calendar_date(year, month, day).unwrap(),
+                    Time::MIDNIGHT,
+                )
+                .assume_utc(),
+            )
+        };
+
+        // The largest binary64 below 2 has a fractional day that rounds to
+        // exactly 86,400,000,000,000 nanoseconds. It must carry to the next
+        // serial day rather than attempt to create a 24:00 time.
+        assert_eq!(
+            excel_serial(carrying_serial, false, false, part).unwrap(),
+            midnight(1900, Month::January, 2)
+        );
+        assert_eq!(
+            excel_serial(carrying_serial, true, true, part).unwrap(),
+            midnight(1904, Month::January, 3)
+        );
+        assert_eq!(
+            excel_serial(2.0, false, false, part).unwrap(),
+            Value::Date(Date::from_calendar_date(1900, Month::January, 2).unwrap())
+        );
+        assert_eq!(
+            excel_serial(2.0, true, false, part).unwrap(),
+            midnight(1900, Month::January, 2)
+        );
+
+        let rounded = rounded_excel_serial(carrying_serial, part).unwrap();
+        assert_eq!(rounded.whole, 2);
+        assert_eq!(rounded.nanoseconds, 0);
+
+        // At Excel serial 60, an adjacent binary64 is still 0.6139 ns before
+        // midnight. It must remain on 1900-02-28, not cross into Excel's
+        // fictitious 1900-02-29 (or be shifted to March 1).
+        let before_fictitious = f64::from_bits(60.0_f64.to_bits() - 1);
+        assert_eq!(
+            excel_serial(before_fictitious, false, false, part).unwrap(),
+            Value::DateTime(
+                PrimitiveDateTime::new(
+                    Date::from_calendar_date(1900, Month::February, 28).unwrap(),
+                    Time::from_hms_nano(23, 59, 59, 999_999_999).unwrap(),
+                )
+                .assume_utc(),
+            )
+        );
+    }
+
+    #[test]
+    fn xlsx_fractional_day_carry_reexports_as_midnight_datetime() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let styles = package_text(&exported.value, "xl/styles.xml")
+            .replacen("<fonts count=\"1\">", "<fonts count=\"2\">", 1)
+            .replacen("<font></font>", "<font></font><font></font>", 1)
+            .replacen("<cellXfs count=\"1\">", "<cellXfs count=\"2\">", 1)
+            .replacen(
+                "</cellXfs>",
+                "<xf numFmtId=\"22\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/></cellXfs>",
+                1,
+            );
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml")
+            .replace("<c r=\"A1\"", "<c r=\"A1\" s=\"1\"")
+            .replace("<v>1</v>", "<v>1.9999999999999998</v>");
+        let bytes = rewrite_package(
+            &exported.value,
+            &[
+                ("xl/styles.xml", &styles),
+                ("xl/worksheets/sheet1.xml", &worksheet),
+            ],
+            &[],
+        );
+
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+        let expected = Value::DateTime(
+            PrimitiveDateTime::new(
+                Date::from_calendar_date(1900, Month::January, 2).unwrap(),
+                Time::MIDNIGHT,
+            )
+            .assume_utc(),
+        );
+        assert!(imported.value.sheets[0].items.iter().any(|item| matches!(
+            item,
+            SheetItem::Block(block) if block.cells[0][0].value == expected
+        )));
+
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        let reexported_sheet = package_text(&reexported.value, "xl/worksheets/sheet1.xml");
+        assert!(
+            reexported_sheet.contains("t=\"d\"><v>1900-01-02T00:00:00Z</v>"),
+            "{reexported_sheet}"
+        );
+        let reimported = import_xlsx(&reexported.value, ConversionLimits::default()).unwrap();
+        assert!(reimported.value.sheets[0].items.iter().any(|item| matches!(
+            item,
+            SheetItem::Block(block) if block.cells[0][0].value == expected
+        )));
+    }
+
+    #[test]
+    fn unsupported_formula_date_cache_carries_to_the_next_midnight() {
+        let style = StyleProperties {
+            number: Some(NumberFormat::DateTime),
+            ..StyleProperties::default()
+        };
+        let sheet = SheetId::parse("data").unwrap();
+        let coordinate = Coordinate::parse("A1").unwrap();
+        let location = ConversionLocation::cell(sheet.clone(), coordinate);
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+
+        assert_eq!(
+            cell_value(
+                None,
+                "1.9999999999999998",
+                true,
+                "XLOOKUP(1,A1:A1,A1:A1)",
+                true,
+                None,
+                "",
+                &style,
+                &[],
+                &sheet,
+                no_formula_names(),
+                false,
+                coordinate,
+                "xl/worksheets/sheet1.xml",
+                ConversionLimits::default(),
+                &mut report,
+            )
+            .unwrap(),
+            Value::DateTime(
+                PrimitiveDateTime::new(
+                    Date::from_calendar_date(1900, Month::January, 2).unwrap(),
+                    Time::MIDNIGHT,
+                )
+                .assume_utc(),
+            )
+        );
+
+        let report = report.finish();
+        assert!(report.outcomes().iter().any(|outcome| {
+            outcome.feature == "portable_formulas"
+                && outcome.formula == Some(FormulaDisposition::Replaced)
+                && outcome.locations == [location.clone()]
+        }));
+        let scalar: Vec<_> = report
+            .outcomes()
+            .iter()
+            .filter(|outcome| {
+                outcome.feature == "scalar_cells"
+                    && outcome.outcome == crate::FeatureOutcome::Approximated
+                    && outcome.locations == [location.clone()]
+            })
+            .collect();
+        assert_eq!(scalar.len(), 1, "{scalar:?}");
+        assert_eq!(
+            scalar[0].detail.as_deref(),
+            Some("numeric cell was reinterpreted as an absolute date by its date number format")
         );
     }
 
