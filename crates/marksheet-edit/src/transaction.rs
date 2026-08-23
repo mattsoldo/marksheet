@@ -487,14 +487,15 @@ pub fn execute_with_parse_options(
 /// # Errors
 ///
 /// Returns [`LimitedEditError::ResourceLimit`] for a limited base or result
-/// parse, and [`LimitedEditError::Edit`] for ordinary transaction failures.
+/// parse, and [`LimitedEditError::Edit`] for ordinary transaction failures. A
+/// limited base takes precedence over transaction preconditions, because no
+/// transaction behavior runs on an unadmitted source snapshot.
 pub fn execute_with_parse_options_and_limits(
     source: &[u8],
     transaction: &EditTransaction,
     options: &ParseOptions,
     limits: &SyntaxLimits,
 ) -> Result<EditResult, LimitedEditError> {
-    let before = check_transaction(source, transaction)?;
     let document = parse_with_options_and_limits(source, options, limits);
     if document.resource_limit_exceeded() {
         return Err(LimitedEditError::ResourceLimit(EditResourceLimit::new(
@@ -502,6 +503,7 @@ pub fn execute_with_parse_options_and_limits(
             document.diagnostics,
         )));
     }
+    let before = check_transaction(source, transaction)?;
     let workbook = base_workbook(&document, EditErrorKind::InvalidBase)?;
     plan_and_apply(
         ParsedBase {

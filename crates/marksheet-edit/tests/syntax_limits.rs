@@ -2,9 +2,11 @@ use marksheet_edit::{
     history::{EditSession, HistoryErrorKind},
     inverse::LimitedInverseEditError,
     resource::{EditParsePhase, EditResourceLimit},
-    transaction::{EditOperation, EditTransaction, LimitedEditError},
+    transaction::{
+        EditErrorKind, EditExpectations, EditOperation, EditTransaction, LimitedEditError,
+    },
 };
-use marksheet_model::{Coordinate, SheetId, TableId, Value};
+use marksheet_model::{Coordinate, Range, SheetId, TableId, Value};
 use marksheet_syntax::{ParseOptions, SyntaxLimits};
 
 const SOURCE: &[u8] = b"#!marksheet 0.1\n\
@@ -125,6 +127,73 @@ fn limited_transaction_reports_base_and_candidate_parser_limits_without_partial_
     assert_eq!(
         append_error.resource_limit().map(EditResourceLimit::phase),
         Some(EditParsePhase::Result)
+    );
+}
+
+#[test]
+fn bounded_base_limit_precedes_stale_and_unsupported_transaction_preconditions() {
+    let limits = SyntaxLimits {
+        max_input_bytes: Some(SOURCE.len() - 1),
+        ..SyntaxLimits::unbounded()
+    };
+    let stale = set_a1(Value::Number(2.0)).expecting_source(b"out of date source");
+    let stale_limited = stale
+        .execute_with_parse_options_and_limits(SOURCE, &ParseOptions::default(), &limits)
+        .expect_err("the oversized base takes precedence over a stale source expectation");
+    assert_eq!(
+        stale_limited.resource_limit().map(EditResourceLimit::phase),
+        Some(EditParsePhase::Base)
+    );
+    assert!(stale_limited.edit().is_none());
+
+    let stale_unbounded = stale
+        .execute_with_parse_options_and_limits(
+            SOURCE,
+            &ParseOptions::default(),
+            &SyntaxLimits::unbounded(),
+        )
+        .expect_err("an admitted stale base remains an ordinary conflict");
+    assert_eq!(
+        stale_unbounded.edit().map(|error| error.kind),
+        Some(EditErrorKind::Conflict)
+    );
+
+    let unsupported = EditTransaction {
+        operations: vec![
+            EditOperation::MoveBlock {
+                sheet: SheetId::parse("data").expect("valid sheet id"),
+                source: Range::parse("A1").expect("valid range"),
+                destination: Coordinate::parse("B1").expect("valid coordinate"),
+            },
+            EditOperation::SetCell {
+                sheet: SheetId::parse("data").expect("valid sheet id"),
+                coordinate: Coordinate::parse("A1").expect("valid coordinate"),
+                value: Value::Number(2.0),
+            },
+        ],
+        expectations: EditExpectations::default(),
+    };
+    let unsupported_limited = unsupported
+        .execute_with_parse_options_and_limits(SOURCE, &ParseOptions::default(), &limits)
+        .expect_err("the oversized base takes precedence over an invalid operation combination");
+    assert_eq!(
+        unsupported_limited
+            .resource_limit()
+            .map(EditResourceLimit::phase),
+        Some(EditParsePhase::Base)
+    );
+    assert!(unsupported_limited.edit().is_none());
+
+    let unsupported_unbounded = unsupported
+        .execute_with_parse_options_and_limits(
+            SOURCE,
+            &ParseOptions::default(),
+            &SyntaxLimits::unbounded(),
+        )
+        .expect_err("an admitted invalid transaction remains an ordinary operation error");
+    assert_eq!(
+        unsupported_unbounded.edit().map(|error| error.kind),
+        Some(EditErrorKind::UnsupportedOperationCombination)
     );
 }
 
