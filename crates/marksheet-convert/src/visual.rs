@@ -1,6 +1,6 @@
 use marksheet_calc::{
     PreparedWorkbook,
-    prepare::{PrepareLimits, PreparedSheet},
+    prepare::{PrepareError, PrepareLimits, PreparedSheet},
 };
 use marksheet_model::{
     Block, Coordinate, Footprint, Range, SheetId, SheetItem, Value, Workbook, WorkbookSettings,
@@ -163,7 +163,14 @@ fn export_visual_grid_inner(
             }
             let coordinate = Coordinate { column, row };
             materialized_fill |= sheet.virtual_cell(coordinate).is_some();
+            if let Some(authored) = sheet.authored_cell(coordinate) {
+                check_decoded_string_limit(&authored.cell.value, limits)?;
+            }
+            if let Some(virtual_cell) = sheet.virtual_cell(coordinate) {
+                check_string_bytes(virtual_cell.formula.as_str(), limits)?;
+            }
             let value = selected_value(sheet, coordinate, limits)?.unwrap_or(Value::Blank);
+            check_decoded_string_limit(&value, limits)?;
             if let Value::Formula(formula) = &value {
                 formula_count = formula_count
                     .checked_add(1)
@@ -182,11 +189,6 @@ fn export_visual_grid_inner(
                 validate_csv_export_formula(formula.as_str(), &sheet.id, coordinate, limits)?;
             }
             let spelling = scalar_spelling(&value)?;
-            if spelling.len() > limits.max_string_bytes {
-                return Err(resource(
-                    "decoded cell spelling exceeds the configured string limit",
-                ));
-            }
             let first_row = row == range.start.row;
             let first_cell = first_row && column == range.start.column;
             let encoded = match target {
@@ -274,10 +276,34 @@ fn prepare(
         workbook,
         PrepareLimits {
             max_range_cells: limits.max_cells,
-            max_virtual_cells: limits.max_cells,
+            max_virtual_cells: limits.max_cells.min(limits.max_formulas),
         },
     )
-    .map_err(|error| invalid_workbook(format!("workbook cannot be projected: {error}")))
+    .map_err(|error| match error {
+        PrepareError::RangeLimitExceeded { .. } | PrepareError::VirtualCellLimitExceeded { .. } => {
+            resource(format!(
+                "workbook projection exceeds a configured limit: {error}"
+            ))
+        }
+        _ => invalid_workbook(format!("workbook cannot be projected: {error}")),
+    })
+}
+
+fn check_decoded_string_limit(value: &Value, limits: ConversionLimits) -> Result<(), ConvertError> {
+    match value {
+        Value::Text(text) => check_string_bytes(text, limits),
+        Value::Formula(formula) => check_string_bytes(formula.as_str(), limits),
+        _ => Ok(()),
+    }
+}
+
+fn check_string_bytes(value: &str, limits: ConversionLimits) -> Result<(), ConvertError> {
+    if value.len() > limits.max_string_bytes {
+        return Err(resource(
+            "decoded cell string exceeds the configured string limit",
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_selection<'a>(
@@ -478,7 +504,7 @@ fn output_limit(message: impl Into<String>) -> ConvertError {
 
 #[cfg(test)]
 mod tests {
-    use marksheet_model::{Cell, FormulaSource, Sheet};
+    use marksheet_model::{Cell, Fill, FillTarget, FormulaSource, Sheet};
 
     use super::*;
 
@@ -593,5 +619,59 @@ mod tests {
                     .unwrap_err();
             assert_eq!(error.report.diagnostics()[0].code, "MS4105", "{value:?}");
         }
+    }
+
+    #[test]
+    fn decoded_string_limit_precedes_transport_escaping() {
+        let source = workbook(vec![vec![
+            Value::Text("=".to_owned()),
+            Value::Text("B".to_owned()),
+        ]]);
+        let converted = export_aligned_grid(
+            &source,
+            &selection("A1:B1"),
+            ConversionLimits {
+                max_string_bytes: 1,
+                ..ConversionLimits::default()
+            },
+        )
+        .expect("the apostrophe text escape is transport, not decoded content");
+        assert_eq!(String::from_utf8(converted.value).unwrap(), "'= │ B\n");
+
+        let oversized = workbook(vec![vec![
+            Value::Text("==".to_owned()),
+            Value::Text("B".to_owned()),
+        ]]);
+        let error = export_aligned_grid(
+            &oversized,
+            &selection("A1:B1"),
+            ConversionLimits {
+                max_string_bytes: 1,
+                ..ConversionLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::ResourceLimit);
+    }
+
+    #[test]
+    fn fill_expansion_uses_the_tighter_formula_budget() {
+        let mut source = workbook(vec![vec![Value::Blank, Value::Blank]]);
+        source.sheets[0].items.push(SheetItem::Fill(Fill {
+            target: FillTarget::Range(Range::parse("A1:B1").unwrap()),
+            formula: FormulaSource::new("=1").unwrap(),
+            origin: None,
+        }));
+        let error = export_aligned_grid(
+            &source,
+            &selection("A1:B1"),
+            ConversionLimits {
+                max_formulas: 1,
+                ..ConversionLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::ResourceLimit);
+        assert_eq!(error.report.diagnostics()[0].code, "MS4101");
     }
 }
