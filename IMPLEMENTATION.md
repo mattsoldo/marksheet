@@ -1115,6 +1115,16 @@ case-insensitively with a table display name remains a package namespace
 conflict, independent of the generated ID and even if the table later degrades
 to plain cells.
 
+A defined-name target's kind follows its A1 spelling in both directions, the
+same rule `SPEC.md` states for references: `$A$1` is a named cell, while
+`$A$1:$A$1` is a one-cell named range that still yields `#VALUE!` in scalar
+position. An exported range target therefore keeps its `:` even when both
+endpoints are the same cell, so a Marksheet range name cannot return from its
+own export as a cell. A file in which Excel canonicalized the target to `$A$1`
+imports as the cell that spelling now means, and a file that spells a scalar
+name `$A$1:$A$1` imports as the range that spelling means, so a formula using
+it in scalar position reports `#VALUE!` where Excel coerced it.
+
 A defined name whose target Marksheet cannot express — a whole-column or
 whole-row range, a multi-area target, a reference to an unknown sheet or table,
 or any other non-finite A1 shape — is an omission of that one name, not a

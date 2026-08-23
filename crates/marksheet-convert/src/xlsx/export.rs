@@ -1579,16 +1579,17 @@ fn absolute_coordinate(coordinate: Coordinate) -> String {
     format!("${}${}", coordinate.column_name(), coordinate.row)
 }
 
+/// Renders a name target's range, keeping the `:` even when both endpoints
+/// are the same cell. `$A$1` and `$A$1:$A$1` cover one coordinate but are
+/// different kinds in Marksheet (SPEC §13.4), so collapsing the spelling
+/// would reimport a named range as a named cell and change how the name
+/// evaluates in scalar position.
 fn absolute_range(range: marksheet_model::Range) -> String {
-    if range.start == range.end {
-        absolute_coordinate(range.start)
-    } else {
-        format!(
-            "{}:{}",
-            absolute_coordinate(range.start),
-            absolute_coordinate(range.end)
-        )
-    }
+    format!(
+        "{}:{}",
+        absolute_coordinate(range.start),
+        absolute_coordinate(range.end)
+    )
 }
 
 fn number(value: f64) -> Result<String, ConvertError> {
@@ -1900,8 +1901,8 @@ mod tests {
     };
     use marksheet_model::{
         Apply, ApplyTarget, Block, Cell, ExtensionDeclaration, ExtensionId, Fill, FormulaSource,
-        Name, NameId, Range, RowGeometry, RowRange, Sheet, SheetCoordinate, SheetId, Style,
-        StyleId, Table, TableId,
+        Name, NameId, Range, RowGeometry, RowRange, Sheet, SheetCoordinate, SheetId, SheetRange,
+        Style, StyleId, Table, TableId,
     };
     use std::io::{Cursor, Read};
     use time::{Date, Month, PrimitiveDateTime, Time, UtcOffset};
@@ -2017,6 +2018,120 @@ mod tests {
                 "{spelling}"
             );
         }
+    }
+
+    /// A name authored as `sheet!A1:A1` is a range in Marksheet, while
+    /// `sheet!A1` is a scalar cell (SPEC §13.4). The defined-name spelling has
+    /// to keep the two apart or the round trip silently rewrites evaluation
+    /// semantics while reporting an exact name.
+    #[test]
+    fn single_cell_named_range_round_trips_as_a_range() {
+        let source = Workbook {
+            names: vec![
+                Name {
+                    id: NameId::parse("one_cell").unwrap(),
+                    target: NameTarget::Cell(SheetCoordinate {
+                        sheet: SheetId::parse("inputs").unwrap(),
+                        coordinate: Coordinate::parse("A1").unwrap(),
+                    }),
+                    origin: None,
+                },
+                Name {
+                    id: NameId::parse("one_range").unwrap(),
+                    target: NameTarget::Range(SheetRange {
+                        sheet: SheetId::parse("inputs").unwrap(),
+                        range: Range::parse("A1:A1").unwrap(),
+                    }),
+                    origin: None,
+                },
+            ],
+            sheets: vec![Sheet {
+                id: SheetId::parse("inputs").unwrap(),
+                label: "Inputs".to_owned(),
+                items: vec![SheetItem::Block(
+                    Block::new(
+                        Coordinate::parse("A1").unwrap(),
+                        vec![vec![
+                            Cell::new(Value::Number(5.0)),
+                            Cell::new(Value::Formula(FormulaSource::new("=one_cell").unwrap())),
+                            Cell::new(Value::Formula(FormulaSource::new("=one_range").unwrap())),
+                            Cell::new(Value::Formula(
+                                FormulaSource::new("=INDEX(one_range,1)").unwrap(),
+                            )),
+                        ]],
+                    )
+                    .unwrap(),
+                )],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let workbook = package_text(&exported.value, "xl/workbook.xml");
+        assert!(
+            workbook.contains("<definedName name=\"one_cell\">'Inputs'!$A$1</definedName>"),
+            "{workbook}"
+        );
+        assert!(
+            workbook.contains("<definedName name=\"one_range\">'Inputs'!$A$1:$A$1</definedName>"),
+            "{workbook}"
+        );
+
+        let imported = crate::import_xlsx(&exported.value, ConversionLimits::default()).unwrap();
+        assert_eq!(
+            imported
+                .value
+                .names
+                .iter()
+                .map(|name| (name.id.as_str().to_owned(), name.target.clone()))
+                .collect::<Vec<_>>(),
+            source
+                .names
+                .iter()
+                .map(|name| (name.id.as_str().to_owned(), name.target.clone()))
+                .collect::<Vec<_>>()
+        );
+
+        for (stage, report) in [("export", &exported.report), ("import", &imported.report)] {
+            let named: Vec<_> = report
+                .outcomes()
+                .iter()
+                .filter(|event| event.feature == "named_ranges")
+                .collect();
+            assert_eq!(named.len(), 2, "{stage}: {named:?}");
+            assert!(
+                named
+                    .iter()
+                    .all(|event| event.outcome == crate::FeatureOutcome::Exact),
+                "{stage}: {named:?}"
+            );
+        }
+
+        let engine = ReferenceCalcEngine;
+        let mut calculation = engine
+            .prepare(&imported.value, CalcLimits::default())
+            .calculation
+            .unwrap();
+        let calculated = engine.calculate(
+            &mut calculation,
+            &CalculationRequest::new(
+                SheetId::parse("inputs").unwrap(),
+                Range::parse("B1:D1").unwrap(),
+            ),
+        );
+        assert_eq!(
+            calculated
+                .cells
+                .iter()
+                .map(|cell| cell.value.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                CalcValue::Number(5.0),
+                CalcValue::Error(CellError::Value),
+                CalcValue::Number(5.0),
+            ]
+        );
     }
 
     #[test]

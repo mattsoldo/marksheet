@@ -6070,45 +6070,26 @@ fn resolve_name_target(
         // fixed, so the scope does not make a relative or mixed A1 target
         // safe to promote: only a fully absolute target preserves Excel's
         // meaning for both local and global names.
-        let range = parse_xlsx_fully_absolute_range(&area)
+        let area = parse_xlsx_fully_absolute_area(&area)
             .ok_or_else(|| "it is not a fully absolute finite A1 target".to_owned())?;
-        if !coordinate_in_xlsx_grid(range.start) || !coordinate_in_xlsx_grid(range.end) {
+        if !area.within_xlsx_grid() {
             return Err("its target exceeds the XLSX grid".to_owned());
         }
-        if range.start == range.end {
-            Ok(NameTarget::Cell(SheetCoordinate {
-                sheet: sheet_ids[sheet_index].clone(),
-                coordinate: range.start,
-            }))
-        } else {
-            Ok(NameTarget::Range(SheetRange {
-                sheet: sheet_ids[sheet_index].clone(),
-                range,
-            }))
-        }
+        Ok(area.name_target(sheet_ids[sheet_index].clone()))
     } else if let Some(sheet_index) = source.local_sheet {
         // Excel permits a local name's target to omit its owning sheet. Once
         // promoted, make that implicit scope explicit in the Marksheet target.
-        if let Some(range) = parse_xlsx_fully_absolute_range(&source.expression) {
+        if let Some(area) = parse_xlsx_fully_absolute_area(&source.expression) {
             if skipped_sheets.contains(&sheet_ids[sheet_index]) {
                 return Err(format!(
                     "it targets omitted sheet {:?}",
                     source_sheets[sheet_index].label
                 ));
             }
-            if !coordinate_in_xlsx_grid(range.start) || !coordinate_in_xlsx_grid(range.end) {
+            if !area.within_xlsx_grid() {
                 return Err("its target exceeds the XLSX grid".to_owned());
             }
-            if range.start == range.end {
-                return Ok(NameTarget::Cell(SheetCoordinate {
-                    sheet: sheet_ids[sheet_index].clone(),
-                    coordinate: range.start,
-                }));
-            }
-            return Ok(NameTarget::Range(SheetRange {
-                sheet: sheet_ids[sheet_index].clone(),
-                range,
-            }));
+            return Ok(area.name_target(sheet_ids[sheet_index].clone()));
         }
         if parse_xlsx_absolute_range(&source.expression).is_some() {
             return Err("its local A1 target is not fully absolute".to_owned());
@@ -6148,19 +6129,56 @@ fn canonical_table_header(headers: &TableHeaderIndex, requested: &str) -> Option
     headers.folded.get(&requested.to_lowercase())?.clone()
 }
 
+/// A defined-name area together with the kind its A1 spelling declared.
+///
+/// `$A$1` and `$A$1:$A$1` cover the same coordinate but are not the same kind
+/// in Marksheet (SPEC §13.4): only the second is a range, and only a range
+/// yields `#VALUE!` in scalar position. Retaining the colon here is what lets
+/// a Marksheet range name survive its own export.
+#[derive(Clone, Copy)]
+struct AbsoluteNameArea {
+    range: Range,
+    /// The reference was spelled with `:`, so the target is a range even when
+    /// both endpoints name one cell.
+    range_syntax: bool,
+}
+
+impl AbsoluteNameArea {
+    fn within_xlsx_grid(self) -> bool {
+        coordinate_in_xlsx_grid(self.range.start) && coordinate_in_xlsx_grid(self.range.end)
+    }
+
+    fn name_target(self, sheet: SheetId) -> NameTarget {
+        if self.range_syntax {
+            NameTarget::Range(SheetRange {
+                sheet,
+                range: self.range,
+            })
+        } else {
+            NameTarget::Cell(SheetCoordinate {
+                sheet,
+                coordinate: self.range.start,
+            })
+        }
+    }
+}
+
 /// A relative or mixed reference in an Excel defined-name target is resolved
 /// from the caller's position. Marksheet name targets are fixed, so only a
 /// fully absolute finite A1 shape can be promoted without changing meaning.
-fn parse_xlsx_fully_absolute_range(reference: &str) -> Option<Range> {
-    let (start, end) = match reference.split_once(':') {
-        Some((start, end)) if !end.contains(':') => (start, end),
+fn parse_xlsx_fully_absolute_area(reference: &str) -> Option<AbsoluteNameArea> {
+    let (start, end, range_syntax) = match reference.split_once(':') {
+        Some((start, end)) if !end.contains(':') => (start, end, true),
         Some(_) => return None,
-        None => (reference, reference),
+        None => (reference, reference, false),
     };
-    Some(Range::new(
-        parse_xlsx_fully_absolute_coordinate(start)?,
-        parse_xlsx_fully_absolute_coordinate(end)?,
-    ))
+    Some(AbsoluteNameArea {
+        range: Range::new(
+            parse_xlsx_fully_absolute_coordinate(start)?,
+            parse_xlsx_fully_absolute_coordinate(end)?,
+        ),
+        range_syntax,
+    })
 }
 
 fn parse_xlsx_fully_absolute_coordinate(reference: &str) -> Option<Coordinate> {
@@ -17978,6 +17996,39 @@ mod tests {
                 "{target}: {:?}",
                 imported.report.outcomes()
             );
+        }
+    }
+
+    /// `$A$1` and `$A$1:$A$1` name the same coordinate but not the same kind
+    /// (SPEC §13.4). Both the sheet-qualified path and the promotion of an
+    /// unqualified sheet-scoped target have to keep the kind the spelling
+    /// declares instead of collapsing a one-cell range onto a cell.
+    #[test]
+    fn single_cell_name_targets_keep_the_kind_their_spelling_declares() {
+        let sheet = SheetId::parse("data").unwrap();
+        let cell = NameTarget::Cell(SheetCoordinate {
+            sheet: sheet.clone(),
+            coordinate: Coordinate::parse("A1").unwrap(),
+        });
+        let range = NameTarget::Range(SheetRange {
+            sheet,
+            range: Range::parse("A1:A1").unwrap(),
+        });
+        for (target, expected) in [
+            ("'Data'!$A$1", &cell),
+            ("'Data'!$A$1:$A$1", &range),
+            ("$A$1", &cell),
+            ("$A$1:$A$1", &range),
+        ] {
+            let imported = import_xlsx(&local_name_package(target), ConversionLimits::default())
+                .unwrap_or_else(|error| panic!("{target}: {error}"));
+            let promoted = imported
+                .value
+                .names
+                .iter()
+                .find(|name| name.id.as_str() != "local_note")
+                .unwrap_or_else(|| panic!("{target}: local name was not promoted"));
+            assert_eq!(&promoted.target, expected, "{target}");
         }
     }
 
