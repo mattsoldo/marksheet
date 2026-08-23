@@ -23,5 +23,5 @@ pub use report::{
     FormulaEvent, REPORT_SCHEMA, aligned_grid_promotion_report, bare_csv_promotion_report,
     markdown_table_promotion_report,
 };
-pub use visual::{GridExportSelection, export_aligned_grid};
+pub use visual::{GridExportSelection, export_aligned_grid, export_markdown_table};
 pub use xlsx::{export_xlsx, import_xlsx};

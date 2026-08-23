@@ -19,6 +19,35 @@ use crate::{
 /// A finite rectangle selected for export to an implicit tabular source form.
 pub type GridExportSelection = CsvExportSelection;
 
+#[derive(Clone, Copy)]
+enum VisualTarget {
+    AlignedGrid,
+    MarkdownTable,
+}
+
+impl VisualTarget {
+    fn descriptor(self) -> FormatDescriptor {
+        match self {
+            Self::AlignedGrid => FormatDescriptor::aligned_grid(),
+            Self::MarkdownTable => FormatDescriptor::markdown_table(),
+        }
+    }
+
+    const fn feature(self) -> &'static str {
+        match self {
+            Self::AlignedGrid => "aligned_grid_target_profile",
+            Self::MarkdownTable => "markdown_table_target_profile",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::AlignedGrid => "aligned-grid",
+            Self::MarkdownTable => "Markdown-table",
+        }
+    }
+}
+
 /// Exports one selected rectangle as canonical aligned-grid Marksheet source.
 ///
 /// The result always uses compact `cell │ cell` rows, LF line endings, and
@@ -34,27 +63,54 @@ pub fn export_aligned_grid(
     selection: &GridExportSelection,
     limits: ConversionLimits,
 ) -> ConversionResult<Vec<u8>> {
-    export_aligned_grid_inner(workbook, selection, limits).map_err(|error| {
+    export_visual_grid(workbook, selection, limits, VisualTarget::AlignedGrid)
+}
+
+/// Exports one selected rectangle as canonical Markdown-table Marksheet source.
+///
+/// The first selected row is the Markdown header and remains ordinary workbook
+/// data. The generated delimiter row uses no alignment metadata.
+///
+/// # Errors
+///
+/// Returns an error when the selection is narrower than two columns or a cell
+/// cannot be represented without changing its Marksheet scalar spelling.
+pub fn export_markdown_table(
+    workbook: &Workbook,
+    selection: &GridExportSelection,
+    limits: ConversionLimits,
+) -> ConversionResult<Vec<u8>> {
+    export_visual_grid(workbook, selection, limits, VisualTarget::MarkdownTable)
+}
+
+fn export_visual_grid(
+    workbook: &Workbook,
+    selection: &GridExportSelection,
+    limits: ConversionLimits,
+    target: VisualTarget,
+) -> ConversionResult<Vec<u8>> {
+    export_visual_grid_inner(workbook, selection, limits, target).map_err(|error| {
         let feature = match error.code {
             ConvertErrorCode::InvalidSelection => "tabular_selection",
-            ConvertErrorCode::UnsupportedPackage => "aligned_grid_target_profile",
+            ConvertErrorCode::UnsupportedPackage => target.feature(),
             ConvertErrorCode::ResourceLimit | ConvertErrorCode::OutputLimit => "resource_limit",
             _ => "source_workbook",
         };
         ConversionFailure::new(
             error,
             FormatDescriptor::marksheet_ir(),
-            FormatDescriptor::aligned_grid(),
+            target.descriptor(),
             feature,
         )
     })
 }
 
 #[allow(clippy::too_many_lines)] // Selection, encoding, and fidelity are one atomic traversal.
-fn export_aligned_grid_inner(
+fn export_visual_grid_inner(
     workbook: &Workbook,
     selection: &GridExportSelection,
     limits: ConversionLimits,
+    target: VisualTarget,
 ) -> Result<Conversion<Vec<u8>>, ConvertError> {
     let prepared = prepare(workbook, limits)?;
     let (sheet, range, table_selection) = resolve_selection(&prepared, selection)?;
@@ -65,9 +121,10 @@ fn export_aligned_grid_inner(
         .height()
         .map_err(|error| invalid_selection(error.to_string()))?;
     if width < 2 {
-        return Err(unsupported(
-            "aligned-grid export requires a selection with at least two columns",
-        )
+        return Err(unsupported(format!(
+            "{} export requires a selection with at least two columns",
+            target.label()
+        ))
         .at(selection_location(selection, &sheet.id, range)));
     }
     check_area(width, height, limits)?;
@@ -80,10 +137,7 @@ fn export_aligned_grid_inner(
     }
 
     let location = selection_location(selection, &sheet.id, range);
-    let mut report = ConversionReport::new(
-        FormatDescriptor::marksheet_ir(),
-        FormatDescriptor::aligned_grid(),
-    );
+    let mut report = ConversionReport::new(FormatDescriptor::marksheet_ir(), target.descriptor());
     report.exact_event(
         ConversionEvent::new(
             if table_selection {
@@ -100,8 +154,11 @@ fn export_aligned_grid_inner(
     let mut formula_count = 0_u64;
     let mut materialized_fill = false;
     for row in range.start.row..=range.end.row {
+        if matches!(target, VisualTarget::MarkdownTable) {
+            push_bounded(&mut output, b"|", limits)?;
+        }
         for column in range.start.column..=range.end.column {
-            if column != range.start.column {
+            if matches!(target, VisualTarget::AlignedGrid) && column != range.start.column {
                 push_bounded(&mut output, " │ ".as_bytes(), limits)?;
             }
             let coordinate = Coordinate { column, row };
@@ -116,7 +173,8 @@ fn export_aligned_grid_inner(
                 }
                 if workbook.settings.formula_profile != "portable-a1@1" {
                     return Err(unsupported(format!(
-                        "formula-bearing aligned-grid export does not support source profile {:?}",
+                        "formula-bearing {} export does not support source profile {:?}",
+                        target.label(),
                         workbook.settings.formula_profile
                     ))
                     .at(ConversionLocation::cell(sheet.id.clone(), coordinate)));
@@ -131,16 +189,32 @@ fn export_aligned_grid_inner(
             }
             let first_row = row == range.start.row;
             let first_cell = first_row && column == range.start.column;
-            let encoded = encode_aligned(&spelling, first_row, first_cell)?;
+            let encoded = match target {
+                VisualTarget::AlignedGrid => encode_aligned(&spelling, first_row, first_cell)?,
+                VisualTarget::MarkdownTable => {
+                    encode_markdown(&spelling, first_row).map_err(|error| {
+                        error.at(ConversionLocation::cell(sheet.id.clone(), coordinate))
+                    })?
+                }
+            };
             push_bounded(&mut output, encoded.as_bytes(), limits)?;
+            if matches!(target, VisualTarget::MarkdownTable) {
+                push_bounded(&mut output, b"|", limits)?;
+            }
         }
         push_bounded(&mut output, b"\n", limits)?;
+        if matches!(target, VisualTarget::MarkdownTable) && row == range.start.row {
+            push_markdown_delimiter(&mut output, width, limits)?;
+        }
     }
 
     report.exact_event(
         ConversionEvent::new(
             ConversionFeature::Cell,
-            "selected scalar values were preserved in aligned-grid transport",
+            format!(
+                "selected scalar values were preserved in {} transport",
+                target.label()
+            ),
         )
         .at(location.clone()),
     );
@@ -271,6 +345,52 @@ fn encode_aligned(
     } else {
         Ok(spelling.to_owned())
     }
+}
+
+fn encode_markdown(spelling: &str, first_row: bool) -> Result<String, ConvertError> {
+    let edge_hws = spelling
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+        || spelling
+            .as_bytes()
+            .last()
+            .is_some_and(|byte| matches!(byte, b' ' | b'\t'));
+    if edge_hws
+        || spelling
+            .chars()
+            .any(|character| matches!(character, '\r' | '\n'))
+    {
+        return Err(unsupported(
+            "Markdown-table cells cannot represent line breaks or significant edge spaces and tabs",
+        ));
+    }
+    let encoded = spelling.replace('\\', "\\\\").replace('|', "\\|");
+    if first_row && contains_qualified_visual_bar(&encoded) {
+        return Err(unsupported(
+            "a Markdown-table header cannot contain a whitespace-qualified │",
+        ));
+    }
+    Ok(encoded)
+}
+
+fn contains_qualified_visual_bar(value: &str) -> bool {
+    let characters = value.chars().collect::<Vec<_>>();
+    characters.windows(3).any(|window| {
+        window[1] == '│' && matches!(window[0], ' ' | '\t') && matches!(window[2], ' ' | '\t')
+    })
+}
+
+fn push_markdown_delimiter(
+    output: &mut Vec<u8>,
+    width: u64,
+    limits: ConversionLimits,
+) -> Result<(), ConvertError> {
+    push_bounded(output, b"|", limits)?;
+    for _ in 0..width {
+        push_bounded(output, b"---|", limits)?;
+    }
+    push_bounded(output, b"\n", limits)
 }
 
 fn is_equivalent_implicit_grid(
@@ -421,5 +541,41 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, ConvertErrorCode::OutputLimit);
+    }
+
+    #[test]
+    fn markdown_table_escapes_transport_without_losing_header_data() {
+        let source = workbook(vec![
+            vec![
+                Value::Text("Name".to_owned()),
+                Value::Text("Path|Pattern".to_owned()),
+            ],
+            vec![
+                Value::Text("Ada".to_owned()),
+                Value::Text(r"C:\tmp\|*.ms".to_owned()),
+            ],
+        ]);
+        let converted =
+            export_markdown_table(&source, &selection("A1:B2"), ConversionLimits::default())
+                .unwrap();
+        assert_eq!(converted.report.fidelity(), crate::Fidelity::Lossless);
+        assert_eq!(
+            String::from_utf8(converted.value).unwrap(),
+            "|Name|Path\\|Pattern|\n|---|---|\n|Ada|C:\\\\tmp\\\\\\|*.ms|\n"
+        );
+    }
+
+    #[test]
+    fn markdown_table_rejects_unrepresentable_cells_and_header_collisions() {
+        for value in [" edge", "edge\t", "line\nnext", "A │ B"] {
+            let source = workbook(vec![vec![
+                Value::Text(value.to_owned()),
+                Value::Text("B".to_owned()),
+            ]]);
+            let error =
+                export_markdown_table(&source, &selection("A1:B1"), ConversionLimits::default())
+                    .unwrap_err();
+            assert_eq!(error.report.diagnostics()[0].code, "MS4105", "{value:?}");
+        }
     }
 }
