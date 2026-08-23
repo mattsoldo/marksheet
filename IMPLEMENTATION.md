@@ -751,16 +751,22 @@ formatting, pivots, and charts must appear in the conversion report.
 
 The calculator never consumes XLSX formula caches. As an import-only recovery,
 the XLSX reader may materialize an explicitly present direct `<v>` on an
-ordinary formula cell, or on a strict single-cell `t="array"` master whose
-formula is not portable-a1@1 compatible, as a typed scalar snapshot. A strict
-array master has a finite in-grid A1 `ref` and occupies the range start. A
-compatible single-cell array remains a live formula. A strict multi-cell array
-master with a direct cache is always frozen: the reader materializes its master
-cache and retains the stored follower scalars without modeling an array group
-or spill. It records one lossy `portable_formulas` replaced outcome at the
-array range, including when the body is otherwise portable. Missing, malformed,
-out-of-grid, or non-master `ref` values, nested non-direct `<v>` values, and an
-absent cache use the conservative ordinary formula path.
+ordinary formula cell, an identified shared-formula group master whose body is
+not portable-a1@1-compatible, or a strict single-cell `t="array"` master whose
+formula is not portable-a1@1 compatible, as a typed scalar snapshot. An
+identified shared master has `t="shared"` and a valid `si` group index; a
+missing or malformed `si` stays on the conservative formula-rejection path. A
+shared master recovered this way is never selected as the source of its group,
+so each follower retains only its own direct cached snapshot and its own loss
+outcome. A strict array master has a finite in-grid A1 `ref` and occupies the
+range start. A compatible single-cell array remains a live formula. A strict
+multi-cell array master with a direct cache is always frozen: the reader
+materializes its master cache and retains the stored follower scalars without
+modeling an array group or spill. It records one lossy `portable_formulas`
+replaced outcome at the array range, including when the body is otherwise
+portable. Missing, malformed, out-of-grid, or non-master `ref` values, nested
+non-direct `<v>` values, and an absent cache use the conservative ordinary
+formula path.
 
 An OOXML `t="dataTable"` record is a what-if result grid rather than a portable
 formula body. The importer never makes its `<f>` text live, even if that text

@@ -1683,10 +1683,15 @@ instead of assuming it is harmless.
 Calculators never rely on XLSX formula caches: a Marksheet formula has no
 authoritative cached result. During XLSX import only, an importer MAY materialize
 an explicitly present direct formula-cell `<v>` cache as a typed scalar snapshot
-when an ordinary formula body, or a strict single-cell `t="array"` master,
-cannot be parsed or is outside `portable-a1@1`. A strict array master has a
-finite A1 `ref` entirely inside the XLSX grid and its cell coordinate is exactly
-the range start. A compatible single-cell array formula remains a formula.
+when an ordinary formula body, an identified shared-formula group master body,
+or a strict single-cell `t="array"` master cannot be parsed or is outside
+`portable-a1@1`. An identified shared master has `t="shared"` and a valid
+`si` group index. A strict array master has a finite A1 `ref` entirely inside
+the XLSX grid and its cell coordinate is exactly the range start. A compatible
+single-cell array formula remains a formula. A recovered shared master is not a
+source for its group: its followers retain only their own direct cached
+snapshots and each replacement remains separately reported. A missing or
+malformed shared `si` does not authorize shared-master snapshot recovery.
 
 A strict multi-cell array master with a direct explicit cache MUST instead
 materialize that master cache as a typed scalar and retain the existing follower

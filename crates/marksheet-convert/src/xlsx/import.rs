@@ -2966,10 +2966,11 @@ fn resolve_shared_formulas(
         let value = cell_value(
             builder.kind.as_deref(),
             &builder.value,
-            // Shared formulas have a separate cached-follower policy below.
-            // Do not promote a rejected group master into an ordinary scalar:
-            // doing so would make an unavailable group appear to have a source.
-            false,
+            // A rejected shared master may retain its direct cache as a scalar,
+            // but only the `Value::Formula` case below can become the group's
+            // source. The cache therefore preserves the master's stored scalar
+            // without inventing a live dependency for its followers.
+            builder.has_value,
             &builder.formula,
             true,
             if builder.shared_formula_index.is_some() {
@@ -7624,32 +7625,78 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_shared_master_keeps_follower_cache_with_explicit_loss() {
+    fn unsupported_shared_masters_recover_direct_caches_without_becoming_group_sources() {
         let (worksheet, report) = parse_shared_formula_worksheet(
-            b"<worksheet><sheetData><row r=\"2\"><c r=\"B2\"><f t=\"shared\" si=\"7\" ref=\"B2:B3\">XLOOKUP(A1,A1,A1)</f><v>3</v></c></row><row r=\"3\"><c r=\"B3\"><f t=\"shared\" si=\"7\"/><v>9</v></c></row></sheetData></worksheet>",
+            b"<worksheet><sheetData><row r=\"2\"><c r=\"B2\"><f t=\"shared\" si=\"7\" ref=\"B2:B3\">XLOOKUP(A1,A1,A1)</f><v>3</v></c><c r=\"C2\"><f t=\"shared\" si=\"8\" ref=\"C2:C3\">XLOOKUP(A1,A1,A1)</f><v></v></c><c r=\"D2\"><f t=\"shared\" si=\"9\" ref=\"D2:D3\">XLOOKUP(A1,A1,A1)</f></c><c r=\"E2\"><f t=\"shared\">XLOOKUP(A1,A1,A1)</f><v>12</v></c></row><row r=\"3\"><c r=\"B3\"><f t=\"shared\" si=\"7\"/><v>9</v></c><c r=\"C3\"><f t=\"shared\" si=\"8\"/><v>10</v></c><c r=\"D3\"><f t=\"shared\" si=\"9\"/><v>11</v></c></row></sheetData></worksheet>",
             ConversionLimits::default(),
         );
 
+        assert_eq!(worksheet_value(&worksheet, "B2"), &Value::Number(3.0));
+        assert_eq!(worksheet_value(&worksheet, "B3"), &Value::Number(9.0));
+        // An explicitly present empty cache is still a cache and becomes the
+        // usual untyped numeric Blank. An absent cache retains #NAME?.
+        assert_eq!(worksheet_value(&worksheet, "C2"), &Value::Blank);
+        assert_eq!(worksheet_value(&worksheet, "C3"), &Value::Number(10.0));
         assert_eq!(
-            worksheet_value(&worksheet, "B2"),
+            worksheet_value(&worksheet, "D2"),
             &Value::Error(CellError::Name)
         );
-        assert_eq!(worksheet_value(&worksheet, "B3"), &Value::Number(9.0));
-        let report = report.finish();
-        let follower = ConversionLocation::cell(
-            SheetId::parse("data").unwrap(),
-            Coordinate::parse("B3").unwrap(),
+        assert_eq!(worksheet_value(&worksheet, "D3"), &Value::Number(11.0));
+        // A `t="shared"` record without a group index is not a trusted
+        // shared master, so its direct cache cannot authorize this recovery.
+        assert_eq!(
+            worksheet_value(&worksheet, "E2"),
+            &Value::Error(CellError::Name)
         );
-        assert!(report.outcomes().iter().any(|outcome| {
-            outcome.feature == "portable_formulas"
-                && outcome.outcome == crate::FeatureOutcome::Approximated
-                && outcome.formula == Some(FormulaDisposition::Replaced)
-                && outcome.locations == [follower.clone()]
-                && outcome.detail.as_deref().is_some_and(|detail| {
-                    detail.contains("no supported unique master")
-                        && detail.contains("cached scalar value")
-                })
-        }));
+        let report = report.finish();
+        for coordinate in ["B2", "C2"] {
+            let master = ConversionLocation::cell(
+                SheetId::parse("data").unwrap(),
+                Coordinate::parse(coordinate).unwrap(),
+            );
+            let outcomes = formula_outcomes_at(&report, &master);
+            assert_eq!(outcomes.len(), 1, "{coordinate}: {outcomes:?}");
+            assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+            assert!(
+                outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("explicit cached scalar snapshot"))
+            );
+        }
+        for coordinate in ["D2", "E2"] {
+            let rejected = formula_outcomes_at(
+                &report,
+                &ConversionLocation::cell(
+                    SheetId::parse("data").unwrap(),
+                    Coordinate::parse(coordinate).unwrap(),
+                ),
+            );
+            assert_eq!(rejected.len(), 1, "{coordinate}: {rejected:?}");
+            assert!(
+                !rejected[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("cached scalar snapshot")),
+                "{coordinate}: {rejected:?}"
+            );
+        }
+        for coordinate in ["B3", "C3", "D3"] {
+            let follower = ConversionLocation::cell(
+                SheetId::parse("data").unwrap(),
+                Coordinate::parse(coordinate).unwrap(),
+            );
+            assert!(report.outcomes().iter().any(|outcome| {
+                outcome.feature == "portable_formulas"
+                    && outcome.outcome == crate::FeatureOutcome::Approximated
+                    && outcome.formula == Some(FormulaDisposition::Replaced)
+                    && outcome.locations == [follower.clone()]
+                    && outcome.detail.as_deref().is_some_and(|detail| {
+                        detail.contains("no supported unique master")
+                            && detail.contains("cached scalar value")
+                    })
+            }));
+        }
     }
 
     #[test]
