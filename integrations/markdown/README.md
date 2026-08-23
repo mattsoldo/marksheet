@@ -15,6 +15,10 @@ The local packages demonstrate the same contract at three layers:
   markdown-it; and
 - [`marked-visual-grid`](marked-visual-grid/) integrates it with Marked.
 
+From this directory, `npm ci && npm test` runs the shared decoder contract and
+both adapter suites. Each adapter consumes the same decoder package and also
+checks every portable vector through its own block-tokenization surface.
+
 The proposed Markdown rendering is a body-only HTML table. Marksheet aligned
 grids have no header separator and their first row is ordinary data. A plugin
 must not silently invent `<th>` semantics. It should preserve decoded text and

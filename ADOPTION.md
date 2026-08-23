@@ -119,9 +119,9 @@ The outreach sequence is:
 
 1. Stabilize the Marksheet profile and publish implementation-neutral vectors
    from [`integrations/markdown`](integrations/markdown/).
-2. Build a standalone plugin for one parser with a first-class extension API.
-   `micromark` distinguishes syntax and HTML extensions, while `markdown-it`
-   exposes ordered block-parser rules; both are suitable early hosts.
+2. Validate the extension in parsers with first-class plugin APIs. The local
+   `markdown-it` and Marked adapters now share one bounded decoder and run the
+   same portable recognition vectors through both block-tokenization surfaces.
 3. Use real documents to settle rendering details, accessibility markup,
    interaction with surrounding blocks, and whether the first row should ever
    be presented as a header.
@@ -135,6 +135,7 @@ The outreach sequence is:
 Relevant upstream extension surfaces are documented by
 [micromark](https://github.com/micromark/micromark#extensions),
 [markdown-it](https://github.com/markdown-it/markdown-it/blob/master/docs/architecture.md),
+[Marked](https://github.com/markedjs/marked/blob/master/docs/USING_PRO.md),
 [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark), and
 [Comrak](https://github.com/kivikakk/comrak#extensions).
 

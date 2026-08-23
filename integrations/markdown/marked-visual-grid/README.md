@@ -15,3 +15,7 @@ The extension requires at least two rectangular rows, escapes decoded cell
 text instead of interpreting inline Markdown, rejects comma-delimited first
 records, and enforces bounded row, column, and cell sizes. It does not parse
 formulas or otherwise act as a spreadsheet runtime.
+
+Options are `maxSourceBytes` (8 MiB), `maxRows` (4096), `maxColumns` (4096),
+and `maxCellBytes` (1 MiB). This package is local release material, not yet a
+published npm artifact.

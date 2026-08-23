@@ -16,8 +16,9 @@ inside cells. Cell content is HTML-escaped text. Ambiguous CSV, one-line grids,
 ragged rows, malformed JSON cell transport, and configured resource-limit
 violations remain ordinary Markdown source.
 
-Options are `maxRows` (4096), `maxColumns` (4096), and `maxCellBytes` (1 MiB).
-These limits are enforced before table tokens are emitted.
+Options are `maxSourceBytes` (8 MiB), `maxRows` (4096), `maxColumns` (4096),
+and `maxCellBytes` (1 MiB). These limits are enforced before table tokens are
+emitted.
 
 This package is local release material, not a published npm artifact. Before
 an upstream or registry submission, it needs maintainer feedback on block

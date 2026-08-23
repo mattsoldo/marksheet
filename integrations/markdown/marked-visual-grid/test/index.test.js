@@ -1,12 +1,23 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { Marked } from "marked";
 import marksheetVisualGrid from "../index.js";
 
+const vectors = JSON.parse(await readFile(new URL("../../visual-grid-vectors.json", import.meta.url)));
+
 function renderer(options) {
   return new Marked().use(marksheetVisualGrid(options));
 }
+
+test("adapter recognition agrees with every portable vector", () => {
+  for (const fixture of vectors.cases) {
+    const rendered = renderer().parse(fixture.source);
+    const expected = fixture.form === "aligned_grid" && fixture.diagnostics.length === 0;
+    assert.equal(rendered.includes('class="marksheet-visual-grid"'), expected, fixture.id);
+  }
+});
 
 test("renders a body-only escaped table without inline Markdown", () => {
   const html = renderer().parse("Name │ Note\nTea │ **hot** & <safe>\n");
