@@ -138,6 +138,7 @@
    "real-world/xlsx/poi/simple-table-named-range.xlsx",
    "real-world/xlsx/poi/style-alternate-content.xlsx",
    "real-world/xlsx/poi/styles.xlsx",
+   "real-world/xlsx/poi/tableStyle.xlsx",
    "real-world/xlsx/poi/testNames.xlsm",
    "real-world/xlsx/poi/unicodeSheetName.xlsx",
    "real-world/xlsx/poi/workbookProtection-workbook_password-2013.xlsx",
@@ -153,8 +154,7 @@
    "real-world/xlsx/xlnt/9_unicode_\u039b_\ud83d\ude07.xlsx"
   ],
   "converges": [
-   "real-world/xlsx/gsheets/inventory_simple.xlsx",
-   "real-world/xlsx/poi/tableStyle.xlsx"
+   "real-world/xlsx/gsheets/inventory_simple.xlsx"
   ],
   "diverges": []
  }

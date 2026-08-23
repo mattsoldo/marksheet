@@ -1680,6 +1680,19 @@ choices, rich text, data validation, hidden/grouped dimensions, and other
 advanced formatting. Importers MUST also report any unsupported OOXML part
 instead of assuming it is harmless.
 
+The `ht` and `width` attributes on explicit OOXML row and column declarations
+are XML Schema doubles, but Draft 0.1 geometry is strictly positive. An XLSX
+importer MUST accept a finite zero, including negative zero, without emitting a
+Marksheet geometry declaration and MUST report `zero_row_height` or
+`zero_column_width` loss as appropriate. This loss is independent of the
+existing report for `hidden`, `bestFit`, or other dimension metadata, and zero
+has the same treatment when that metadata is absent. On declarations carrying
+an explicit `ht` or `width`, negative or non-finite dimensions and invalid row
+or column bounds remain rejected package content; bounds MUST be validated
+before the zero is omitted. Worksheet-level geometry defaults, including
+zero-height state, MUST be reported as unsupported and MUST NOT be expanded
+into individual geometry declarations.
+
 An OOXML table `ref` includes its totals rows, but a Marksheet table contains
 only one header row and its data body. The XLSX importer MUST parse
 `headerRowCount` and `totalsRowCount` as unsigned integers using their OOXML

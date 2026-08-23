@@ -2732,7 +2732,13 @@ fn parse_worksheet(
                             "row_attributes",
                             &mut worksheet.omitted_features,
                         )?;
-                        read_row_geometry(&reader, &element, part, &mut worksheet.rows)?;
+                        read_row_geometry(
+                            &reader,
+                            &element,
+                            part,
+                            &mut worksheet.rows,
+                            &mut worksheet.omitted_features,
+                        )?;
                     }
                     b"col" => {
                         record_unsupported_dimension_attributes(
@@ -2742,7 +2748,13 @@ fn parse_worksheet(
                             "column_attributes",
                             &mut worksheet.omitted_features,
                         )?;
-                        read_column_geometry(&reader, &element, part, &mut worksheet.columns)?;
+                        read_column_geometry(
+                            &reader,
+                            &element,
+                            part,
+                            &mut worksheet.columns,
+                            &mut worksheet.omitted_features,
+                        )?;
                     }
                     b"tablePart" => worksheet
                         .table_relationships
@@ -2856,7 +2868,13 @@ fn parse_worksheet(
                             "row_attributes",
                             &mut worksheet.omitted_features,
                         )?;
-                        read_row_geometry(&reader, &element, part, &mut worksheet.rows)?;
+                        read_row_geometry(
+                            &reader,
+                            &element,
+                            part,
+                            &mut worksheet.rows,
+                            &mut worksheet.omitted_features,
+                        )?;
                     }
                     b"col" => {
                         record_unsupported_dimension_attributes(
@@ -2866,7 +2884,13 @@ fn parse_worksheet(
                             "column_attributes",
                             &mut worksheet.omitted_features,
                         )?;
-                        read_column_geometry(&reader, &element, part, &mut worksheet.columns)?;
+                        read_column_geometry(
+                            &reader,
+                            &element,
+                            part,
+                            &mut worksheet.columns,
+                            &mut worksheet.omitted_features,
+                        )?;
                     }
                     b"tablePart" => worksheet
                         .table_relationships
@@ -5445,6 +5469,7 @@ fn read_row_geometry(
     element: &quick_xml::events::BytesStart<'_>,
     part: &str,
     output: &mut Vec<RowGeometry>,
+    omitted_features: &mut BTreeSet<String>,
 ) -> Result<(), ConvertError> {
     let Some(height) = attribute(reader, element, b"ht", part)? else {
         return Ok(());
@@ -5455,14 +5480,19 @@ fn read_row_geometry(
     if row > 1_048_576 {
         return Err(invalid(part, "row geometry exceeds the XLSX grid"));
     }
+    let rows = RowRange::new(row, row).map_err(|error| invalid(part, &error.to_string()))?;
     let height = height
         .parse::<f64>()
         .map_err(|_| invalid(part, "row height is invalid"))?;
-    if !height.is_finite() || height <= 0.0 {
-        return Err(invalid(part, "row height must be finite and positive"));
+    if !height.is_finite() || height < 0.0 {
+        return Err(invalid(part, "row height must be finite and non-negative"));
+    }
+    if height == 0.0 {
+        omitted_features.insert("zero_row_height".to_owned());
+        return Ok(());
     }
     output.push(RowGeometry {
-        rows: RowRange::new(row, row).map_err(|error| invalid(part, &error.to_string()))?,
+        rows,
         height,
         origin: None,
     });
@@ -6117,6 +6147,7 @@ fn read_column_geometry(
     element: &quick_xml::events::BytesStart<'_>,
     part: &str,
     output: &mut Vec<ColumnGeometry>,
+    omitted_features: &mut BTreeSet<String>,
 ) -> Result<(), ConvertError> {
     let Some(width) = attribute(reader, element, b"width", part)? else {
         return Ok(());
@@ -6130,14 +6161,26 @@ fn read_column_geometry(
     if start > 16_384 || end > 16_384 {
         return Err(invalid(part, "column geometry exceeds the XLSX grid"));
     }
+    if start > end {
+        return Err(invalid(part, "column minimum exceeds column maximum"));
+    }
+    let columns =
+        ColumnRange::new(start, end).map_err(|error| invalid(part, &error.to_string()))?;
     let width = width
         .parse::<f64>()
         .map_err(|_| invalid(part, "column width is invalid"))?;
-    if !width.is_finite() || width <= 0.0 {
-        return Err(invalid(part, "column width must be finite and positive"));
+    if !width.is_finite() || width < 0.0 {
+        return Err(invalid(
+            part,
+            "column width must be finite and non-negative",
+        ));
+    }
+    if width == 0.0 {
+        omitted_features.insert("zero_column_width".to_owned());
+        return Ok(());
     }
     output.push(ColumnGeometry {
-        columns: ColumnRange::new(start, end).map_err(|error| invalid(part, &error.to_string()))?,
+        columns,
         width,
         origin: None,
     });
@@ -10996,6 +11039,253 @@ mod tests {
             })
             .collect();
         assert_eq!(columns, vec![(1, 2, 10.0), (3, 7, 20.0)]);
+    }
+
+    #[test]
+    fn hidden_zero_dimensions_are_omitted_while_cells_survive_reexport() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml")
+            .replacen(
+                "<sheetData>",
+                "<cols><col min=\"1\" max=\"1\" width=\"0\" hidden=\"1\"/></cols><sheetData>",
+                1,
+            )
+            .replacen("<row r=\"1\">", "<row r=\"1\" ht=\"0\" hidden=\"1\">", 1);
+        assert!(worksheet.contains("width=\"0\""), "{worksheet}");
+        assert!(worksheet.contains("ht=\"0\""), "{worksheet}");
+        let bytes = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", &worksheet)],
+            &[],
+        );
+
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+        assert!(!imported.report.is_lossless());
+        for feature in [
+            "zero_row_height",
+            "zero_column_width",
+            "row_attributes",
+            "column_attributes",
+        ] {
+            assert!(
+                imported.report.outcomes().iter().any(|outcome| {
+                    outcome.feature == feature && outcome.outcome == crate::FeatureOutcome::Omitted
+                }),
+                "missing {feature}: {:?}",
+                imported.report.outcomes()
+            );
+        }
+        assert!(!imported.value.sheets[0].items.iter().any(|item| matches!(
+            item,
+            SheetItem::RowGeometry(_) | SheetItem::ColumnGeometry(_)
+        )));
+        assert!(imported.value.sheets[0].items.iter().any(|item| matches!(
+            item,
+            SheetItem::Block(block)
+                if block.anchor == Coordinate::parse("A1").unwrap()
+                    && block.cells[0][0].value == Value::Number(1.0)
+        )));
+
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        assert!(reexported.report.is_lossless());
+        let reexported_sheet = package_text(&reexported.value, "xl/worksheets/sheet1.xml");
+        assert!(!reexported_sheet.contains(" hidden="), "{reexported_sheet}");
+        assert!(
+            !reexported_sheet.contains(" width=\"0\""),
+            "{reexported_sheet}"
+        );
+        assert!(
+            !reexported_sheet.contains(" ht=\"0\""),
+            "{reexported_sheet}"
+        );
+        assert!(reexported_sheet.contains("<c r=\"A1\"><v>1</v></c>"));
+        let reimported = import_xlsx(&reexported.value, ConversionLimits::default()).unwrap();
+        assert!(!reimported.report.outcomes().iter().any(|outcome| {
+            matches!(
+                outcome.feature.as_str(),
+                "zero_row_height" | "zero_column_width"
+            )
+        }));
+        assert!(reimported.value.sheets[0].items.iter().any(|item| matches!(
+            item,
+            SheetItem::Block(block)
+                if block.anchor == Coordinate::parse("A1").unwrap()
+                    && block.cells[0][0].value == Value::Number(1.0)
+        )));
+    }
+
+    #[test]
+    fn bare_zero_dimensions_coexist_with_retained_positive_geometry() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml")
+            .replacen(
+                "<sheetData>",
+                concat!(
+                    "<cols>",
+                    "<col min=\"1\" max=\"1\" width=\"-0\"/>",
+                    "<col min=\"2\" max=\"2\" width=\"12\"/>",
+                    "</cols><sheetData>"
+                ),
+                1,
+            )
+            .replacen("<row r=\"1\">", "<row r=\"1\" ht=\"-0\">", 1)
+            .replacen("</sheetData>", "<row r=\"2\" ht=\"20\"/></sheetData>", 1);
+        let bytes = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", &worksheet)],
+            &[],
+        );
+
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+        assert!(!imported.report.is_lossless());
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "zero_row_height"
+                && outcome.outcome == crate::FeatureOutcome::Omitted
+        }));
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "zero_column_width"
+                && outcome.outcome == crate::FeatureOutcome::Omitted
+        }));
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "row_column_geometry"
+                && outcome.outcome == crate::FeatureOutcome::Exact
+        }));
+        let geometries: Vec<_> = imported.value.sheets[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SheetItem::ColumnGeometry(geometry) => Some((
+                    "column",
+                    geometry.columns.start,
+                    geometry.columns.end,
+                    geometry.width,
+                )),
+                SheetItem::RowGeometry(geometry) => Some((
+                    "row",
+                    geometry.rows.start,
+                    geometry.rows.end,
+                    geometry.height,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            geometries,
+            vec![("column", 2, 2, 12.0), ("row", 2, 2, 20.0)]
+        );
+    }
+
+    #[test]
+    fn negative_and_non_finite_dimensions_remain_invalid_packages() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let canonical = package_text(&exported.value, "xl/worksheets/sheet1.xml");
+        for (kind, value) in [
+            ("row", "-1"),
+            ("row", "NaN"),
+            ("column", "-1"),
+            ("column", "NaN"),
+        ] {
+            let worksheet = if kind == "row" {
+                canonical.replacen("<row r=\"1\">", &format!("<row r=\"1\" ht=\"{value}\">"), 1)
+            } else {
+                canonical.replacen(
+                    "<sheetData>",
+                    &format!(
+                        "<cols><col min=\"1\" max=\"1\" width=\"{value}\"/></cols><sheetData>"
+                    ),
+                    1,
+                )
+            };
+            let bytes = rewrite_package(
+                &exported.value,
+                &[("xl/worksheets/sheet1.xml", &worksheet)],
+                &[],
+            );
+            let error = import_xlsx(&bytes, ConversionLimits::default()).unwrap_err();
+            assert_eq!(
+                error.code,
+                ConvertErrorCode::InvalidPackage,
+                "{kind} {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_dimensions_do_not_bypass_grid_validation() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let canonical = package_text(&exported.value, "xl/worksheets/sheet1.xml");
+        for replacement in [
+            "<cols><col min=\"0\" max=\"1\" width=\"0\"/></cols><sheetData>",
+            "<cols><col min=\"2\" max=\"1\" width=\"0\"/></cols><sheetData>",
+            "<cols><col min=\"1\" max=\"16385\" width=\"0\"/></cols><sheetData>",
+        ] {
+            let worksheet = canonical.replacen("<sheetData>", replacement, 1);
+            let bytes = rewrite_package(
+                &exported.value,
+                &[("xl/worksheets/sheet1.xml", &worksheet)],
+                &[],
+            );
+            let error = import_xlsx(&bytes, ConversionLimits::default()).unwrap_err();
+            assert_eq!(
+                error.code,
+                ConvertErrorCode::InvalidPackage,
+                "{replacement}"
+            );
+        }
+
+        let worksheet = canonical.replacen("<row r=\"1\">", "<row r=\"0\" ht=\"0\">", 1);
+        let bytes = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", &worksheet)],
+            &[],
+        );
+        let error = import_xlsx(&bytes, ConversionLimits::default()).unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::InvalidPackage);
+    }
+
+    #[test]
+    fn worksheet_default_zero_dimensions_are_reported_without_being_expanded() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml").replacen(
+            "<sheetData>",
+            concat!(
+                "<sheetFormatPr defaultRowHeight=\"0\" defaultColWidth=\"0\" ",
+                "zeroHeight=\"1\"/><sheetData>"
+            ),
+            1,
+        );
+        let bytes = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", &worksheet)],
+            &[],
+        );
+
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+        assert!(!imported.report.is_lossless());
+        for feature in [
+            "unknown_worksheet_content",
+            "unsupported_worksheet_attributes",
+        ] {
+            assert!(
+                imported
+                    .report
+                    .outcomes()
+                    .iter()
+                    .any(|outcome| outcome.feature == feature),
+                "missing {feature}: {:?}",
+                imported.report.outcomes()
+            );
+        }
+        assert!(!imported.report.outcomes().iter().any(|outcome| {
+            matches!(
+                outcome.feature.as_str(),
+                "zero_row_height" | "zero_column_width"
+            )
+        }));
+        assert!(!imported.value.sheets[0].items.iter().any(|item| matches!(
+            item,
+            SheetItem::RowGeometry(_) | SheetItem::ColumnGeometry(_)
+        )));
     }
 
     #[test]

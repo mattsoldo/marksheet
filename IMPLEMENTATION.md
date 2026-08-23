@@ -736,6 +736,15 @@ The XLSX converter should initially target:
 - core styles; and
 - row and column geometry.
 
+SpreadsheetML permits `row/@ht` and `col/@width` to contain any XML Schema
+double, while Marksheet geometry requires a positive finite value. The XLSX
+reader therefore accepts a finite zero (including negative zero) but does not
+emit a core geometry declaration for it. It records a dimension-specific
+omission independently of unsupported `hidden`, `bestFit`, or other dimension
+attributes, and applies the same policy when zero appears without `hidden`.
+Negative and non-finite dimensions remain invalid-package errors; the reader
+does not infer individual zero geometry from worksheet-level defaults.
+
 OOXML table geometry is normalized before table materialization. The parser
 validates the unsigned `headerRowCount` and `totalsRowCount` attributes plus
 the minimum range height they require. A header count other than one degrades
