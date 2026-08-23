@@ -97,9 +97,8 @@ fn format_markdown_table(
         {
             output.extend_from_slice(&protected);
         } else {
-            // The original whole-row JSON spelling is the only representation
-            // known to shield the qualified U+2502 without changing Markdown
-            // cell values. Retain it in this rare compatibility case.
+            // Retaining an admitted source spelling is safer than making
+            // canonicalization partial or switching its selected source form.
             output.extend_from_slice(&source[header.span.range()]);
         }
         output.push(b'\n');
@@ -159,12 +158,50 @@ fn canonical_json_shielded_markdown_header(
     header: &MarkdownRecord,
     canonicalize_formulas: bool,
 ) -> Option<Vec<u8>> {
+    let scalars = header
+        .fields
+        .iter()
+        .map(|field| {
+            canonical_scalar(
+                &Value::from_csv_field(&field.decoded),
+                canonicalize_formulas,
+            )
+        })
+        .collect::<Vec<_>>();
+    if !scalars.first()?.starts_with('"') || !scalars.last()?.ends_with('"') {
+        return None;
+    }
+
     let mut candidate = Vec::new();
-    for (index, field) in header.fields.iter().enumerate() {
+    for (index, scalar) in scalars.iter().enumerate() {
         if index != 0 {
             candidate.extend_from_slice(b" | ");
         }
-        format_markdown_field(&mut candidate, &field.decoded, canonicalize_formulas);
+        let mut cursor = 0;
+        while cursor < scalar.len() {
+            let byte = scalar.as_bytes()[cursor];
+            let is_outer_quote = byte == b'"'
+                && ((index == 0 && cursor == 0)
+                    || (index + 1 == scalars.len() && cursor + 1 == scalar.len()));
+            if is_outer_quote {
+                candidate.push(byte);
+                cursor += 1;
+            } else if byte == b'\\' && scalar.as_bytes().get(cursor + 1) == Some(&b'"') {
+                // Markdown preserves a backslash before a quote, while JSON
+                // needs that same pair to keep the quote inside the string.
+                candidate.extend_from_slice(b"\\\"");
+                cursor += 2;
+            } else if byte == b'\\' {
+                // Both grammars decode a doubled backslash to one.
+                candidate.extend_from_slice(b"\\\\");
+                cursor += 1;
+            } else if byte == b'"' || byte == b'|' || byte.is_ascii_control() {
+                return None;
+            } else {
+                candidate.push(byte);
+                cursor += 1;
+            }
+        }
     }
     (serde_json::from_slice::<String>(&candidate).is_ok()
         && std::str::from_utf8(&candidate).is_ok_and(contains_qualified_aligned_delimiter))

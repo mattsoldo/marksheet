@@ -159,6 +159,38 @@ fn canonical_markdown_retains_json_shielding_for_an_aligned_signature() {
 }
 
 #[test]
+fn json_shielded_markdown_header_still_canonicalizes_fields() {
+    let source = "\"A │ \\\"Q\\\" | =sum(A1, A1) | C\"\n--- | --- | ---\n".as_bytes();
+    let document = parse(source);
+    assert_eq!(document.source_form(), SourceForm::MarkdownTable);
+    assert!(!document.has_errors(), "{:?}", document.diagnostics);
+
+    let canonical = canonicalize(&document).unwrap();
+    assert_eq!(
+        canonical,
+        "\"A │ \\\"Q\\\" | =SUM(A1,A1) | C\"\n|---|---|---|\n".as_bytes()
+    );
+    let reparsed = parse(&canonical);
+    assert_eq!(reparsed.source_form(), SourceForm::MarkdownTable);
+    assert!(!reparsed.has_errors(), "{:?}", reparsed.diagnostics);
+    assert_eq!(canonicalize(&reparsed).unwrap(), canonical);
+
+    let before_pipe = "\"A │ B \\\\| C\"\n--- | ---\n".as_bytes();
+    let document = parse(before_pipe);
+    assert_eq!(document.source_form(), SourceForm::MarkdownTable);
+    assert!(!document.has_errors(), "{:?}", document.diagnostics);
+    let canonical = canonicalize(&document).unwrap();
+    assert_eq!(canonical, "\"A │ B \\\\ | C\"\n|---|---|\n".as_bytes());
+    let reparsed = parse(&canonical);
+    assert_eq!(reparsed.source_form(), SourceForm::MarkdownTable);
+    assert_eq!(canonicalize(&reparsed).unwrap(), canonical);
+    assert_eq!(
+        implicit_block(&reparsed).cells[0][0].value,
+        implicit_block(&document).cells[0][0].value
+    );
+}
+
+#[test]
 fn canonical_bare_csv_does_not_accidentally_become_markdown() {
     let document = parse(b"\"A | B\"\n\"--- | ---\"\n");
     assert_eq!(document.source_form(), SourceForm::BareCsv);
