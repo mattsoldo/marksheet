@@ -1778,9 +1778,13 @@ Workbook-scoped names MUST
 claim their identifiers first. Every promoted local name MUST then receive a
 distinct identifier that does not reuse its unqualified XLSX spelling, so an
 unqualified formula on another sheet cannot begin resolving merely because the
-scope was widened. A generated identifier MUST also avoid capturing any
-otherwise-unresolved formula name token, including after disambiguation from a
-table identifier. Formula translation MUST apply Excel's case-insensitive,
+scope was widened. Any destination identifier generated while normalizing or
+disambiguating an XLSX name MUST avoid capturing an otherwise-unresolved
+formula name token, including after disambiguation from a table identifier.
+An unqualified XLSX table display name used as a formula reference MUST be
+translated to that table's assigned `[#Data]` structured reference before this
+generated-name no-capture rule is applied. Formula translation MUST apply
+Excel's case-insensitive,
 local-first lookup: the current sheet's local name shadows a same-spelled
 workbook name, while an explicit `Sheet!Name` reference reaches that sheet's
 local name and loses the now-redundant qualifier. If that referenced sheet has
@@ -1799,11 +1803,15 @@ name. A same-spelled workbook name remains usable from formulas whose Excel
 lookup does not select the omitted local name. Duplicate names are compared
 case-insensitively within each individual local scope; the same spelling MAY
 coexist in different sheet scopes and with a workbook-scoped name.
-A local source spelling that collides case-insensitively with an XLSX table
-display name remains a package namespace conflict. Conversely, an importer
-MUST disambiguate a generated promoted-name identifier that happens to collide
-with a table identifier; it MUST NOT reject otherwise valid source because of
-its own temporary spelling.
+An XLSX defined-name spelling, including a built-in or sheet-scoped spelling,
+that collides case-insensitively with an XLSX table display name remains a
+package namespace conflict, even when that table cannot otherwise be imported.
+Conversely, when the identifier assigned to a global XLSX name or promoted
+local name collides with a retained table identifier, the importer MUST
+disambiguate that name identifier deterministically after table identifiers are
+known. The importer MUST rewrite typed name references in cells and fills to
+the final name identifier, report the name-ID change as an approximation, and
+MUST NOT reject otherwise valid source because of its own temporary spelling.
 
 An XLSX writer MUST produce deterministic package bytes: fixed ZIP member
 order, fixed timestamps, stable relationship identifiers, stable XML attribute

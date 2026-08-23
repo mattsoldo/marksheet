@@ -333,22 +333,38 @@ fn import_xlsx_inner(
     // bodies have to be translated to the Marksheet spelling of the name they
     // reach, and worksheets are parsed first. `import_names` reuses this
     // assignment, so the two views of a name can never disagree.
-    let name_ids = assign_name_identifiers(&workbook_info.names)?;
+    let mut name_ids = assign_name_identifiers(&workbook_info.names)?;
     let mut local_name_ids = assign_local_name_identifiers(
         &workbook_info.names,
         &workbook_info.sheets,
         &name_ids,
         &workbook_part,
     )?;
-    let generated_local_name_spellings: BTreeSet<_> = local_name_ids
-        .by_sheet
+    // Some valid XLSX name spellings need a generated Marksheet identifier
+    // (for example, `My.Sales` becomes `my_sales`). A token that did not
+    // resolve to that XLSX name must keep its #NAME semantics rather than
+    // becoming a reference merely because it happens to spell the generated
+    // destination identifier. Local IDs are all generated for the same reason.
+    let generated_name_spellings: BTreeSet<_> = name_ids
         .iter()
-        .flat_map(|names| names.values())
-        .map(|name| name.as_str().to_owned())
+        .filter(|(source, id)| *source != id.as_str())
+        .map(|(_, id)| id.as_str().to_owned())
+        .chain(
+            local_name_ids
+                .by_sheet
+                .iter()
+                .flat_map(|names| names.values())
+                .map(|name| name.as_str().to_owned()),
+        )
         .collect();
     let mut skipped_sheets = BTreeSet::<SheetId>::new();
     let mut table_ids = BTreeSet::new();
     let mut omitted_tables = BTreeSet::new();
+    // XLSX table display names share a case-insensitive namespace with every
+    // defined name, even if the table itself later degrades to plain cells.
+    // Keep the raw package namespace separate from `table_name_map`, which
+    // deliberately contains only tables Marksheet can represent.
+    let mut raw_table_display_names = BTreeSet::new();
     let mut table_name_map = BTreeMap::<String, TableId>::new();
     let mut table_headers = BTreeMap::<TableId, BTreeSet<String>>::new();
     let mut fill_outcomes = FillOutcomes::new();
@@ -361,6 +377,74 @@ fn import_xlsx_inner(
         .filter(|relationship| relationship.kind.ends_with("/worksheet"))
         .map(|relationship| relationship.target.clone())
         .collect();
+    // Formula bodies are streamed before their worksheet tables are
+    // materialized, but Excel treats a bare table display name as `[#Data]`.
+    // Preflight table names in the same order as the materialization pass so
+    // that typed table references stay distinct from a normalized global name
+    // that temporarily shares its Marksheet spelling.
+    let mut bare_table_names = BTreeMap::<String, TableId>::new();
+    let mut preflight_table_ids = BTreeMap::<String, TableId>::new();
+    let mut preflight_table_count = 0_usize;
+    for source_sheet in &workbook_info.sheets {
+        let relationship = relationship_map
+            .get(source_sheet.relationship.as_str())
+            .ok_or_else(|| invalid(&workbook_part, "sheet relationship is unresolved"))?;
+        if !relationship.kind.ends_with("/worksheet") {
+            continue;
+        }
+        let sheet_part = relationship.target.as_str();
+        let remaining_table_budget = limits.max_tables.saturating_sub(preflight_table_count);
+        let table_relationships = worksheet_table_relationships(
+            package.xml_part(sheet_part, limits)?,
+            sheet_part,
+            remaining_table_budget,
+        )?;
+        if table_relationships.is_empty() {
+            continue;
+        }
+        let rels_part = package.relationship_part_name(sheet_part);
+        let sheet_relationships = package.required_relationships(&rels_part, sheet_part, limits)?;
+        let sheet_relationship_map: BTreeMap<_, _> = sheet_relationships
+            .iter()
+            .map(|relationship| (relationship.id.as_str(), relationship))
+            .collect();
+        for relationship_id in table_relationships {
+            let relationship = sheet_relationship_map
+                .get(relationship_id.as_str())
+                .ok_or_else(|| invalid(sheet_part, "table relationship is unresolved"))?;
+            if !relationship.kind.ends_with("/table") {
+                return Err(invalid(
+                    sheet_part,
+                    "tablePart relationship does not target a table",
+                ));
+            }
+            preflight_table_count = preflight_table_count
+                .checked_add(1)
+                .ok_or_else(|| resource(sheet_part, "workbook table count overflow"))?;
+            if preflight_table_count > limits.max_tables {
+                return Err(resource(
+                    sheet_part,
+                    "workbook table count exceeds the configured limit",
+                ));
+            }
+            let table = parse_table(
+                package.xml_part(&relationship.target, limits)?,
+                &relationship.target,
+                limits,
+            )?;
+            let folded_table_name = table.display_name.to_lowercase();
+            if !raw_table_display_names.insert(folded_table_name.clone()) {
+                return Err(invalid(
+                    &relationship.target,
+                    "duplicate case-insensitive table display name",
+                ));
+            }
+            let table_id =
+                unique_identifier::<TableId>(&table.display_name, "xlsx_table", &mut table_ids)?;
+            bare_table_names.insert(folded_table_name, table_id.clone());
+            preflight_table_ids.insert(relationship.target.clone(), table_id);
+        }
+    }
 
     for (sheet_index, source_sheet) in workbook_info.sheets.iter().enumerate() {
         let relationship = relationship_map
@@ -393,7 +477,8 @@ fn import_xlsx_inner(
             names: &name_ids,
             local_names: &local_name_ids.by_sheet[sheet_index],
             qualified_local_names: &local_name_ids.qualified,
-            generated_local_name_spellings: &generated_local_name_spellings,
+            generated_name_spellings: &generated_name_spellings,
+            bare_table_names: &bare_table_names,
         };
         let context = WorksheetParseContext {
             shared_strings: &shared_strings,
@@ -483,14 +568,13 @@ fn import_xlsx_inner(
                 &mut report,
             );
             let folded_table_name = table.display_name.to_lowercase();
-            if table_name_map.contains_key(&folded_table_name) {
-                return Err(invalid(
-                    &part,
-                    "duplicate case-insensitive table display name",
-                ));
-            }
-            let table_id =
-                unique_identifier::<TableId>(&table.display_name, "xlsx_table", &mut table_ids)?;
+            let table_id = preflight_table_ids.get(&part).cloned().ok_or_else(|| {
+                ConvertError::new(
+                    ConvertErrorCode::Internal,
+                    "preflighted XLSX table is missing its destination identifier",
+                )
+                .at(xlsx_location(&part, None))
+            })?;
             // The table part declares its headers, and the worksheet repeats
             // them as cells. Writers do let the two drift -- a numeric or blank
             // header cell under a named column is common in exported
@@ -828,10 +912,22 @@ fn import_xlsx_inner(
             }
         }
     }
+    let retained_table_ids: BTreeSet<_> = table_name_map
+        .values()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    disambiguate_global_name_ids(
+        &mut name_ids,
+        &local_name_ids,
+        &retained_table_ids,
+        &mut sheets,
+        &workbook_part,
+        limits,
+    )?;
     disambiguate_local_name_ids(
         &mut local_name_ids,
         &name_ids,
-        &table_ids,
+        &retained_table_ids,
         &mut sheets,
         &workbook_part,
         limits,
@@ -842,6 +938,7 @@ fn import_xlsx_inner(
         &local_name_ids,
         &workbook_info.sheets,
         &sheet_ids,
+        &raw_table_display_names,
         &table_name_map,
         &table_headers,
         &skipped_sheets,
@@ -2291,9 +2388,52 @@ struct FormulaNames<'a> {
     /// Sheet-label/name pairs for local defined names, including promoted and
     /// ultimately omitted targets, used by explicit `Sheet!Name` references.
     qualified_local_names: &'a BTreeMap<(String, String), NameId>,
-    /// Generated local IDs that must not capture an otherwise unresolved bare
-    /// XLSX name token on a sheet where the local is not visible.
-    generated_local_name_spellings: &'a BTreeSet<String>,
+    /// Generated destination IDs that must not capture an otherwise
+    /// unresolved bare XLSX name token. This includes local-name promotion and
+    /// normalized global XLSX names whose spelling cannot be reused directly.
+    generated_name_spellings: &'a BTreeSet<String>,
+    /// Raw XLSX table display names and their final destination IDs. A bare
+    /// table name is Excel's shorthand for its data body, not a defined name.
+    bare_table_names: &'a BTreeMap<String, TableId>,
+}
+
+/// Lists a worksheet's table relationships before formulas are translated.
+///
+/// A bare Excel table name is an implicit `[#Data]` reference. Table IDs must
+/// therefore be assigned in the same worksheet/table order before the
+/// streaming formula pass, even though table materialization still happens
+/// after the cells have been read.
+fn worksheet_table_relationships(
+    bytes: &[u8],
+    part: &str,
+    max_relationships: usize,
+) -> Result<Vec<String>, ConvertError> {
+    let prepared = prepare_consumed_part(bytes, part)?;
+    let bytes = prepared.bytes.as_ref();
+    validate_consumed_part_namespaces(bytes, part)?;
+    let mut reader = Reader::from_reader(bytes);
+    let mut relationships = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element) | Event::Empty(element))
+                if local_name(element.name().as_ref()) == b"tablePart" =>
+            {
+                if relationships.len() >= max_relationships {
+                    return Err(resource(
+                        part,
+                        "workbook table count exceeds the configured limit",
+                    ));
+                }
+                relationships.push(required_attribute(&reader, &element, b"id", part)?);
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => {
+                return Err(invalid(part, &format!("malformed worksheet XML: {error}")));
+            }
+        }
+    }
+    Ok(relationships)
 }
 
 fn parse_worksheet(
@@ -3982,6 +4122,61 @@ fn collect_formula_identifiers(formula: &str, spellings: &mut BTreeSet<String>) 
     }
 }
 
+/// Workbook names are assigned before the streaming worksheet pass, while
+/// table IDs are learned from worksheet relationships. If a global defined
+/// name's assigned Marksheet ID collides with a retained table ID, retain both
+/// by renaming only the destination name after tables are known. The source
+/// XLSX namespace remains validated separately in `import_names`.
+///
+/// The replacement allocator reserves every identifier-like token already in
+/// a translated formula. Otherwise, a previously unresolved Excel token could
+/// become a reference merely because this delayed repair happened to choose
+/// its spelling.
+fn disambiguate_global_name_ids(
+    global_names: &mut BTreeMap<String, NameId>,
+    local_names: &LocalNameIdentifiers,
+    table_ids: &BTreeSet<String>,
+    sheets: &mut [Sheet],
+    workbook_part: &str,
+    limits: ConversionLimits,
+) -> Result<(), ConvertError> {
+    if !global_names
+        .values()
+        .any(|id| table_ids.contains(id.as_str()))
+    {
+        return Ok(());
+    }
+    let formula_name_spellings = formula_identifier_spellings(sheets);
+    let mut used: BTreeSet<_> = global_names
+        .values()
+        .map(|name| name.as_str().to_owned())
+        .chain(table_ids.iter().cloned())
+        .chain(formula_name_spellings)
+        .chain(
+            local_names
+                .by_sheet
+                .iter()
+                .flat_map(|names| names.values())
+                .map(|name| name.as_str().to_owned()),
+        )
+        .collect();
+    let mut renamed = BTreeMap::<NameId, NameId>::new();
+    for id in global_names.values_mut() {
+        if !table_ids.contains(id.as_str()) {
+            continue;
+        }
+        let replacement =
+            unique_identifier::<NameId>(&format!("{}_name", id.as_str()), "xlsx_name", &mut used)?;
+        renamed.insert(id.clone(), replacement.clone());
+        *id = replacement;
+    }
+    let rewrites: Vec<_> = renamed
+        .into_iter()
+        .map(|(from, to)| FormulaRewrite::RenameName { from, to })
+        .collect();
+    rewrite_sheet_name_ids(sheets, &rewrites, workbook_part, limits)
+}
+
 /// Local IDs are assigned before worksheet tables are known because formulas
 /// need them during the streaming sheet pass. If a later table happens to
 /// claim the same normalized ID, rename only that generated local ID and every
@@ -4042,19 +4237,28 @@ fn disambiguate_local_name_ids(
         .into_iter()
         .map(|(from, to)| FormulaRewrite::RenameName { from, to })
         .collect();
+    rewrite_sheet_name_ids(sheets, &rewrites, workbook_part, limits)
+}
+
+fn rewrite_sheet_name_ids(
+    sheets: &mut [Sheet],
+    rewrites: &[FormulaRewrite],
+    workbook_part: &str,
+    limits: ConversionLimits,
+) -> Result<(), ConvertError> {
     for sheet in sheets {
         for item in &mut sheet.items {
             match item {
                 SheetItem::Block(block) => {
-                    rewrite_block_name_ids(block, &rewrites, workbook_part, limits)?;
+                    rewrite_block_name_ids(block, rewrites, workbook_part, limits)?;
                 }
                 SheetItem::Table(table) => {
-                    rewrite_block_name_ids(&mut table.block, &rewrites, workbook_part, limits)?;
+                    rewrite_block_name_ids(&mut table.block, rewrites, workbook_part, limits)?;
                 }
                 SheetItem::Fill(fill) => {
                     rewrite_imported_formula_ids(
                         &mut fill.formula,
-                        &rewrites,
+                        rewrites,
                         workbook_part,
                         limits,
                     )?;
@@ -4091,14 +4295,14 @@ fn rewrite_imported_formula_ids(
     let rewritten = rewrite_formula(formula, rewrites).map_err(|error| {
         ConvertError::new(
             ConvertErrorCode::Internal,
-            format!("generated local-name ID could not be rewritten safely: {error}"),
+            format!("defined-name ID could not be rewritten safely: {error}"),
         )
         .at(xlsx_location(workbook_part, None))
     })?;
     if rewritten.source.as_str().len() > limits.max_string_bytes {
         return Err(resource(
             workbook_part,
-            "local-name ID disambiguation exceeds the formula string limit",
+            "defined-name ID disambiguation exceeds the formula string limit",
         ));
     }
     *formula = rewritten.source;
@@ -4112,6 +4316,7 @@ fn import_names(
     local_name_ids: &LocalNameIdentifiers,
     source_sheets: &[WorkbookSheet],
     sheet_ids: &[SheetId],
+    raw_table_display_names: &BTreeSet<String>,
     tables: &BTreeMap<String, TableId>,
     table_headers: &BTreeMap<TableId, BTreeSet<String>>,
     skipped_sheets: &BTreeSet<SheetId>,
@@ -4127,6 +4332,12 @@ fn import_names(
             || source.name.clone(),
             |sheet_index| format!("{}!{}", source_sheets[sheet_index].label, source.name),
         );
+        if raw_table_display_names.contains(&folded) {
+            return Err(invalid(
+                workbook_part,
+                "defined names and table display names share a case-insensitive namespace",
+            ));
+        }
         if is_builtin_defined_name(&source.name) {
             let scope = if source.local_sheet.is_some() {
                 "sheet-scoped"
@@ -4159,12 +4370,6 @@ fn import_names(
             return Err(invalid(
                 workbook_part,
                 "duplicate case-insensitive defined name",
-            ));
-        }
-        if tables.contains_key(&folded) {
-            return Err(invalid(
-                workbook_part,
-                "defined names and table display names share a case-insensitive namespace",
             ));
         }
         // The identifier is claimed even when the target turns out to be
@@ -5968,7 +6173,10 @@ fn translate_excel_formula(formula: &str, names: FormulaNames<'_>) -> String {
             // or a table, never a defined-name reference, even when a name
             // happens to share its spelling.
             let folded = word.to_lowercase();
-            let opens_call_or_selector = word_opens_call_or_selector(bytes, index);
+            let following = word_following_delimiter(bytes, index);
+            let opens_function = following == Some(b'(');
+            let opens_selector = following == Some(b'[');
+            let opens_call_or_selector = opens_function || opens_selector;
             let renamed = names
                 .local_names
                 .get(&folded)
@@ -5976,13 +6184,24 @@ fn translate_excel_formula(formula: &str, names: FormulaNames<'_>) -> String {
                 .filter(|_| !opens_call_or_selector);
             if let Some(renamed) = renamed {
                 output.push_str(renamed.as_str());
-            } else if !opens_call_or_selector
-                && names.generated_local_name_spellings.contains(&folded)
-            {
-                // This token did not resolve to a name in Excel's current
-                // scope. Preserve its #NAME semantics instead of letting an
-                // importer-generated promoted ID capture it later.
-                output.push_str("#NAME?");
+            } else if !opens_function {
+                if let Some(table) = names.bare_table_names.get(&folded) {
+                    // In Excel, a table display name by itself refers to its
+                    // data body. Normalize an explicit selector to the
+                    // assigned table ID too, then make only the bare form
+                    // explicit.
+                    output.push_str(table.as_str());
+                    if !opens_selector {
+                        output.push_str("[#Data]");
+                    }
+                } else if !opens_selector && names.generated_name_spellings.contains(&folded) {
+                    // This token did not resolve to a name in Excel's current
+                    // scope. Preserve its #NAME semantics instead of letting
+                    // an importer-generated promoted ID capture it later.
+                    output.push_str("#NAME?");
+                } else {
+                    output.push_str(word);
+                }
             } else {
                 output.push_str(word);
             }
@@ -6048,10 +6267,14 @@ fn qualified_local_reference<'a>(
 /// True when the token that follows the word ending at `index` makes that word
 /// a function call or a structured reference.
 fn word_opens_call_or_selector(bytes: &[u8], index: usize) -> bool {
+    matches!(word_following_delimiter(bytes, index), Some(b'(' | b'['))
+}
+
+fn word_following_delimiter(bytes: &[u8], index: usize) -> Option<u8> {
     bytes[index..]
         .iter()
         .find(|byte| !byte.is_ascii_whitespace())
-        .is_some_and(|byte| matches!(byte, b'(' | b'['))
+        .copied()
 }
 
 fn parse_structured_name(expression: &str) -> Option<(String, String)> {
@@ -6307,13 +6530,15 @@ mod tests {
     static NO_DEFINED_NAMES: BTreeMap<String, NameId> = BTreeMap::new();
     static NO_QUALIFIED_LOCAL_NAMES: BTreeMap<(String, String), NameId> = BTreeMap::new();
     static NO_GENERATED_LOCAL_NAMES: BTreeSet<String> = BTreeSet::new();
+    static NO_TABLE_NAMES: BTreeMap<String, TableId> = BTreeMap::new();
     const fn no_formula_names() -> FormulaNames<'static> {
         FormulaNames {
             sheets: &NO_SHEET_LABELS,
             names: &NO_DEFINED_NAMES,
             local_names: &NO_DEFINED_NAMES,
             qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
-            generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+            generated_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+            bare_table_names: &NO_TABLE_NAMES,
         }
     }
 
@@ -6335,7 +6560,8 @@ mod tests {
                 names: &names,
                 local_names: &NO_DEFINED_NAMES,
                 qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
-                generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                generated_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                bare_table_names: &NO_TABLE_NAMES,
             },
             date_1904: false,
             limits,
@@ -6369,12 +6595,14 @@ mod tests {
         let name_ids = assign_name_identifiers(names)?;
         let local_name_ids =
             assign_local_name_identifiers(names, source_sheets, &name_ids, "xl/workbook.xml")?;
+        let raw_table_display_names: BTreeSet<_> = tables.keys().cloned().collect();
         import_names(
             names,
             &name_ids,
             &local_name_ids,
             source_sheets,
             sheet_ids,
+            &raw_table_display_names,
             tables,
             table_headers,
             skipped_sheets,
@@ -8438,7 +8666,8 @@ mod tests {
                 names: &defined_names,
                 local_names: &NO_DEFINED_NAMES,
                 qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
-                generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                generated_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                bare_table_names: &NO_TABLE_NAMES,
             },
             date_1904: false,
             limits: ConversionLimits::default(),
@@ -9569,7 +9798,8 @@ mod tests {
                 names: &defined_names,
                 local_names: &NO_DEFINED_NAMES,
                 qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
-                generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                generated_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                bare_table_names: &NO_TABLE_NAMES,
             },
             date_1904: false,
             limits: ConversionLimits::default(),
@@ -10050,6 +10280,165 @@ mod tests {
     }
 
     #[test]
+    fn generated_global_id_is_rewritten_around_a_later_table_collision() {
+        let temporary = NameId::parse("my_sales").unwrap();
+        let table = TableId::parse("my_sales").unwrap();
+        let mut globals = BTreeMap::from([("my.sales".to_owned(), temporary.clone())]);
+        let locals = LocalNameIdentifiers {
+            by_sheet: Vec::new(),
+            qualified: BTreeMap::new(),
+        };
+        let mut sheets = vec![Sheet {
+            id: SheetId::parse("data").unwrap(),
+            label: "Data".to_owned(),
+            items: vec![
+                SheetItem::Block(
+                    Block::new(
+                        Coordinate::parse("A1").unwrap(),
+                        vec![vec![
+                            Cell::new(Value::Formula(
+                                FormulaSource::new(format!("={temporary}+1")).unwrap(),
+                            )),
+                            Cell::new(Value::Formula(
+                                FormulaSource::new(format!("={temporary}_name+2")).unwrap(),
+                            )),
+                        ]],
+                    )
+                    .unwrap(),
+                ),
+                SheetItem::Table(Table {
+                    id: table.clone(),
+                    block: Block::new(
+                        Coordinate::parse("A3").unwrap(),
+                        vec![vec![Cell::new(Value::Formula(
+                            FormulaSource::new(format!("={temporary}+3")).unwrap(),
+                        ))]],
+                    )
+                    .unwrap(),
+                    origin: None,
+                }),
+                SheetItem::Fill(Fill {
+                    target: FillTarget::Range(Range::parse("A5:A6").unwrap()),
+                    formula: FormulaSource::new(format!("={temporary}+4")).unwrap(),
+                    origin: None,
+                }),
+            ],
+            origin: None,
+        }];
+
+        disambiguate_global_name_ids(
+            &mut globals,
+            &locals,
+            &BTreeSet::from([table.as_str().to_owned()]),
+            &mut sheets,
+            "xl/workbook.xml",
+            ConversionLimits::default(),
+        )
+        .unwrap();
+
+        let final_id = &globals["my.sales"];
+        assert_ne!(final_id, &temporary);
+        assert_ne!(final_id.as_str(), format!("{temporary}_name"));
+        let SheetItem::Block(block) = &sheets[0].items[0] else {
+            panic!("missing block")
+        };
+        assert_eq!(
+            block.cells[0][0].value,
+            Value::Formula(FormulaSource::new(format!("={final_id}+1")).unwrap())
+        );
+        assert_eq!(
+            block.cells[0][1].value,
+            Value::Formula(FormulaSource::new(format!("={temporary}_name+2")).unwrap()),
+            "a delayed generated ID must not capture an unresolved formula token"
+        );
+        let SheetItem::Table(table) = &sheets[0].items[1] else {
+            panic!("missing table")
+        };
+        assert_eq!(
+            table.block.cells[0][0].value,
+            Value::Formula(FormulaSource::new(format!("={final_id}+3")).unwrap())
+        );
+        let SheetItem::Fill(fill) = &sheets[0].items[2] else {
+            panic!("missing fill")
+        };
+        assert_eq!(
+            fill.formula,
+            FormulaSource::new(format!("={final_id}+4")).unwrap()
+        );
+    }
+
+    #[test]
+    fn normalized_global_id_never_captures_an_unresolved_xlsx_name() {
+        let names = BTreeMap::from([("my.sales".to_owned(), NameId::parse("my_sales").unwrap())]);
+        let generated = BTreeSet::from(["my_sales".to_owned()]);
+        assert_eq!(
+            translate_excel_formula(
+                "my_sales+1",
+                FormulaNames {
+                    sheets: &NO_SHEET_LABELS,
+                    names: &names,
+                    local_names: &NO_DEFINED_NAMES,
+                    qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
+                    generated_name_spellings: &generated,
+                    bare_table_names: &NO_TABLE_NAMES,
+                },
+            ),
+            "=#NAME?+1",
+            "the valid XLSX name My.Sales does not make my_sales resolve"
+        );
+    }
+
+    #[test]
+    fn bare_table_name_precedes_the_generated_global_name_guard() {
+        let names = BTreeMap::from([("my.sales".to_owned(), NameId::parse("my_sales").unwrap())]);
+        let generated = BTreeSet::from(["my_sales".to_owned()]);
+        let tables = BTreeMap::from([
+            ("my_sales".to_owned(), TableId::parse("my_sales").unwrap()),
+            ("my.sales".to_owned(), TableId::parse("my_sales").unwrap()),
+        ]);
+        assert_eq!(
+            translate_excel_formula(
+                "SUM(my_sales)",
+                FormulaNames {
+                    sheets: &NO_SHEET_LABELS,
+                    names: &names,
+                    local_names: &NO_DEFINED_NAMES,
+                    qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
+                    generated_name_spellings: &generated,
+                    bare_table_names: &tables,
+                },
+            ),
+            "=SUM(my_sales[#Data])"
+        );
+        assert_eq!(
+            translate_excel_formula(
+                "SUM(My.Sales[Amount])",
+                FormulaNames {
+                    sheets: &NO_SHEET_LABELS,
+                    names: &names,
+                    local_names: &NO_DEFINED_NAMES,
+                    qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
+                    generated_name_spellings: &generated,
+                    bare_table_names: &tables,
+                },
+            ),
+            "=SUM(my_sales[Amount])"
+        );
+    }
+
+    #[test]
+    fn table_relationship_preflight_obeys_the_remaining_table_budget() {
+        let error = worksheet_table_relationships(
+            b"<worksheet><tableParts><tablePart id=\"rId1\"/><tablePart id=\"rId2\"/></tableParts></worksheet>",
+            "xl/worksheets/sheet1.xml",
+            1,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::ResourceLimit);
+        assert!(error.message.contains("table count"));
+    }
+
+    #[test]
     fn import_resource_and_grid_limits_cover_all_semantic_tables() {
         let limits = ConversionLimits {
             max_shared_strings: 0,
@@ -10102,7 +10491,8 @@ mod tests {
                 names: &defined_names,
                 local_names: &NO_DEFINED_NAMES,
                 qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
-                generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                generated_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                bare_table_names: &NO_TABLE_NAMES,
             },
             date_1904: false,
             limits: ConversionLimits::default(),
@@ -10186,6 +10576,101 @@ mod tests {
             }],
             ..Workbook::default()
         }
+    }
+
+    fn global_name_table_collision_package() -> Vec<u8> {
+        // Marksheet itself correctly forbids a table and name with the same
+        // ID, so start with a distinct source name and alter only the OOXML
+        // definedName spelling to the valid Excel name that normalizes onto
+        // the table's destination ID.
+        let source = Workbook {
+            names: vec![Name {
+                id: NameId::parse("my_sales_name").unwrap(),
+                target: NameTarget::Cell(SheetCoordinate {
+                    sheet: SheetId::parse("data").unwrap(),
+                    coordinate: Coordinate::parse("A2").unwrap(),
+                }),
+                origin: None,
+            }],
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "data".to_owned(),
+                items: vec![
+                    SheetItem::Table(Table {
+                        id: TableId::parse("my_sales").unwrap(),
+                        block: Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![
+                                vec![
+                                    Cell::new(Value::Text("Amount".to_owned())),
+                                    Cell::new(Value::Text("Computed".to_owned())),
+                                ],
+                                vec![Cell::new(Value::Number(10.0)), Cell::new(Value::Blank)],
+                            ],
+                        )
+                        .unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Fill(Fill {
+                        target: FillTarget::TableColumn {
+                            table: TableId::parse("my_sales").unwrap(),
+                            header: "Computed".to_owned(),
+                        },
+                        formula: FormulaSource::new("=my_sales_name*2").unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("D1").unwrap(),
+                            vec![vec![Cell::new(Value::Formula(
+                                FormulaSource::new("=my_sales_name+1").unwrap(),
+                            ))]],
+                        )
+                        .unwrap(),
+                    ),
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("D2").unwrap(),
+                            vec![vec![Cell::new(Value::Formula(
+                                FormulaSource::new("=SUM(my_sales[Amount])").unwrap(),
+                            ))]],
+                        )
+                        .unwrap(),
+                    ),
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("H1").unwrap(),
+                            vec![vec![Cell::new(Value::Formula(
+                                FormulaSource::new("=SUM(my_sales[#Data])").unwrap(),
+                            ))]],
+                        )
+                        .unwrap(),
+                    ),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let workbook = package_text(&exported.value, "xl/workbook.xml")
+            .replace("name=\"my_sales_name\"", "name=\"My.Sales\"");
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml")
+            .replace("<f>my_sales_name+1</f>", "<f>My.Sales+1</f><v>999</v>")
+            .replace(
+                "<f>SUM(my_sales[#Data])</f>",
+                "<f>SUM(my_sales)</f><v>5</v>",
+            );
+        let table = package_text(&exported.value, "xl/tables/table1.xml")
+            .replace("my_sales_name*2", "My.Sales*2");
+        rewrite_package(
+            &exported.value,
+            &[
+                ("xl/workbook.xml", &workbook),
+                ("xl/worksheets/sheet1.xml", &worksheet),
+                ("xl/tables/table1.xml", &table),
+            ],
+            &[],
+        )
     }
 
     fn local_name_package(target: &str) -> Vec<u8> {
@@ -10281,6 +10766,139 @@ mod tests {
                 })
             })
             .unwrap_or_else(|| panic!("missing {sheet}!{cell}"))
+    }
+
+    #[test]
+    fn normalized_global_name_and_table_ids_are_disambiguated_and_round_trip() {
+        let imported = import_xlsx(
+            &global_name_table_collision_package(),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+
+        assert!(imported.value.sheets[0].items.iter().any(
+            |item| matches!(item, SheetItem::Table(table) if table.id.as_str() == "my_sales")
+        ));
+        assert_eq!(imported.value.names.len(), 1);
+        let name = &imported.value.names[0];
+        assert_eq!(name.id.as_str(), "my_sales_name");
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "D1"),
+            &Value::Formula(FormulaSource::new(format!("={}+1", name.id)).unwrap())
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "D2"),
+            &Value::Formula(FormulaSource::new("=SUM(my_sales[Amount])").unwrap()),
+            "a structured table reference must not be renamed as a name"
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "H1"),
+            &Value::Formula(FormulaSource::new("=SUM(my_sales[#Data])").unwrap()),
+            "a bare table name must remain a table-data reference rather than a generated name"
+        );
+        assert_eq!(
+            imported.value.sheets[0]
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    SheetItem::Fill(fill) => Some(&fill.formula),
+                    _ => None,
+                }),
+            Some(&FormulaSource::new(format!("={}*2", name.id)).unwrap()),
+            "a calculated-column fill must receive the same typed name rewrite"
+        );
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "named_ranges"
+                && outcome.outcome == crate::FeatureOutcome::Approximated
+                && outcome.detail.as_deref().is_some_and(|detail| {
+                    detail.contains("My.Sales") && detail.contains("my_sales_name")
+                })
+        }));
+        assert!(!imported.report.is_lossless());
+        assert!(imported.report.outcomes().iter().all(|outcome| {
+            !matches!(
+                outcome.outcome,
+                crate::FeatureOutcome::Omitted | crate::FeatureOutcome::Unsupported
+            )
+        }));
+        assert!(imported.report.outcomes().iter().all(|outcome| {
+            outcome.feature != "named_ranges"
+                || !outcome
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.ends_with("assigned Marksheet ID my_sales"))
+        }));
+
+        let engine = ReferenceCalcEngine;
+        let prepared = engine.prepare(&imported.value, CalcLimits::default());
+        assert!(
+            prepared.diagnostics.is_empty(),
+            "{:?}",
+            prepared.diagnostics
+        );
+        let mut calculation = prepared.calculation.unwrap();
+        for (cell, expected) in [("B2", 20.0), ("D1", 11.0), ("D2", 10.0), ("H1", 30.0)] {
+            let result = engine.calculate(
+                &mut calculation,
+                &CalculationRequest::new(
+                    SheetId::parse("data").unwrap(),
+                    Range::parse(cell).unwrap(),
+                ),
+            );
+            assert_eq!(result.cells[0].value, CalcValue::Number(expected), "{cell}");
+        }
+
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        assert!(
+            reexported.report.is_lossless(),
+            "{:?}",
+            reexported.report.outcomes()
+        );
+        let reimported = import_xlsx(&reexported.value, ConversionLimits::default()).unwrap();
+        assert!(
+            reimported.report.is_lossless(),
+            "{:?}",
+            reimported.report.outcomes()
+        );
+        assert_eq!(reimported.value.names[0].id.as_str(), "my_sales_name");
+        assert!(reimported.value.sheets[0].items.iter().any(
+            |item| matches!(item, SheetItem::Table(table) if table.id.as_str() == "my_sales")
+        ));
+        assert_eq!(
+            imported_cell_value(&reimported.value, "data", "D1"),
+            &Value::Formula(FormulaSource::new("=my_sales_name+1").unwrap())
+        );
+        assert_eq!(
+            imported_cell_value(&reimported.value, "data", "H1"),
+            &Value::Formula(FormulaSource::new("=SUM(my_sales[#Data])").unwrap())
+        );
+        assert_eq!(
+            reimported.value.sheets[0]
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    SheetItem::Fill(fill) => Some(&fill.formula),
+                    _ => None,
+                }),
+            Some(&FormulaSource::new("=my_sales_name*2").unwrap())
+        );
+        let prepared = engine.prepare(&reimported.value, CalcLimits::default());
+        assert!(
+            prepared.diagnostics.is_empty(),
+            "{:?}",
+            prepared.diagnostics
+        );
+        let mut calculation = prepared.calculation.unwrap();
+        for (cell, expected) in [("B2", 20.0), ("D1", 11.0), ("D2", 10.0), ("H1", 30.0)] {
+            let result = engine.calculate(
+                &mut calculation,
+                &CalculationRequest::new(
+                    SheetId::parse("data").unwrap(),
+                    Range::parse(cell).unwrap(),
+                ),
+            );
+            assert_eq!(result.cells[0].value, CalcValue::Number(expected), "{cell}");
+        }
     }
 
     #[test]
@@ -10754,7 +11372,7 @@ mod tests {
                         Block::new(
                             Coordinate::parse("D1").unwrap(),
                             vec![vec![Cell::new(Value::Formula(
-                                FormulaSource::new("=SUM(sales[Amount])").unwrap(),
+                                FormulaSource::new("=SUM(sales[#Data])").unwrap(),
                             ))]],
                         )
                         .unwrap(),
@@ -10767,7 +11385,16 @@ mod tests {
         let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
         let table = package_text(&exported.value, "xl/tables/table1.xml")
             .replace("name=\"Amount\"", "name=\"Different\"");
-        let bytes = rewrite_package(&exported.value, &[("xl/tables/table1.xml", &table)], &[]);
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml")
+            .replace("<f>SUM(sales[#Data])</f>", "<f>SUM(sales)</f>");
+        let bytes = rewrite_package(
+            &exported.value,
+            &[
+                ("xl/tables/table1.xml", &table),
+                ("xl/worksheets/sheet1.xml", &worksheet),
+            ],
+            &[],
+        );
         let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
 
         assert!(
@@ -11237,17 +11864,16 @@ mod tests {
         );
     }
 
-    /// Two identifier namespaces colliding is a property of the package, not
-    /// of one name's target, so it stays fatal even when that name's target is
-    /// itself unimportable: the omitted name still claims the identifier every
-    /// formula body reaching it was rewritten to spell.
+    /// A true XLSX source-namespace collision remains fatal. This is distinct
+    /// from two valid source spellings merely normalizing to one destination
+    /// Marksheet identifier.
     #[test]
-    fn a_name_colliding_with_a_table_id_is_fatal_even_when_its_target_is_omitted() {
+    fn a_source_name_colliding_with_a_table_display_name_is_fatal() {
         let mut report =
             ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
         let error = import_defined_names(
             &[DefinedName {
-                name: "My.Sales".to_owned(),
+                name: "MY_SALES".to_owned(),
                 expression: "Data!$A:$A".to_owned(),
                 local_sheet: None,
             }],
@@ -11256,7 +11882,7 @@ mod tests {
                 relationship: "rId1".to_owned(),
             }],
             &[SheetId::parse("data").unwrap()],
-            &BTreeMap::from([("my sales".to_owned(), TableId::parse("my_sales").unwrap())]),
+            &BTreeMap::from([("my_sales".to_owned(), TableId::parse("my_sales").unwrap())]),
             &BTreeMap::new(),
             &BTreeSet::new(),
             &mut report,
@@ -11264,10 +11890,29 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(error.code, ConvertErrorCode::InvalidPackage);
+        assert!(error.message.contains("share a case-insensitive namespace"));
+    }
+
+    #[test]
+    fn raw_table_namespace_is_preserved_when_the_table_is_omitted() {
+        let package = global_name_table_collision_package();
+        let workbook = package_text(&package, "xl/workbook.xml")
+            .replace("name=\"My.Sales\"", "name=\"MY_SALES\"");
+        let table = package_text(&package, "xl/tables/table1.xml")
+            .replace("name=\"Amount\"", "name=\"Different\"");
+        let bytes = rewrite_package(
+            &package,
+            &[
+                ("xl/workbook.xml", &workbook),
+                ("xl/tables/table1.xml", &table),
+            ],
+            &[],
+        );
+
+        let error = import_xlsx(&bytes, ConversionLimits::default()).unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::InvalidPackage);
         assert!(
-            error
-                .message
-                .contains("collide after identifier normalization"),
+            error.message.contains("share a case-insensitive namespace"),
             "{}",
             error.message
         );
@@ -11360,7 +12005,8 @@ mod tests {
                 names: &names,
                 local_names: &NO_DEFINED_NAMES,
                 qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
-                generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                generated_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                bare_table_names: &NO_TABLE_NAMES,
             },
         );
 
@@ -11487,7 +12133,8 @@ mod tests {
                     names: &names,
                     local_names: &NO_DEFINED_NAMES,
                     qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
-                    generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                    generated_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                    bare_table_names: &NO_TABLE_NAMES,
                 },
             ),
             "=SUM(sales[Total])+named_total"
@@ -12284,7 +12931,8 @@ mod tests {
                     names: &names,
                     local_names: &NO_DEFINED_NAMES,
                     qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
-                    generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                    generated_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                    bare_table_names: &NO_TABLE_NAMES,
                 },
             ),
             "=SUM(escaped_total)"
@@ -12303,7 +12951,8 @@ mod tests {
                     names: &names,
                     local_names: &NO_DEFINED_NAMES,
                     qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
-                    generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                    generated_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                    bare_table_names: &NO_TABLE_NAMES,
                 },
             ),
             "=#REF!+named_ref"

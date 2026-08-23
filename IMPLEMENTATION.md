@@ -842,12 +842,17 @@ the unsupported-formula path rather than letting the caller's local overlay or
 a same-spelled global capture the trailing word. If a generated local ID later
 collides with a table ID learned from the worksheet relationships, the importer
 assigns a new ID and uses the typed formula rewriter across cells, tables, and
-fills; identifier-like tokens already present in formulas are reserved from the
-replacement-ID allocator. Formula translation also preserves `#NAME?`
-semantics when an otherwise-unresolved bare token happens to equal an initial
-generated local ID. Thus promotion never makes an unrelated formula begin
-resolving, and the importer never rejects valid source because of its own
-temporary spelling.
+fills. The same delayed repair applies when the Marksheet ID assigned to a
+global defined name collides with a retained table ID. Identifier-like tokens
+already present in formulas are reserved from either replacement-ID allocator.
+Formula translation also preserves `#NAME?` semantics when an
+otherwise-unresolved bare token happens to equal an initial generated local or
+normalized global ID. Thus promotion and name normalization never make an
+unrelated formula begin resolving, and the importer never rejects valid source
+because of its own temporary spelling. Before applying that guard, a preflight
+of worksheet table relationships translates a bare XLSX table display name to
+the table's typed `[#Data]` reference, preventing it from being mistaken for a
+same-spelled generated name.
 
 A representable fully absolute local cell, fully absolute finite range, or
 table-column target becomes an ordinary Marksheet `Name`, with one
@@ -860,9 +865,10 @@ per-name omission path, and only formulas whose Excel lookup selected that
 local ID are replaced with `#NAME?`; a same-spelled global remains live on
 other sheets. Case-insensitive duplicates are fatal within one local scope,
 while equal spellings in different sheets or between a sheet and the workbook
-are valid and map to distinct IDs. A local source spelling that collides with a
-table display name remains a package namespace conflict, independent of the
-generated ID.
+are valid and map to distinct IDs. A source defined-name spelling that collides
+case-insensitively with a table display name remains a package namespace
+conflict, independent of the generated ID and even if the table later degrades
+to plain cells.
 
 A defined name whose target Marksheet cannot express — a whole-column or
 whole-row range, a multi-area target, a reference to an unknown sheet or table,
@@ -878,9 +884,11 @@ only formula outcome the affected location keeps: names resolve after every
 sheet has been read, so the substitution retracts the translation the first pass
 recorded for the same formula rather than leaving the report claiming both.
 Package-level defects such as malformed XML, duplicate case-insensitive names,
-or a name that collides with a table identifier after normalization remain
-conversion failures — the collision is a property of the identifier namespace,
-so it is fatal even when that name's own target is unimportable.
+or a source defined-name spelling that collides case-insensitively with a raw
+table display name remain conversion failures, even when the table itself was
+omitted or the name's own target is unimportable. A collision created solely by
+the final Marksheet name-ID assignment is instead repaired deterministically
+and reported as a name approximation.
 
 Reaching a name at all requires rewriting the formula body. Excel spells sheet
 labels and defined names case-insensitively, while portable-a1@1 requires the
