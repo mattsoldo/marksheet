@@ -3018,7 +3018,7 @@ fn parse_worksheet(
                         if let Some(cell) = &mut cell {
                             cell.has_formula = true;
                             cell.source_has_formula = true;
-                            cell.formula_kind = attribute(&reader, &element, b"t", part)?;
+                            cell.formula_kind = worksheet_formula_kind(&reader, &element, part)?;
                             cell.shared_formula_index = shared_formula_index(
                                 &reader,
                                 &element,
@@ -3183,7 +3183,7 @@ fn parse_worksheet(
                         if let Some(cell) = &mut cell {
                             cell.has_formula = true;
                             cell.source_has_formula = true;
-                            cell.formula_kind = attribute(&reader, &element, b"t", part)?;
+                            cell.formula_kind = worksheet_formula_kind(&reader, &element, part)?;
                             cell.shared_formula_index = shared_formula_index(
                                 &reader,
                                 &element,
@@ -7169,6 +7169,115 @@ fn record_unsupported_dimension_attributes(
     Ok(())
 }
 
+/// Normalizes the default OOXML formula mode away, while refusing a mode whose
+/// storage semantics the importer does not understand. `t="normal"` is
+/// explicitly equivalent to an absent `t`; retaining that spelling as a
+/// distinct mode would make an otherwise ordinary formula look flattened.
+fn worksheet_formula_kind(
+    reader: &Reader<&[u8]>,
+    element: &quick_xml::events::BytesStart<'_>,
+    part: &str,
+) -> Result<Option<String>, ConvertError> {
+    let kind = attribute(reader, element, b"t", part)?;
+    match kind.as_deref() {
+        None | Some("normal") => Ok(None),
+        Some("shared" | "array" | "dataTable") => Ok(kind),
+        Some(other) => Err(invalid(
+            part,
+            &format!("unsupported XLSX formula type {other:?}"),
+        )),
+    }
+}
+
+/// Validates formula metadata that has either no portable semantic effect
+/// (`ca`, array-only `aca`, `xml:space`) or is handled by the matching
+/// formula-mode path below.
+///
+/// `bx` intentionally remains outside this inventory. Its assign-value-to-
+/// name side effect cannot be modeled as an ordinary Marksheet formula, so it
+/// must not become an implicitly accepted formula attribute here.
+fn validate_worksheet_formula_metadata(
+    reader: &Reader<&[u8]>,
+    element: &quick_xml::events::BytesStart<'_>,
+    formula_kind: Option<&str>,
+    part: &str,
+) -> Result<(), ConvertError> {
+    if let Some(calculate) = attribute(reader, element, b"ca", part)? {
+        parse_bool(&calculate, part)?;
+    }
+    if formula_kind == Some("array")
+        && let Some(always_calculate) = attribute(reader, element, b"aca", part)?
+    {
+        parse_bool(&always_calculate, part)?;
+    }
+    if let Some(space) = formula_xml_space_attribute(reader, element, part)?
+        && !matches!(space.as_str(), "default" | "preserve")
+    {
+        return Err(invalid(part, "xml:space must be default or preserve"));
+    }
+    Ok(())
+}
+
+/// Returns only the standard XML whitespace attribute. The generic
+/// `attribute` helper compares local names because that is appropriate for
+/// OOXML's unqualified attributes; accepting an unqualified `space` here
+/// would incorrectly bless a foreign formula attribute.
+fn formula_xml_space_attribute(
+    reader: &Reader<&[u8]>,
+    element: &quick_xml::events::BytesStart<'_>,
+    part: &str,
+) -> Result<Option<String>, ConvertError> {
+    for candidate in element.attributes() {
+        let candidate =
+            candidate.map_err(|error| invalid(part, &format!("invalid XML attribute: {error}")))?;
+        if candidate.key.as_ref() == b"xml:space" {
+            return candidate
+                .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, reader.decoder())
+                .map(|value| Some(value.into_owned()))
+                .map_err(|error| invalid(part, &format!("invalid XML attribute value: {error}")));
+        }
+    }
+    Ok(None)
+}
+
+/// Formula attributes have mode-specific meanings. Keep their allowlist
+/// separate from the worksheet-wide one so shared and array compression
+/// metadata is neither reported as a generic loss nor accepted on an
+/// unrelated formula mode.
+fn formula_has_unsupported_attributes(
+    element: &quick_xml::events::BytesStart<'_>,
+    formula_kind: Option<&str>,
+    part: &str,
+) -> Result<bool, ConvertError> {
+    for candidate in element.attributes() {
+        let candidate = candidate
+            .map_err(|error| invalid(part, &format!("malformed XML attribute: {error}")))?;
+        let key = candidate.key.as_ref();
+        if key == b"xmlns" || key.starts_with(b"xmlns:") {
+            continue;
+        }
+        let local = local_name(key);
+        let supported = match local {
+            b"t" | b"ca" => true,
+            // XML's standard `space` attribute must retain its namespace;
+            // `space="preserve"` is not interchangeable with
+            // `xml:space="preserve"`.
+            b"space" => key == b"xml:space",
+            b"si" => formula_kind == Some("shared"),
+            b"ref" => matches!(formula_kind, Some("shared" | "array" | "dataTable")),
+            b"aca" => formula_kind == Some("array"),
+            b"dt2D" | b"dtr" | b"r1" | b"r2" | b"del1" | b"del2" => {
+                formula_kind == Some("dataTable")
+            }
+            _ => false,
+        };
+        if !supported {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn record_unsupported_worksheet_element(
     reader: &Reader<&[u8]>,
     element: &quick_xml::events::BytesStart<'_>,
@@ -7178,7 +7287,7 @@ fn record_unsupported_worksheet_element(
     let qualified_name = element.name();
     let name = local_name(qualified_name.as_ref());
     let formula_kind = if name == b"f" {
-        attribute(reader, element, b"t", part)?
+        worksheet_formula_kind(reader, element, part)?
     } else {
         None
     };
@@ -7187,13 +7296,6 @@ fn record_unsupported_worksheet_element(
         b"row" => &[b"r", b"ht", b"customHeight"],
         b"col" => &[b"min", b"max", b"width", b"customWidth"],
         b"c" => &[b"r", b"t", b"s"],
-        // These attributes describe data-table evaluation state, not a
-        // portable formula. They are recognized so one focused formula-loss
-        // outcome replaces a misleading generic attribute omission.
-        b"f" if formula_kind.as_deref() == Some("dataTable") => &[
-            b"t", b"ref", b"dt2D", b"dtr", b"r1", b"r2", b"del1", b"del2", b"ca",
-        ],
-        b"f" => &[b"t"],
         b"t" => &[b"space"],
         b"rPh" => &[b"sb", b"eb"],
         b"phoneticPr" => &[b"fontId", b"type", b"alignment"],
@@ -7253,7 +7355,12 @@ fn record_unsupported_worksheet_element(
             output.insert("unknown_worksheet_content".to_owned());
         }
     }
-    if element_has_unsupported_attributes(element, allowed_attributes, part)? {
+    if name == b"f" {
+        validate_worksheet_formula_metadata(reader, element, formula_kind.as_deref(), part)?;
+    }
+    if (name == b"f" && formula_has_unsupported_attributes(element, formula_kind.as_deref(), part)?)
+        || (name != b"f" && element_has_unsupported_attributes(element, allowed_attributes, part)?)
+    {
         output.insert("unsupported_worksheet_attributes".to_owned());
     }
     if name == b"row"
@@ -12910,6 +13017,148 @@ mod tests {
             "{:?}",
             report.outcomes()
         );
+    }
+
+    #[test]
+    fn strict_xlsx_formula_metadata_preserves_normal_shared_and_array_reporting() {
+        const STRICT_SPREADSHEETML: &str = "http://purl.oclc.org/ooxml/spreadsheetml/main";
+
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let worksheet = format!(
+            "<worksheet xmlns=\"{STRICT_SPREADSHEETML}\"><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"normal\" ca=\"1\" xml:space=\"preserve\">SUM(1,2)</f><v>3</v></c><c r=\"B1\"><f t=\"shared\" si=\"7\" ref=\"B1:C1\" ca=\"0\" xml:space=\"default\">A1</f><v>3</v></c><c r=\"C1\"><f t=\"shared\" si=\"7\" ca=\"true\" xml:space=\"preserve\"/><v>3</v></c><c r=\"D1\"><f t=\"array\" ref=\"D1\" ca=\"false\" aca=\"true\" xml:space=\"default\">SUM(1,2)</f><v>3</v></c></row></sheetData></worksheet>"
+        );
+        let bytes = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", &worksheet)],
+            &[],
+        );
+
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "A1"),
+            &Value::Formula(FormulaSource::new("=SUM(1,2)").unwrap())
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "B1"),
+            &Value::Formula(FormulaSource::new("=A1").unwrap())
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "C1"),
+            &Value::Formula(FormulaSource::new("=B1").unwrap())
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "D1"),
+            &Value::Formula(FormulaSource::new("=SUM(1,2)").unwrap())
+        );
+
+        let normal_location = ConversionLocation::cell(
+            SheetId::parse("data").unwrap(),
+            Coordinate::parse("A1").unwrap(),
+        );
+        let normal = formula_outcomes_at(&imported.report, &normal_location);
+        assert_eq!(normal.len(), 1, "{normal:?}");
+        assert_eq!(normal[0].outcome, crate::FeatureOutcome::Exact);
+        assert_eq!(normal[0].formula, Some(FormulaDisposition::Translated));
+        assert!(
+            !normal[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("mode was flattened")),
+            "{normal:?}"
+        );
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "portable_formulas"
+                && outcome.outcome == crate::FeatureOutcome::Approximated
+                && outcome
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("mode was flattened"))
+                && outcome.locations.iter().any(|location| {
+                    *location
+                        == ConversionLocation::cell(
+                            SheetId::parse("data").unwrap(),
+                            Coordinate::parse("D1").unwrap(),
+                        )
+                })
+        }));
+        assert!(
+            !imported
+                .report
+                .outcomes()
+                .iter()
+                .any(|outcome| { outcome.feature == "unsupported_worksheet_attributes" })
+        );
+    }
+
+    #[test]
+    fn malformed_formula_type_and_metadata_are_rejected_from_packages() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let cases = [
+            (
+                "unknown type",
+                "<f t=\"dynamicArray\">SUM(1,2)</f><v>3</v>",
+                "formula type",
+            ),
+            (
+                "empty type",
+                "<f t=\"\">SUM(1,2)</f><v>3</v>",
+                "formula type",
+            ),
+            (
+                "invalid calculate attribute",
+                "<f t=\"normal\" ca=\"sometimes\">SUM(1,2)</f><v>3</v>",
+                "Boolean attribute",
+            ),
+            (
+                "invalid array always-calculate attribute",
+                "<f t=\"array\" ref=\"A1\" aca=\"sometimes\">SUM(1,2)</f><v>3</v>",
+                "Boolean attribute",
+            ),
+            (
+                "invalid XML whitespace attribute",
+                "<f t=\"array\" ref=\"A1\" xml:space=\"trim\">SUM(1,2)</f><v>3</v>",
+                "xml:space",
+            ),
+        ];
+
+        for (name, formula, expected) in cases {
+            let worksheet = format!(
+                "<worksheet><sheetData><row r=\"1\"><c r=\"A1\">{formula}</c></row></sheetData></worksheet>"
+            );
+            let bytes = rewrite_package(
+                &exported.value,
+                &[("xl/worksheets/sheet1.xml", &worksheet)],
+                &[],
+            );
+            let error = import_xlsx(&bytes, ConversionLimits::default()).unwrap_err();
+            assert_eq!(
+                error.code,
+                ConvertErrorCode::InvalidPackage,
+                "{name}: {error:?}"
+            );
+            assert!(error.message.contains(expected), "{name}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn assign_value_formula_metadata_remains_unrecognized() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let worksheet = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f bx=\"1\">SUM(1,2)</f><v>3</v></c></row></sheetData></worksheet>";
+        let bytes = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", worksheet)],
+            &[],
+        );
+
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "A1"),
+            &Value::Formula(FormulaSource::new("=SUM(1,2)").unwrap())
+        );
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "unsupported_worksheet_attributes"
+                && outcome.outcome == crate::FeatureOutcome::Omitted
+        }));
     }
 
     #[test]

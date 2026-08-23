@@ -886,6 +886,21 @@ destination fill.
 Macros, external links, unsupported formula functions, advanced conditional
 formatting, pivots, and charts must appear in the conversion report.
 
+The XLSX reader normalizes absent formula `t` and explicit `t="normal"` to the
+same ordinary formula path. It admits only `shared`, `array`, and `dataTable`
+as additional modes; any other mode is malformed package input. `ca` on every
+recognized mode and `aca` on an array are parsed as Boolean recalculate hints
+and are report-neutral because the calculator always recomputes formulas.
+`xml:space` is accepted only as `default` or `preserve`, with formula text kept
+verbatim. Mode-specific storage attributes (`si` shared-only; `ref` for shared,
+array, and dataTable; `dt2D`/`dtr`/`r1`/`r2`/`del1`/`del2` dataTable-only) are
+allowlisted under their own mode, where formula-level outcomes rather than
+generic attribute losses carry their fidelity; an out-of-mode occurrence still
+reports `unsupported_worksheet_attributes`. `bx` is deliberately not
+allowlisted: assigning a value to a name is
+outside the core formula model, so it remains an `unsupported_worksheet_attributes`
+loss rather than silently becoming exact metadata.
+
 The calculator never consumes XLSX formula caches. As an import-only recovery,
 the XLSX reader may materialize an explicitly present direct `<v>` on an
 ordinary formula cell, an identified shared-formula group master whose body is

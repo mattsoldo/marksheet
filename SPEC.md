@@ -1845,6 +1845,23 @@ color. The conventional reserved `gray125` entry in the fill table has no
 conversion effect while unused; a cell format that references it MUST omit the
 destination fill and report `xlsx_style_pattern_fill` loss at that cell format.
 
+For an XLSX formula record, absent `t` and `t="normal"` are the same ordinary
+mode. The only other recognized mode values are `shared`, `array`, and
+`dataTable`; any other `t` is a malformed package. The `ca` recalculation flag
+on any recognized mode, and the array-only `aca` flag, are valid Boolean
+metadata but have no retained effect because Marksheet recalculates formulas.
+Mode-specific storage attributes — `si` on shared formulas; `ref` on shared,
+array, and data-table formulas; and the data-table evaluation attributes
+`dt2D`, `dtr`, `r1`, `r2`, `del1`, and `del2` — are recognized only under
+their own mode, where formula-level conversion outcomes carry their fidelity
+instead of generic attribute losses; on any other mode they remain
+unsupported-worksheet-attribute losses. `xml:space` is valid only as `default`
+or `preserve` and does not alter the importer's verbatim formula-text
+treatment. The `bx` assign-value-to-name
+attribute is not neutral metadata: its side effect is not modeled and remains
+an explicit unsupported-worksheet-attribute loss rather than an exact formula
+claim.
+
 Calculators never rely on XLSX formula caches: a Marksheet formula has no
 authoritative cached result. During XLSX import only, an importer MAY materialize
 an explicitly present direct formula-cell `<v>` cache as a typed scalar snapshot
