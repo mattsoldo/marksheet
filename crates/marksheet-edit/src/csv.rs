@@ -26,6 +26,18 @@ pub enum FieldContext {
     /// quoted so a focused edit cannot change the document's source form or
     /// introduce a forbidden byte-order mark.
     BareCsvFirstField,
+    /// This field lands in the first two physical lines of a bare CSV
+    /// document whose unquoted spelling would make that prefix select the
+    /// Markdown-table grammar. RFC 4180 quotes keep the field out of the
+    /// signature, so the document stays bare CSV.
+    ///
+    /// Quoting is unconditional here because it is a superset of every other
+    /// bare CSV protection: the caller has already established that the
+    /// minimal spelling is not expressible. The canonical formatter applies
+    /// the same protection from `must_quote_markdown_signature` in
+    /// `marksheet-syntax`'s `format` module, which is the source of truth for
+    /// this policy.
+    BareCsvMarkdownSignature,
 }
 
 /// A value cannot be represented by the portable Marksheet CSV scalar syntax.
@@ -100,7 +112,8 @@ pub fn encode_field(value: &Value, context: FieldContext) -> Result<Vec<u8>, Enc
         || (matches!(context, FieldContext::BareCsvFirstField)
             && (scalar.starts_with("#!marksheet")
                 || scalar.starts_with('\u{feff}')
-                || contains_qualified_aligned_delimiter(&scalar)));
+                || contains_qualified_aligned_delimiter(&scalar)))
+        || matches!(context, FieldContext::BareCsvMarkdownSignature);
     Ok(quote_csv_field(&scalar, must_quote))
 }
 
@@ -467,6 +480,21 @@ mod tests {
             encode_field(&end, FieldContext::BareCsvFirstField).unwrap(),
             b"@end"
         );
+    }
+
+    #[test]
+    fn bare_markdown_signature_context_always_quotes() {
+        for value in [
+            Value::Text("---|---".to_owned()),
+            Value::Text("|a|b".to_owned()),
+            Value::Number(1.0),
+            Value::Blank,
+        ] {
+            let encoded = encode_field(&value, FieldContext::BareCsvMarkdownSignature).unwrap();
+            assert_eq!(encoded.first(), Some(&b'"'), "{value:?}");
+            assert_eq!(encoded.last(), Some(&b'"'), "{value:?}");
+            assert_round_trip(&value, FieldContext::BareCsvMarkdownSignature);
+        }
     }
 
     #[test]

@@ -951,8 +951,74 @@ fn plan_set_cell(
     } else {
         FieldContext::DelimitedRecord
     };
-    let replacement = encode_field(value, context).map_err(|error| encode_error(index, error))?;
+    let mut replacement =
+        encode_field(value, context).map_err(|error| encode_error(index, error))?;
+    if base.document.is_bare_csv()
+        && bare_csv_prefix_selects_markdown(source, location.field, &replacement)
+    {
+        let quoted = encode_field(value, FieldContext::BareCsvMarkdownSignature)
+            .map_err(|error| encode_error(index, error))?;
+        // Quotes only leave the signature when they change the physical field
+        // count of the line the value lands on, which a header value with no
+        // leading or trailing pipe cannot do.  Keeping the minimal spelling
+        // then lets the post-apply source-form check report the refusal
+        // instead of writing a quote that changes nothing.
+        if !bare_csv_prefix_selects_markdown(source, location.field, &quoted) {
+            replacement = quoted;
+        }
+    }
     push_patch(source, patches, location.field, replacement, index)
+}
+
+/// Returns whether replacing `field` with `replacement` leaves a bare CSV
+/// document whose first two physical lines select the Markdown-table grammar.
+///
+/// Source-form selection reads only that prefix, so only that prefix is
+/// rebuilt; a field beyond the second line ending cannot change the answer.
+/// The scanner stays the sole judge of the signature, exactly as the canonical
+/// formatter's `bare_records_would_select_markdown` keeps it: see
+/// `must_quote_markdown_signature` in `marksheet-syntax`'s `format` module,
+/// which is the source of truth for this policy.
+fn bare_csv_prefix_selects_markdown(source: &[u8], field: ByteSpan, replacement: &[u8]) -> bool {
+    /// A Markdown-table signature is a header line plus a delimiter line.
+    const PREFIX_LINES: usize = 2;
+
+    let (Ok(start), Ok(end)) = (usize::try_from(field.start), usize::try_from(field.end)) else {
+        return false;
+    };
+    let (Some(head), Some(tail)) = (source.get(..start), source.get(end..)) else {
+        return false;
+    };
+    let mut candidate = Vec::new();
+    let mut lines = 0_usize;
+    for byte in head {
+        candidate.push(*byte);
+        if *byte == b'\n' {
+            lines += 1;
+            if lines == PREFIX_LINES {
+                // The field starts after the signature prefix, so this edit
+                // leaves the prefix the valid base already parses as bare CSV.
+                return false;
+            }
+        }
+    }
+    for chunk in [replacement, tail] {
+        for byte in chunk {
+            candidate.push(*byte);
+            if *byte == b'\n' {
+                lines += 1;
+                if lines == PREFIX_LINES {
+                    return prefix_selects_markdown(&candidate);
+                }
+            }
+        }
+    }
+    prefix_selects_markdown(&candidate)
+}
+
+fn prefix_selects_markdown(prefix: &[u8]) -> bool {
+    parse_with_options_and_limits(prefix, &ParseOptions::default(), &SyntaxLimits::unbounded())
+        .is_markdown_table()
 }
 
 fn plan_append_table_row(
@@ -3278,6 +3344,21 @@ mod tests {
         EditTransaction::single(operation).execute(source).unwrap()
     }
 
+    /// Reads one cell of the single-column block of a bare CSV result.
+    fn bare_csv_cell(result: &EditResult, row: usize) -> &Value {
+        let block = result
+            .workbook
+            .sheets
+            .iter()
+            .flat_map(|sheet| &sheet.items)
+            .find_map(|item| match item {
+                SheetItem::Block(block) => Some(block),
+                _ => None,
+            })
+            .expect("bare CSV lowers to one block");
+        &block.cells[row - 1][0].value
+    }
+
     fn assert_undo(result: &EditResult, original: &[u8]) {
         assert_eq!(
             result
@@ -3391,6 +3472,98 @@ mod tests {
         );
         assert_eq!(end.source, b"value\n@end\n");
         assert!(marksheet_syntax::parse(&end.source).is_bare_csv());
+    }
+
+    #[test]
+    fn bare_csv_set_cell_quotes_a_markdown_table_signature() {
+        // The delimiter row is the second physical line, so a sole-field edit
+        // there must stay quoted or the two-row prefix selects Markdown.
+        let source = b"a|b\nx\n";
+        let delimiter_row = execute_one(
+            source,
+            EditOperation::SetCell {
+                sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+                coordinate: coordinate("A2"),
+                value: Value::Text("---|---".to_owned()),
+            },
+        );
+        assert_eq!(delimiter_row.source, b"a|b\n\"---|---\"\n");
+        assert!(marksheet_syntax::parse(&delimiter_row.source).is_bare_csv());
+        assert_eq!(
+            bare_csv_cell(&delimiter_row, 2),
+            &Value::Text("---|---".to_owned())
+        );
+        assert_undo(&delimiter_row, source);
+
+        // A header edit participates in the same signature: quoting changes
+        // the header width here, so the bare form remains expressible.
+        let delimiter_tail = b"x\n---|---\n";
+        let header_row = execute_one(
+            delimiter_tail,
+            EditOperation::SetCell {
+                sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+                coordinate: coordinate("A1"),
+                value: Value::Text("|a|b".to_owned()),
+            },
+        );
+        assert_eq!(header_row.source, b"\"|a|b\"\n---|---\n");
+        assert!(marksheet_syntax::parse(&header_row.source).is_bare_csv());
+        assert_eq!(
+            bare_csv_cell(&header_row, 1),
+            &Value::Text("|a|b".to_owned())
+        );
+        assert_undo(&header_row, delimiter_tail);
+
+        // No spelling of this one field withdraws the signature — expressing
+        // the value would require re-quoting the delimiter row, which a
+        // focused edit does not touch — so the minimal spelling is kept and
+        // the post-apply source-form check refuses instead of quoting
+        // pointlessly: quoting a header cannot change its field count.
+        let refused = EditTransaction::single(EditOperation::SetCell {
+            sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+            coordinate: coordinate("A1"),
+            value: Value::Text("a|b".to_owned()),
+        })
+        .execute(delimiter_tail)
+        .unwrap_err();
+        assert_eq!(refused.kind, EditErrorKind::InvalidResult);
+
+        // Line counting is physical, so a CRLF document and a document with
+        // no final line ending reach the same conclusion.
+        let crlf = execute_one(
+            b"a|b\r\nx\r\n",
+            EditOperation::SetCell {
+                sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+                coordinate: coordinate("A2"),
+                value: Value::Text("---|---".to_owned()),
+            },
+        );
+        assert_eq!(crlf.source, b"a|b\r\n\"---|---\"\r\n");
+        assert!(marksheet_syntax::parse(&crlf.source).is_bare_csv());
+
+        let unterminated = execute_one(
+            b"a|b\nx",
+            EditOperation::SetCell {
+                sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+                coordinate: coordinate("A2"),
+                value: Value::Text("---|---".to_owned()),
+            },
+        );
+        assert_eq!(unterminated.source, b"a|b\n\"---|---\"");
+        assert!(marksheet_syntax::parse(&unterminated.source).is_bare_csv());
+
+        // Rows below the two-line prefix cannot select Markdown, so they keep
+        // the minimal unquoted spelling.
+        let tail_row = execute_one(
+            b"a|b\nx\ny\n",
+            EditOperation::SetCell {
+                sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+                coordinate: coordinate("A3"),
+                value: Value::Text("---|---".to_owned()),
+            },
+        );
+        assert_eq!(tail_row.source, b"a|b\nx\n---|---\n");
+        assert!(marksheet_syntax::parse(&tail_row.source).is_bare_csv());
     }
 
     #[test]
