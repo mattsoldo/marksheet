@@ -1,7 +1,7 @@
-use marksheet_model::{Coordinate, SheetId, SheetItem, Value};
+use marksheet_model::{ByteSpan, Coordinate, SheetId, SheetItem, Value};
 use marksheet_syntax::{
-    PromoteAlignedGridError, SourceForm, SyntaxLimits, aligned_grid_promotion_len, canonicalize,
-    lossless_bytes, parse, parse_with_options_and_limits, promote_aligned_grid,
+    ParseOptions, PromoteAlignedGridError, SourceForm, SyntaxLimits, aligned_grid_promotion_len,
+    canonicalize, lossless_bytes, parse, parse_with_options_and_limits, promote_aligned_grid,
 };
 
 fn implicit_block(document: &marksheet_syntax::ParsedDocument) -> &marksheet_model::Block {
@@ -13,6 +13,12 @@ fn implicit_block(document: &marksheet_syntax::ParsedDocument) -> &marksheet_mod
         panic!("expected one implicit unnamed block")
     };
     block
+}
+
+fn source_span(source: &[u8], span: ByteSpan) -> &[u8] {
+    let start = usize::try_from(span.start).expect("test source span fits usize");
+    let end = usize::try_from(span.end).expect("test source span fits usize");
+    &source[start..end]
 }
 
 #[test]
@@ -227,14 +233,8 @@ fn aligned_cst_and_source_map_keep_segment_token_and_padding_spans() {
         .source_map
         .cell(&sheet, Coordinate::parse("A1").unwrap())
         .expect("implicit aligned cell location");
-    assert_eq!(
-        &source[location.segment.start as usize..location.segment.end as usize],
-        b"  \"hello\"  "
-    );
-    assert_eq!(
-        &source[location.token.start as usize..location.token.end as usize],
-        b"\"hello\""
-    );
+    assert_eq!(source_span(source, location.segment), b"  \"hello\"  ");
+    assert_eq!(source_span(source, location.token), b"\"hello\"");
     assert_eq!(
         document.source_map.aligned_grid().unwrap().payload.end,
         source.len() as u64
@@ -245,7 +245,7 @@ fn aligned_cst_and_source_map_keep_segment_token_and_padding_spans() {
 fn aligned_form_survives_a_grid_resource_limit_without_exposing_a_workbook() {
     let document = parse_with_options_and_limits(
         "A │ B\n".as_bytes(),
-        &Default::default(),
+        &ParseOptions::default(),
         &SyntaxLimits {
             max_csv_cells: Some(1),
             ..SyntaxLimits::unbounded()
