@@ -433,10 +433,11 @@ impl Lowerer<'_, '_> {
             self.invalid(directive.line.content, "@book must precede every @sheet");
             return;
         }
-        if let Some(first) = self.book_span.replace(directive.line.content) {
+        if let Some(first) = self.book_span {
             self.duplicate(directive.line.content, first, "duplicate @book directive");
             return;
         }
+        self.book_span = Some(directive.line.content);
         // Keep the directive line (including its original line ending) so an
         // editor can replace an explicit declaration without inventing one
         // for workbooks that only use default settings.
@@ -636,7 +637,7 @@ impl Lowerer<'_, '_> {
                     .push(error("MS1201", "invalid table identifier", tokens[0].span));
                 return;
             };
-            if let Some(first) = self.value_ids.insert(table_id.to_string(), tokens[0].span) {
+            if let Some(first) = self.value_ids.get(table_id.as_str()).copied() {
                 self.duplicate(
                     tokens[0].span,
                     first,
@@ -644,6 +645,7 @@ impl Lowerer<'_, '_> {
                 );
                 return;
             }
+            self.value_ids.insert(table_id.to_string(), tokens[0].span);
             let mut headers = Vec::new();
             let mut header_spans = HashMap::new();
             for (field, cell) in csv.records[0].fields.iter().zip(&block.cells[0]) {
@@ -905,10 +907,11 @@ impl Lowerer<'_, '_> {
                 .push(error("MS1201", "invalid style identifier", id_token.span));
             return;
         };
-        if let Some(first) = self.style_ids.insert(id.to_string(), id_token.span) {
+        if let Some(first) = self.style_ids.get(id.as_str()).copied() {
             self.duplicate(id_token.span, first, "duplicate style identifier");
             return;
         }
+        self.style_ids.insert(id.to_string(), id_token.span);
         let Some(properties) = self.properties(property_span) else {
             return;
         };
@@ -985,7 +988,7 @@ impl Lowerer<'_, '_> {
             ));
             return;
         }
-        if let Some(first) = self.value_ids.insert(id.to_string(), id_span) {
+        if let Some(first) = self.value_ids.get(id.as_str()).copied() {
             self.duplicate(
                 id_span,
                 first,
@@ -993,6 +996,7 @@ impl Lowerer<'_, '_> {
             );
             return;
         }
+        self.value_ids.insert(id.to_string(), id_span);
         let target = target_raw.trim_matches(' ').to_owned();
         if target.is_empty() {
             self.invalid(directive.arguments, "name target cannot be empty");
@@ -2093,6 +2097,83 @@ mod tests {
             first
         );
         assert_eq!(overlap.related[0].message, "first declared here");
+    }
+
+    #[test]
+    fn duplicate_styles_keep_the_first_declaration_span() {
+        let source = b"#!marksheet 0.1\n@style accent bold=true\n@style accent italic=true\n@style accent wrap=true\n@sheet s \"Sheet\"\n";
+        let document = crate::parse(source);
+        let duplicates = document
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.message == "duplicate style identifier")
+            .collect::<Vec<_>>();
+        assert_eq!(duplicates.len(), 2, "{:?}", document.diagnostics);
+        let first = source
+            .windows(b"@style accent".len())
+            .position(|window| window == b"@style accent")
+            .unwrap()
+            + b"@style ".len();
+        for duplicate in duplicates {
+            assert_eq!(duplicate.related.len(), 1);
+            assert_eq!(
+                usize::try_from(duplicate.related[0].span.span.start).unwrap(),
+                first
+            );
+            assert_eq!(duplicate.related[0].message, "first declared here");
+        }
+    }
+
+    #[test]
+    fn duplicate_table_name_namespace_entries_keep_the_first_span() {
+        let source = b"#!marksheet 0.1\n@name shared = s!A1\n@name shared = s!A2\n@sheet s \"Sheet\"\n@table shared A1 csv\nHeader\n@end\n";
+        let document = crate::parse(source);
+        let duplicates = document
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.message == "name conflicts with an existing table or name"
+                    || diagnostic.message == "table conflicts with an existing table or name"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(duplicates.len(), 2, "{:?}", document.diagnostics);
+        let first = source
+            .windows(b"@name shared".len())
+            .position(|window| window == b"@name shared")
+            .unwrap()
+            + b"@name ".len();
+        for duplicate in duplicates {
+            assert_eq!(duplicate.related.len(), 1);
+            assert_eq!(
+                usize::try_from(duplicate.related[0].span.span.start).unwrap(),
+                first
+            );
+            assert_eq!(duplicate.related[0].message, "first declared here");
+        }
+    }
+
+    #[test]
+    fn duplicate_books_keep_the_first_declaration_span() {
+        let source = b"#!marksheet 0.1\n@book locale=\"en-US\"\n@book timezone=\"UTC\"\n@book formula-profile=\"portable-a1@1\"\n@sheet s \"Sheet\"\n";
+        let document = crate::parse(source);
+        let duplicates = document
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.message == "duplicate @book directive")
+            .collect::<Vec<_>>();
+        assert_eq!(duplicates.len(), 2, "{:?}", document.diagnostics);
+        let first = source
+            .windows(b"@book".len())
+            .position(|window| window == b"@book")
+            .unwrap();
+        for duplicate in duplicates {
+            assert_eq!(duplicate.related.len(), 1);
+            assert_eq!(
+                usize::try_from(duplicate.related[0].span.span.start).unwrap(),
+                first
+            );
+            assert_eq!(duplicate.related[0].message, "first declared here");
+        }
     }
 
     #[test]
