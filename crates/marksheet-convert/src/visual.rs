@@ -272,6 +272,7 @@ fn prepare(
     if workbook.sheets.len() > limits.max_sheets {
         return Err(resource("sheet count exceeds the configured limit"));
     }
+    preflight_workbook_strings(workbook, limits)?;
     PreparedWorkbook::build(
         workbook,
         PrepareLimits {
@@ -287,6 +288,35 @@ fn prepare(
         }
         _ => invalid_workbook(format!("workbook cannot be projected: {error}")),
     })
+}
+
+fn preflight_workbook_strings(
+    workbook: &Workbook,
+    limits: ConversionLimits,
+) -> Result<(), ConvertError> {
+    for sheet in &workbook.sheets {
+        for item in &sheet.items {
+            match item {
+                SheetItem::Block(block) => check_block_strings(block, limits)?,
+                SheetItem::Table(table) => check_block_strings(&table.block, limits)?,
+                SheetItem::Fill(fill) => check_string_bytes(fill.formula.as_str(), limits)?,
+                SheetItem::Apply(_)
+                | SheetItem::ColumnGeometry(_)
+                | SheetItem::RowGeometry(_)
+                | SheetItem::Extension(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_block_strings(block: &Block, limits: ConversionLimits) -> Result<(), ConvertError> {
+    for row in &block.cells {
+        for cell in row {
+            check_decoded_string_limit(&cell.value, limits)?;
+        }
+    }
+    Ok(())
 }
 
 fn check_decoded_string_limit(value: &Value, limits: ConversionLimits) -> Result<(), ConvertError> {
