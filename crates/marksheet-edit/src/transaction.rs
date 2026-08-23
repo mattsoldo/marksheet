@@ -908,6 +908,13 @@ fn plan_set_cell(
         let encoded = encode_aligned_field(value, protect_source_form)
             .map_err(|error| encode_error(index, error))?;
         if location.token.is_empty() {
+            // An authored padding-only segment is already a blank cell.  A
+            // blank-to-blank edit must not manufacture another padding byte
+            // merely to keep the delimiter qualified; its existing layout
+            // already does that job.
+            if encoded.is_empty() {
+                return Ok(());
+            }
             let has_left_delimiter = location.segment.start > location.record.start;
             let has_right_delimiter = location.segment.end < location.record.end;
             let mut replacement = Vec::with_capacity(
@@ -3424,6 +3431,23 @@ mod tests {
         );
         assert_eq!(result.source, " X │ B\nx │ y\n".as_bytes());
         assert!(marksheet_syntax::parse(&result.source).is_aligned_grid());
+    }
+
+    #[test]
+    fn aligned_grid_blank_to_blank_edit_keeps_authored_padding_exactly() {
+        let source = "A │   │ B\n".as_bytes();
+        let result = execute_one(
+            source,
+            EditOperation::SetCell {
+                sheet: sheet(marksheet_syntax::BARE_CSV_SHEET_ID),
+                coordinate: coordinate("B1"),
+                value: Value::Blank,
+            },
+        );
+
+        assert!(result.patches.is_empty());
+        assert_eq!(result.source, source);
+        assert_undo(&result, source);
     }
 
     #[test]
