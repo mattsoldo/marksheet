@@ -1,8 +1,11 @@
 import {
   DEFAULT_LIMITS,
   firstCsvRecordHasComma,
+  hasVisualGridDelimiter,
   parseVisualGridRow,
 } from "@marksheet/visual-grid";
+
+const encoder = new TextEncoder();
 
 function escapeHtml(value) {
   return value
@@ -21,31 +24,45 @@ function physicalLine(source, offset) {
   return { text: source.slice(offset, end), next };
 }
 
+function markdownBlockStart(source) {
+  return /^(?: {0,3}(?:>{1}|#{1,6}(?:[ \t]|$)|(?:[*+-]|\d{1,9}[.)])(?:[ \t]|$)|`{3,}|~{3,})|(?: {4}|\t))/.test(source);
+}
+
 function tokenizeVisualGrid(source, limits) {
   if (/^(?: {4}|\t)/.test(source)) return null;
 
   const firstLine = physicalLine(source, 0);
-  if (!firstLine || firstCsvRecordHasComma(firstLine.text)) return null;
+  if (
+    !firstLine
+    || markdownBlockStart(firstLine.text)
+    || firstCsvRecordHasComma(firstLine.text)
+  ) return null;
   const first = parseVisualGridRow(firstLine.text, limits);
   if (!first) return null;
+  if (limits.maxRows < 2) return null;
 
   const rows = [first];
   let offset = firstLine.next;
-  while (offset < source.length && rows.length < limits.maxRows) {
+  let sourceBytes = encoder.encode(source.slice(0, offset)).length;
+  if (sourceBytes > limits.maxSourceBytes) return null;
+  while (offset < source.length) {
     const line = physicalLine(source, offset);
-    if (!line || line.text === "") break;
+    if (!line) return null;
+    if (line.text === "" || markdownBlockStart(line.text)) break;
     const row = parseVisualGridRow(line.text, limits);
-    if (!row) break;
+    if (!row) {
+      if (hasVisualGridDelimiter(line.text)) return null;
+      break;
+    }
     if (row.length !== first.length) return null;
+    if (rows.length >= limits.maxRows) return null;
+    sourceBytes += encoder.encode(source.slice(offset, line.next)).length;
+    if (sourceBytes > limits.maxSourceBytes) return null;
     rows.push(row);
     offset = line.next;
   }
 
   if (rows.length < 2) return null;
-  if (rows.length === limits.maxRows && offset < source.length) {
-    const overflow = physicalLine(source, offset);
-    if (overflow && overflow.text !== "" && parseVisualGridRow(overflow.text, limits)) return null;
-  }
   return { raw: source.slice(0, offset), rows };
 }
 

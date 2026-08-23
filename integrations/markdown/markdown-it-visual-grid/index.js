@@ -1,38 +1,68 @@
 import {
   DEFAULT_LIMITS,
   firstCsvRecordHasComma,
+  hasVisualGridDelimiter,
   parseVisualGrid,
   parseVisualGridRow,
 } from "@marksheet/visual-grid";
 
 export { parseVisualGrid, parseVisualGridRow } from "@marksheet/visual-grid";
 
+const encoder = new TextEncoder();
+
+function encodedLineBytes(state, line, source) {
+  let bytes = encoder.encode(source).length;
+  const ending = state.src.slice(state.eMarks[line], state.eMarks[line] + 2);
+  if (ending.startsWith("\r\n")) bytes += 2;
+  else if (ending.startsWith("\n") || ending.startsWith("\r")) bytes += 1;
+  return bytes;
+}
+
+function markdownBlockStart(source) {
+  return /^(?: {0,3}(?:>{1}|#{1,6}(?:[ \t]|$)|(?:[*+-]|\d{1,9}[.)])(?:[ \t]|$)|`{3,}|~{3,})|(?: {4}|\t))/.test(source);
+}
+
 function visualGridRule(options) {
-  return function visualGrid(state, startLine, endLine, silent) {
+  function visualGrid(state, startLine, endLine, silent) {
     if (state.sCount[startLine] - state.blkIndent >= 4) return false;
     const rowSource = (line) => state.src.slice(
       state.bMarks[line] + state.tShift[line],
       state.eMarks[line],
     );
     const firstSource = rowSource(startLine);
-    if (firstCsvRecordHasComma(firstSource)) return false;
+    if (markdownBlockStart(firstSource) || firstCsvRecordHasComma(firstSource)) return false;
+    if (
+      (state.parentType === "root" || state.parentType === "paragraph")
+      && startLine > 0
+      && !state.isEmpty(startLine - 1)
+      && state.sCount[startLine - 1] >= state.blkIndent
+      && !markdownBlockStart(rowSource(startLine - 1))
+      && hasVisualGridDelimiter(rowSource(startLine - 1))
+    ) return false;
     const first = parseVisualGridRow(firstSource, options);
     if (!first) return false;
+    if (options.maxRows < 2) return false;
 
     const rows = [first];
+    let sourceBytes = encodedLineBytes(state, startLine, firstSource);
+    if (sourceBytes > options.maxSourceBytes) return false;
     let nextLine = startLine + 1;
-    while (nextLine < endLine && rows.length < options.maxRows) {
+    while (nextLine < endLine) {
       if (state.isEmpty(nextLine)) break;
+      if (state.sCount[nextLine] - state.blkIndent >= 4) break;
       const source = rowSource(nextLine);
+      if (markdownBlockStart(source)) break;
       const row = parseVisualGridRow(source, options);
-      if (!row) break;
+      if (!row) {
+        if (hasVisualGridDelimiter(source)) return false;
+        break;
+      }
       if (row.length !== first.length) return false;
+      if (rows.length >= options.maxRows) return false;
+      sourceBytes += encodedLineBytes(state, nextLine, source);
+      if (sourceBytes > options.maxSourceBytes) return false;
       rows.push(row);
       nextLine += 1;
-    }
-    if (rows.length === options.maxRows && nextLine < endLine && !state.isEmpty(nextLine)) {
-      const overflowRow = parseVisualGridRow(rowSource(nextLine), options);
-      if (overflowRow) return false;
     }
     if (rows.length < 2) return false;
     if (silent) return true;
@@ -52,7 +82,8 @@ function visualGridRule(options) {
     state.push("visual_grid_close", "table", -1);
     state.line = nextLine;
     return true;
-  };
+  }
+  return visualGrid;
 }
 
 export default function marksheetVisualGrid(markdown, userOptions = {}) {

@@ -69,6 +69,19 @@ function rfcQuotedFieldEnd(source, start) {
   return null;
 }
 
+function jsonCellBoundary(source, segmentStart) {
+  let tokenStart = segmentStart;
+  while (tokenStart < source.length && horizontal(source[tokenStart])) tokenStart += 1;
+  if (source[tokenStart] !== '"') return null;
+
+  const tokenEnd = jsonStringEnd(source, tokenStart);
+  if (tokenEnd === null) return null;
+  let after = tokenEnd;
+  while (after < source.length && horizontal(source[after])) after += 1;
+  if (after === source.length) return { delimiter: null };
+  return qualifiedBar(source, after) ? { delimiter: after } : null;
+}
+
 export function firstCsvRecordHasComma(source) {
   let cursor = 0;
   let comma = false;
@@ -102,28 +115,42 @@ export function firstCsvRecordHasComma(source) {
   }
 }
 
-function delimiterOffsets(source, maxColumns) {
-  const offsets = [];
-  let segmentStart = 0;
-  let cursor = 0;
+function nextDelimiter(source, segmentStart) {
+  const jsonBoundary = jsonCellBoundary(source, segmentStart);
+  if (jsonBoundary !== null) return jsonBoundary.delimiter;
+
+  let tokenStart = segmentStart;
+  while (tokenStart < source.length && horizontal(source[tokenStart])) tokenStart += 1;
+  let cursor = segmentStart;
   while (cursor < source.length) {
-    let tokenStart = segmentStart;
-    while (tokenStart < source.length && horizontal(source[tokenStart])) tokenStart += 1;
     if (cursor === tokenStart && source[cursor] === '"') {
-      const end = jsonStringEnd(source, cursor) ?? rfcQuotedFieldEnd(source, cursor);
+      const end = rfcQuotedFieldEnd(source, cursor);
       if (end !== null) {
         cursor = end;
         continue;
       }
     }
-    if (qualifiedBar(source, cursor)) {
-      offsets.push(cursor);
-      if (offsets.length >= maxColumns) return null;
-      segmentStart = cursor + 1;
-    }
+    if (qualifiedBar(source, cursor)) return cursor;
     cursor += 1;
   }
+  return null;
+}
+
+function delimiterOffsets(source, maxColumns) {
+  const offsets = [];
+  let segmentStart = 0;
+  while (segmentStart <= source.length) {
+    const delimiter = nextDelimiter(source, segmentStart);
+    if (delimiter === null) break;
+    offsets.push(delimiter);
+    if (offsets.length >= maxColumns) return null;
+    segmentStart = delimiter + 1;
+  }
   return offsets;
+}
+
+export function hasVisualGridDelimiter(source) {
+  return nextDelimiter(source, 0) !== null;
 }
 
 function decodeCell(segment, maxCellBytes) {

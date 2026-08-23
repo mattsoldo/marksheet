@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { parseVisualGrid } from "../index.js";
+import { parseVisualGrid, parseVisualGridRow } from "../index.js";
 
 const vectors = JSON.parse(await readFile(new URL("../../visual-grid-vectors.json", import.meta.url)));
 
@@ -23,4 +23,34 @@ test("enforces configured row, column, and cell limits", () => {
   assert.equal(parseVisualGrid("A │ B\n1 │ 2\n", { maxRows: 1 }), null);
   assert.equal(parseVisualGrid("A │ B\n1 │ 2\n", { maxColumns: 1 }), null);
   assert.equal(parseVisualGrid("long │ B\n1 │ 2\n", { maxCellBytes: 3 }), null);
+});
+
+function countedString(value) {
+  let indexedReads = 0;
+  const source = new Proxy({}, {
+    get(_target, property) {
+      if (typeof property === "string" && /^(?:0|[1-9]\d*)$/.test(property)) {
+        indexedReads += 1;
+        return value[Number(property)];
+      }
+      if (property === "length") return value.length;
+      if (property === Symbol.toPrimitive) return () => value;
+      const member = value[property];
+      return typeof member === "function" ? member.bind(value) : member;
+    },
+  });
+  return { source, reads: () => indexedReads };
+}
+
+test("leading padding is scanned a bounded linear number of times", () => {
+  const measure = (padding) => {
+    const counted = countedString(`${" ".repeat(padding)}A │ B`);
+    assert.deepEqual(parseVisualGridRow(counted.source), ["A", "B"]);
+    return counted.reads();
+  };
+
+  const small = measure(1024);
+  const large = measure(2048);
+  assert.ok(large < small * 3, `doubling padding grew indexed reads from ${small} to ${large}`);
+  assert.ok(large < 2048 * 12, `2048 padding characters required ${large} indexed reads`);
 });

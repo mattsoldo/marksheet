@@ -38,3 +38,36 @@ test("requires two rectangular rows and does not steal CSV or prose", () => {
   assert.equal(markdown.render("a│b\nc│d\n"), "<p>a│b\nc│d</p>\n");
   assert.equal(markdown.render("A │ B\nonly-one\n"), "<p>A │ B\nonly-one</p>\n");
 });
+
+test("honors heading, list, and blockquote boundaries and nested containers", () => {
+  const markdown = new MarkdownIt().use(marksheetVisualGrid);
+  const headings = markdown.render("# A │ B\n# 1 │ 2\n");
+  assert.doesNotMatch(headings, /marksheet-visual-grid/);
+  assert.equal(headings.match(/<h1>/g)?.length, 2);
+
+  const afterHeading = markdown.render("A │ B\n1 │ 2\n# Heading │ text\n");
+  assert.equal(afterHeading.match(/marksheet-visual-grid/g)?.length, 1);
+  assert.match(afterHeading, /<h1>Heading │ text<\/h1>/);
+
+  const list = markdown.render("- A │ B\n  1 │ 2\n\n- C │ D\n  3 │ 4\n");
+  assert.equal(list.match(/<ul>/g)?.length, 1);
+  assert.equal(list.match(/marksheet-visual-grid/g)?.length, 2);
+
+  const blockquote = markdown.render("A │ B\n1 │ 2\n\n> Q │ R\n> 3 │ 4\n");
+  assert.equal(blockquote.match(/marksheet-visual-grid/g)?.length, 2);
+  assert.match(blockquote, /<blockquote>\n<table class="marksheet-visual-grid">/);
+});
+
+test("rejects a whole candidate after malformed or over-limit grid continuations", () => {
+  const malformed = new MarkdownIt().use(marksheetVisualGrid)
+    .render('A │ B\n1 │ 2\n"bad │ 3\n');
+  assert.doesNotMatch(malformed, /marksheet-visual-grid/);
+
+  const oversized = new MarkdownIt().use(marksheetVisualGrid, { maxCellBytes: 3 })
+    .render("A │ B\n1 │ 2\nlong │ 3\n");
+  assert.doesNotMatch(oversized, /marksheet-visual-grid/);
+
+  const tooMany = new MarkdownIt().use(marksheetVisualGrid, { maxRows: 2 })
+    .render("A │ B\n1 │ 2\n3 │ 4\n");
+  assert.doesNotMatch(tooMany, /marksheet-visual-grid/);
+});
