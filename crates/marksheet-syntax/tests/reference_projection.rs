@@ -588,6 +588,22 @@ fn decoded_csv_fields(document: &ParsedDocument) -> BTreeMap<ByteSpan, String> {
             }
             continue;
         }
+        if let marksheet_syntax::cst::Node::MarkdownTable(table) = node {
+            if let Some(header) = &table.header {
+                for record in std::iter::once(header).chain(&table.records) {
+                    for field in &record.fields {
+                        fields.insert(
+                            ByteSpan {
+                                start: field.token.start as u64,
+                                end: field.token.end as u64,
+                            },
+                            field.decoded.clone(),
+                        );
+                    }
+                }
+            }
+            continue;
+        }
         let records = match node {
             marksheet_syntax::cst::Node::CsvBlock(block) => &block.records,
             marksheet_syntax::cst::Node::BareCsv(csv) => &csv.records,
@@ -660,27 +676,31 @@ fn csv_item(
     block: &marksheet_model::Block,
 ) -> JsonValue {
     let origin = required_origin(block.origin, kind);
-    let (span, body_span) = if document.is_bare_csv() || document.is_aligned_grid() {
-        assert_eq!(kind, "block", "bare CSV cannot lower as a table");
-        assert!(id.is_none(), "bare CSV cannot have a table identifier");
-        let full_source = ByteSpan {
-            start: 0,
-            end: source.len() as u64,
+    let (span, body_span) =
+        if document.is_bare_csv() || document.is_aligned_grid() || document.is_markdown_table() {
+            assert_eq!(kind, "block", "an implicit grid cannot lower as a table");
+            assert!(
+                id.is_none(),
+                "an implicit grid cannot have a table identifier"
+            );
+            let full_source = ByteSpan {
+                start: 0,
+                end: source.len() as u64,
+            };
+            assert_eq!(
+                origin, full_source,
+                "the implicit grid block must own the complete source"
+            );
+            (full_source, full_source)
+        } else {
+            let location = document
+                .source_map
+                .csv_blocks()
+                .iter()
+                .find(|candidate| candidate.span == origin)
+                .unwrap_or_else(|| panic!("{kind} origin {origin:?} must have a source-map entry"));
+            (content_span(source, location.directive.line), location.body)
         };
-        assert_eq!(
-            origin, full_source,
-            "the implicit bare/aligned block must own the complete source"
-        );
-        (full_source, full_source)
-    } else {
-        let location = document
-            .source_map
-            .csv_blocks()
-            .iter()
-            .find(|candidate| candidate.span == origin)
-            .unwrap_or_else(|| panic!("{kind} origin {origin:?} must have a source-map entry"));
-        (content_span(source, location.directive.line), location.body)
-    };
     let mut result = Map::new();
     result.insert("kind".to_owned(), json!(kind));
     if let Some(id) = id {
@@ -827,7 +847,9 @@ fn sheet_projection(
     let span = sheet.origin.map_or_else(
         || {
             assert!(
-                document.is_bare_csv() || document.is_aligned_grid(),
+                document.is_bare_csv()
+                    || document.is_aligned_grid()
+                    || document.is_markdown_table(),
                 "a rich sheet must retain its authored @sheet span"
             );
             ByteSpan {

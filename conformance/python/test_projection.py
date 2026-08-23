@@ -401,6 +401,63 @@ class AlignedGridTests(unittest.TestCase):
             {"kind": "number", "value": "2"},
         ])
 
+    def test_visible_aligned_delimiter_precedes_ordinary_commas(self) -> None:
+        projection = project_bytes("Last, First │ Age\nDoe, Jane │ 30\n".encode())
+        self.assertEqual(projection["diagnostics"], [], dump_projection(projection))
+        row = projection["workbook"]["sheets"][0]["items"][0]["rows"][0]
+        self.assertEqual([cell["value"] for cell in row], [
+            {"kind": "text", "value": "Last, First"},
+            {"kind": "text", "value": "Age"},
+        ])
+
+
+class MarkdownTableTests(unittest.TestCase):
+    def test_header_is_data_and_delimiter_is_source_metadata(self) -> None:
+        source = (
+            "| Name | Qty | Note |\n"
+            "| :--- | ---: | :---: |\n"
+            "| Tea | 2 | **hot** |\n"
+            "| A\\|B | 3 | `x\\|y` |\n"
+        ).encode()
+        projection = project_bytes(source)
+        self.assertEqual(projection["diagnostics"], [], dump_projection(projection))
+        rows = projection["workbook"]["sheets"][0]["items"][0]["rows"]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([cell["value"] for cell in rows[0]], [
+            {"kind": "text", "value": "Name"},
+            {"kind": "text", "value": "Qty"},
+            {"kind": "text", "value": "Note"},
+        ])
+        self.assertEqual(rows[1][1]["value"], {"kind": "number", "value": "2"})
+        self.assertEqual(rows[2][0]["value"], {"kind": "text", "value": "A|B"})
+        self.assertEqual(rows[2][2]["value"], {"kind": "text", "value": "`x|y`"})
+
+    def test_signature_is_strict_and_later_rows_never_fall_back(self) -> None:
+        for source in [
+            "A | B\nordinary prose\n",
+            "| A |\n| --- |\n",
+            "A | B\n-- | ---\n",
+        ]:
+            projection = project_bytes(source.encode())
+            rows = projection["workbook"]["sheets"][0]["items"][0]["rows"]
+            self.assertEqual(len(rows[0]), 1, source)
+
+        ragged = project_bytes(b"A | B\n--- | ---\nonly one\n")
+        self.assertEqual(codes(ragged), ["MS1204"])
+
+    def test_borders_escapes_and_lone_cr_match_the_reference(self) -> None:
+        projection = project_bytes(b"| A | B |\r| --- | --- |\r| \\\\ | C:\\\\tmp\\|x |\n")
+        self.assertEqual(codes(projection), ["MS1004", "MS1004"], dump_projection(projection))
+        rows = projection["workbook"]["sheets"][0]["items"][0]["rows"]
+        self.assertEqual(rows[1][0]["value"], {"kind": "text", "value": "\\"})
+        self.assertEqual(rows[1][1]["value"], {"kind": "text", "value": "C:\\tmp|x"})
+
+    def test_markdown_width_limit_is_bounded(self) -> None:
+        header = "x | " * MAX_CSV_FIELDS_PER_ROW + "x\n"
+        delimiter = "--- | " * MAX_CSV_FIELDS_PER_ROW + "---\n"
+        projection = project_bytes((header + delimiter).encode())
+        self.assertEqual(codes(projection), ["MS1102"])
+
 class ByteLevelTests(unittest.TestCase):
     def test_core_directives_require_literal_space_separators(self) -> None:
         cases = {

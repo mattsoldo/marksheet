@@ -1,0 +1,222 @@
+{
+  "completeness": {
+    "calculation_complete": true,
+    "rendering_complete": true
+  },
+  "diagnostics": [],
+  "schema": "marksheet.conformance-projection@1",
+  "source": {
+    "byte_length": 90,
+    "physical_lines": [
+      {
+        "content_span": [
+          0,
+          21
+        ],
+        "ending": "lf",
+        "span": [
+          0,
+          22
+        ]
+      },
+      {
+        "content_span": [
+          22,
+          45
+        ],
+        "ending": "lf",
+        "span": [
+          22,
+          46
+        ]
+      },
+      {
+        "content_span": [
+          46,
+          67
+        ],
+        "ending": "lf",
+        "span": [
+          46,
+          68
+        ]
+      },
+      {
+        "content_span": [
+          68,
+          89
+        ],
+        "ending": "lf",
+        "span": [
+          68,
+          90
+        ]
+      }
+    ],
+    "sha256": "ed85404349c55db1ba95e534f4d6e8363de6764c09a2f1637ccc82ec12275fe9"
+  },
+  "workbook": {
+    "book": null,
+    "capabilities": [],
+    "extensions": [],
+    "names": [],
+    "settings": {
+      "formula_profile": "portable-a1@1",
+      "locale": "en-US",
+      "timezone": "UTC"
+    },
+    "sheets": [
+      {
+        "id": "sheet1",
+        "items": [
+          {
+            "anchor": {
+              "column": 1,
+              "row": 1
+            },
+            "body_span": [
+              0,
+              90
+            ],
+            "kind": "block",
+            "rows": [
+              [
+                {
+                  "source": {
+                    "raw": "Name",
+                    "span": [
+                      2,
+                      6
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Name"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "Qty",
+                    "span": [
+                      9,
+                      12
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Qty"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "Note",
+                    "span": [
+                      15,
+                      19
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Note"
+                  }
+                }
+              ],
+              [
+                {
+                  "source": {
+                    "raw": "Tea",
+                    "span": [
+                      48,
+                      51
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Tea"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "2",
+                    "span": [
+                      54,
+                      55
+                    ]
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": "2"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "**hot**",
+                    "span": [
+                      58,
+                      65
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "**hot**"
+                  }
+                }
+              ],
+              [
+                {
+                  "source": {
+                    "raw": "A\\|B",
+                    "span": [
+                      70,
+                      74
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "A|B"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "3",
+                    "span": [
+                      77,
+                      78
+                    ]
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": "3"
+                  }
+                },
+                {
+                  "source": {
+                    "raw": "`x\\|y`",
+                    "span": [
+                      81,
+                      87
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "`x|y`"
+                  }
+                }
+              ]
+            ],
+            "span": [
+              0,
+              90
+            ]
+          }
+        ],
+        "label": "Sheet 1",
+        "span": [
+          0,
+          90
+        ]
+      }
+    ],
+    "styles": []
+  }
+}

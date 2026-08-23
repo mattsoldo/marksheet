@@ -227,6 +227,11 @@
       "source": "tests/conformance/valid/header_like_comments.ms"
     },
     {
+      "id": "tests/conformance/valid/markdown_table",
+      "projection": "markdown_table.json",
+      "source": "tests/conformance/valid/markdown_table.ms"
+    },
+    {
       "id": "tests/conformance/valid/sparse_blocks",
       "projection": "sparse_blocks.json",
       "source": "tests/conformance/valid/sparse_blocks.ms"

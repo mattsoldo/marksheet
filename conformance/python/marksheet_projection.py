@@ -436,6 +436,7 @@ class MarksheetProjection:
         # been checked and physical lines are available.  Unlike the
         # extended marker, it is a first-row content signature.
         self._aligned_grid_document = False
+        self._markdown_table_document = False
         if self.input_limited:
             self.lines = [PhysicalLine(0, min(len(data), MAX_INPUT_BYTES), min(len(data), MAX_INPUT_BYTES), "none")]
             self.diagnostics.append(Diagnostic(STRUCTURAL_LIMIT_CODE, "error", 0, min(len(data), MAX_INPUT_BYTES)))
@@ -567,6 +568,20 @@ class MarksheetProjection:
                     self.data[line.start:line.content_end].decode("utf-8") for line in self.lines
                 ]
                 self._parse_aligned_grid()
+            elif self._has_markdown_table_signature():
+                self._markdown_table_document = True
+                self.lines, early_diagnostics = physical_lines(
+                    self.data,
+                    diagnose_lone_carriage_returns=True,
+                    split_lone_carriage_returns=True,
+                    lone_carriage_return_code="MS1004",
+                )
+                for diagnostic in early_diagnostics:
+                    self.diagnostics.append(diagnostic)
+                self.text_lines = [
+                    self.data[line.start:line.content_end].decode("utf-8") for line in self.lines
+                ]
+                self._parse_markdown_table()
             else:
                 self._parse_bare_csv()
             return self.projection()
@@ -642,6 +657,114 @@ class MarksheetProjection:
                 return after
             return None
         return None
+
+    def _has_markdown_table_signature(self) -> bool:
+        start = 3 if self.data.startswith(b"\xef\xbb\xbf") else 0
+        if start >= len(self.data):
+            return False
+        header = self._next_table_line(self.data, start)
+        if header.end >= len(self.data):
+            return False
+        delimiter = self._next_table_line(self.data, header.end)
+        header_raw = self.data[header.start:header.content_end]
+        delimiter_raw = self.data[delimiter.start:delimiter.content_end]
+        header_width = sum(1 for _ in self._markdown_field_spans(header_raw))
+        if header_width < 2:
+            return False
+        delimiter_width = 0
+        for field_start, field_end in self._markdown_field_spans(delimiter_raw):
+            if self._markdown_alignment(delimiter_raw[field_start:field_end]) is None:
+                return False
+            delimiter_width += 1
+        return delimiter_width == header_width
+
+    @staticmethod
+    def _next_table_line(data: bytes, start: int) -> PhysicalLine:
+        cursor = start
+        while cursor < len(data) and data[cursor] not in (0x0A, 0x0D):
+            cursor += 1
+        if cursor == len(data):
+            return PhysicalLine(start, cursor, cursor, "none")
+        if data[cursor] == 0x0D and cursor + 1 < len(data) and data[cursor + 1] == 0x0A:
+            return PhysicalLine(start, cursor, cursor + 2, "crlf")
+        return PhysicalLine(start, cursor, cursor + 1, "lf" if data[cursor] == 0x0A else "cr")
+
+    @staticmethod
+    def _markdown_field_spans(raw: bytes) -> Iterable[tuple[int, int]]:
+        trimmed_start = 0
+        while trimmed_start < len(raw) and raw[trimmed_start] in (0x20, 0x09):
+            trimmed_start += 1
+        trimmed_end = len(raw)
+        while trimmed_end > trimmed_start and raw[trimmed_end - 1] in (0x20, 0x09):
+            trimmed_end -= 1
+
+        fields_start = trimmed_start + 1 if raw[trimmed_start:trimmed_start + 1] == b"|" else 0
+        fields_end = len(raw)
+        if (
+            trimmed_end > trimmed_start
+            and trimmed_end - 1 >= fields_start
+            and raw[trimmed_end - 1] == 0x7C
+            and not MarksheetProjection._markdown_pipe_is_escaped(
+                raw, trimmed_start, trimmed_end - 1
+            )
+        ):
+            fields_end = trimmed_end - 1
+
+        field_start = fields_start
+        cursor = fields_start
+        while cursor < fields_end:
+            if (
+                raw[cursor] == 0x5C
+                and cursor + 1 < fields_end
+                and raw[cursor + 1] in (0x5C, 0x7C)
+            ):
+                cursor += 2
+                continue
+            if raw[cursor] == 0x7C:
+                yield field_start, cursor
+                field_start = cursor + 1
+            cursor += 1
+        yield field_start, fields_end
+
+    @staticmethod
+    def _markdown_pipe_is_escaped(raw: bytes, start: int, pipe: int) -> bool:
+        cursor = pipe
+        while cursor > start and raw[cursor - 1] == 0x5C:
+            cursor -= 1
+        return (pipe - cursor) % 2 == 1
+
+    @staticmethod
+    def _markdown_alignment(raw: bytes) -> str | None:
+        token = raw.strip(b" \t")
+        left = token.startswith(b":")
+        right = token.endswith(b":")
+        hyphens = token[int(left):len(token) - int(right) if right else len(token)]
+        if len(hyphens) < 3 or any(byte != 0x2D for byte in hyphens):
+            return None
+        if left and right:
+            return "center"
+        if left:
+            return "left"
+        if right:
+            return "right"
+        return "none"
+
+    @staticmethod
+    def _decode_markdown_token(raw: bytes) -> str:
+        decoded = bytearray()
+        cursor = 0
+        while cursor < len(raw):
+            if (
+                raw[cursor] == 0x5C
+                and cursor + 1 < len(raw)
+                and raw[cursor + 1] in (0x5C, 0x7C)
+            ):
+                decoded.append(raw[cursor + 1])
+                cursor += 2
+            else:
+                decoded.append(raw[cursor])
+                cursor += 1
+        return decoded.decode("utf-8")
 
     @staticmethod
     def _aligned_delimiters(raw: bytes) -> tuple[list[int], bool, bool]:
@@ -853,6 +976,94 @@ class MarksheetProjection:
                 "value": self._scalar(text, line.start + token_start, line.start + token_end),
             })
         return row, malformed, False
+
+    def _parse_markdown_table(self) -> None:
+        """Lower one strict whole-document Markdown table as an implicit block."""
+
+        source_span = [0, len(self.data)]
+        sheet = {
+            "id": BARE_CSV_SHEET_ID,
+            "label": BARE_CSV_SHEET_LABEL,
+            "span": source_span,
+            "items": [],
+        }
+        self.workbook["sheets"].append(sheet)
+        self._sheet_ids[BARE_CSV_SHEET_ID] = sheet
+        self._current_sheet = sheet
+        if len(self.lines) < 2:
+            self.diagnostic("MS1204", self.lines[0])
+            return
+
+        header_start = self.lines[0].start
+        if header_start == 0 and self.data.startswith(b"\xef\xbb\xbf"):
+            header_start = 3
+        header, limited = self._parse_markdown_row(self.lines[0], header_start)
+        if limited:
+            return
+        cell_count = len(header)
+
+        delimiter_line = self.lines[1]
+        delimiter_raw = self.data[delimiter_line.start:delimiter_line.content_end]
+        delimiter_count = 0
+        for start, end in self._markdown_field_spans(delimiter_raw):
+            delimiter_count += 1
+            if delimiter_count > MAX_CSV_FIELDS_PER_ROW or end - start > MAX_CSV_FIELD_BYTES:
+                self.diagnostic("MS1102", delimiter_line)
+                return
+            cell_count += 1
+            if cell_count > MAX_CSV_CELLS:
+                self.diagnostic("MS1102", delimiter_line)
+                return
+
+        rows = [header]
+        for line_index, line in enumerate(self.lines[2:], start=2):
+            if line_index >= MAX_CSV_ROWS:
+                self.diagnostic("MS1102", line)
+                return
+            row, limited = self._parse_markdown_row(line, line.start)
+            if limited or cell_count + len(row) > MAX_CSV_CELLS:
+                if not limited:
+                    self.diagnostic("MS1102", line)
+                return
+            rows.append(row)
+            cell_count += len(row)
+
+        width = len(header)
+        if delimiter_count != width or width < 2 or any(len(row) != width for row in rows):
+            self.diagnostics.append(Diagnostic("MS1204", "error", 0, len(self.data)))
+            return
+        sheet["items"].append({
+            "kind": "block",
+            "anchor": BARE_CSV_BLOCK_ANCHOR.copy(),
+            "span": source_span,
+            "body_span": source_span,
+            "rows": rows,
+        })
+
+    def _parse_markdown_row(
+        self, line: PhysicalLine, content_start: int
+    ) -> tuple[list[dict[str, Any]], bool]:
+        raw = self.data[content_start:line.content_end]
+        row: list[dict[str, Any]] = []
+        for start, end in self._markdown_field_spans(raw):
+            if len(row) >= MAX_CSV_FIELDS_PER_ROW or end - start > MAX_CSV_FIELD_BYTES:
+                self.diagnostic("MS1102", line)
+                return [], True
+            segment = raw[start:end]
+            token = segment.strip(b" \t")
+            token_start = start + len(segment) - len(segment.lstrip(b" \t"))
+            token_end = end - len(segment) + len(segment.rstrip(b" \t"))
+            text = self._decode_markdown_token(token)
+            absolute_start = content_start + token_start
+            absolute_end = content_start + token_end
+            row.append({
+                "source": {
+                    "span": [absolute_start, absolute_end],
+                    "raw": self.data[absolute_start:absolute_end].decode("utf-8"),
+                },
+                "value": self._scalar(text, absolute_start, absolute_end),
+            })
+        return row, False
 
     def _parse_bare_csv(self) -> None:
         """Lower a whole source stream as one implicit, unnamed CSV block."""
