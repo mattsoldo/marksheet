@@ -1762,6 +1762,41 @@ preserving the serial's numeric value and Excel display intent. This exception
 does not apply to the 1904 date system or to other finite serials, which use the
 normal date and datetime coercion rules.
 
+An XLSX sheet-scoped defined name has no direct Draft 0.1 representation. When
+its target is otherwise a supported fully absolute cell, fully absolute finite
+range, or table column, an XLSX importer MUST promote it to a uniquely assigned
+workbook-scoped name and MUST report that scope widening as an approximation.
+Workbook-scoped names MUST
+claim their identifiers first. Every promoted local name MUST then receive a
+distinct identifier that does not reuse its unqualified XLSX spelling, so an
+unqualified formula on another sheet cannot begin resolving merely because the
+scope was widened. A generated identifier MUST also avoid capturing any
+otherwise-unresolved formula name token, including after disambiguation from a
+table identifier. Formula translation MUST apply Excel's case-insensitive,
+local-first lookup: the current sheet's local name shadows a same-spelled
+workbook name, while an explicit `Sheet!Name` reference reaches that sheet's
+local name and loses the now-redundant qualifier. If that referenced sheet has
+no such local name, the qualified reference is unresolved; it MUST NOT fall
+back to either the formula's current-sheet local or a workbook name. Other
+unqualified references retain the workbook name. A promoted name with an
+unqualified fully absolute finite A1 target uses its owning sheet as the target
+qualifier. A relative or mixed A1 target MUST NOT be promoted as a fixed target;
+because Draft 0.1 names cannot preserve its caller-relative semantics, it
+follows the omission policy below.
+
+If a sheet-scoped name's target cannot be represented, the importer MUST omit
+that one name and replace every formula that resolves to that local scope using
+the same `#NAME?` and `portable_formulas` policy as an omitted workbook-scoped
+name. A same-spelled workbook name remains usable from formulas whose Excel
+lookup does not select the omitted local name. Duplicate names are compared
+case-insensitively within each individual local scope; the same spelling MAY
+coexist in different sheet scopes and with a workbook-scoped name.
+A local source spelling that collides case-insensitively with an XLSX table
+display name remains a package namespace conflict. Conversely, an importer
+MUST disambiguate a generated promoted-name identifier that happens to collide
+with a table identifier; it MUST NOT reject otherwise valid source because of
+its own temporary spelling.
+
 An XLSX writer MUST produce deterministic package bytes: fixed ZIP member
 order, fixed timestamps, stable relationship identifiers, stable XML attribute
 ordering, LF XML line endings, and no generator, save-time, random, or host

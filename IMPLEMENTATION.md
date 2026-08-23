@@ -821,6 +821,42 @@ formula-cache snapshot). The exporter then writes the retained number under
 that recognized date or datetime style. Serial 59, serial 61 and later, and all
 1904-system serials retain ordinary date/datetime conversion.
 
+Sheet-scoped XLSX defined names are recovered through scope-aware promotion,
+because Marksheet's core has only workbook-scoped names. Workbook names claim
+their stable IDs first. Every local name then receives a distinct generated ID
+that includes its sheet scope and never reuses the bare source spelling. While
+reading a worksheet, its local IDs overlay the global formula-name map, so a
+same-spelled local shadows the global only on its owning sheet. The formula
+translator also recognizes quoted and unquoted `Sheet!Name` references, maps
+them to the referenced sheet's local ID, and removes the qualifier that the
+promoted workbook name no longer needs. This lookup is atomic: if the
+referenced sheet has no such local, the qualifier and name remain together on
+the unsupported-formula path rather than letting the caller's local overlay or
+a same-spelled global capture the trailing word. If a generated local ID later
+collides with a table ID learned from the worksheet relationships, the importer
+assigns a new ID and uses the typed formula rewriter across cells, tables, and
+fills; identifier-like tokens already present in formulas are reserved from the
+replacement-ID allocator. Formula translation also preserves `#NAME?`
+semantics when an otherwise-unresolved bare token happens to equal an initial
+generated local ID. Thus promotion never makes an unrelated formula begin
+resolving, and the importer never rejects valid source because of its own
+temporary spelling.
+
+A representable fully absolute local cell, fully absolute finite range, or
+table-column target becomes an ordinary Marksheet `Name`, with one
+`named_ranges` approximation disclosing the scope widening. An unqualified
+fully absolute finite A1 target is bound explicitly to the local name's owning
+sheet. Relative and mixed A1 targets are omitted because Excel resolves them
+from the caller while a Marksheet `NameTarget` is fixed. Any unrepresentable
+target follows the existing
+per-name omission path, and only formulas whose Excel lookup selected that
+local ID are replaced with `#NAME?`; a same-spelled global remains live on
+other sheets. Case-insensitive duplicates are fatal within one local scope,
+while equal spellings in different sheets or between a sheet and the workbook
+are valid and map to distinct IDs. A local source spelling that collides with a
+table display name remains a package namespace conflict, independent of the
+generated ID.
+
 A defined name whose target Marksheet cannot express — a whole-column or
 whole-row range, a multi-area target, a reference to an unknown sheet or table,
 or any other non-finite A1 shape — is an omission of that one name, not a

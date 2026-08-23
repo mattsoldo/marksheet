@@ -50,6 +50,11 @@ struct WorkbookSheet {
 struct DefinedName {
     name: String,
     expression: String,
+    /// Zero-based workbook sheet index for an XLSX sheet-scoped name.
+    /// Marksheet has no local-name model, but retaining the scope lets formula
+    /// translation respect Excel's local-first lookup during promotion or
+    /// omission.
+    local_sheet: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -329,10 +334,18 @@ fn import_xlsx_inner(
     // reach, and worksheets are parsed first. `import_names` reuses this
     // assignment, so the two views of a name can never disagree.
     let name_ids = assign_name_identifiers(&workbook_info.names)?;
-    let formula_names = FormulaNames {
-        sheets: &sheet_label_ids,
-        names: &name_ids,
-    };
+    let mut local_name_ids = assign_local_name_identifiers(
+        &workbook_info.names,
+        &workbook_info.sheets,
+        &name_ids,
+        &workbook_part,
+    )?;
+    let generated_local_name_spellings: BTreeSet<_> = local_name_ids
+        .by_sheet
+        .iter()
+        .flat_map(|names| names.values())
+        .map(|name| name.as_str().to_owned())
+        .collect();
     let mut skipped_sheets = BTreeSet::<SheetId>::new();
     let mut table_ids = BTreeSet::new();
     let mut omitted_tables = BTreeSet::new();
@@ -372,6 +385,16 @@ fn import_xlsx_inner(
         }
         let sheet_part = relationship.target.as_str();
         consumed_parts.insert(sheet_part.to_owned());
+        // Excel resolves an unqualified name against the current sheet's local
+        // scope before the workbook scope. Keeping the two maps separate also
+        // avoids cloning every global name once per worksheet.
+        let formula_names = FormulaNames {
+            sheets: &sheet_label_ids,
+            names: &name_ids,
+            local_names: &local_name_ids.by_sheet[sheet_index],
+            qualified_local_names: &local_name_ids.qualified,
+            generated_local_name_spellings: &generated_local_name_spellings,
+        };
         let context = WorksheetParseContext {
             shared_strings: &shared_strings,
             styles: &style_definitions,
@@ -805,9 +828,18 @@ fn import_xlsx_inner(
             }
         }
     }
+    disambiguate_local_name_ids(
+        &mut local_name_ids,
+        &name_ids,
+        &table_ids,
+        &mut sheets,
+        &workbook_part,
+        limits,
+    )?;
     let ImportedNames { names, omitted } = import_names(
         &workbook_info.names,
         &name_ids,
+        &local_name_ids,
         &workbook_info.sheets,
         &sheet_ids,
         &table_name_map,
@@ -908,7 +940,7 @@ fn parse_workbook(
     );
     let mut current_name: Option<String> = None;
     let mut name_text = String::new();
-    let mut skip_scoped_name = false;
+    let mut current_name_scope = None;
     loop {
         match reader.read_event() {
             Ok(Event::Start(element) | Event::Empty(element))
@@ -935,17 +967,15 @@ fn parse_workbook(
                 });
             }
             Ok(Event::Start(element)) if local_name(element.name().as_ref()) == b"definedName" => {
-                if attribute(&reader, &element, b"localSheetId", part)?.is_some() {
-                    // Sheet-scoped names are outside the initial profile; omit just this name
-                    // rather than failing the whole file, matching workbook-scoped names
-                    // (12_named_ranges_tax_calc.xlsx) working fine elsewhere in this corpus.
-                    info.omitted_features
-                        .insert("sheet_scoped_defined_names".to_owned());
-                    skip_scoped_name = true;
-                } else {
-                    current_name = Some(required_attribute(&reader, &element, b"name", part)?);
-                    name_text.clear();
-                }
+                current_name_scope = attribute(&reader, &element, b"localSheetId", part)?
+                    .map(|value| {
+                        value
+                            .parse::<usize>()
+                            .map_err(|_| invalid(part, "definedName localSheetId is invalid"))
+                    })
+                    .transpose()?;
+                current_name = Some(required_attribute(&reader, &element, b"name", part)?);
+                name_text.clear();
             }
             Ok(Event::Text(text)) if current_name.is_some() => {
                 append_text(&mut name_text, &text, part, limits)?;
@@ -954,17 +984,14 @@ fn parse_workbook(
                 append_reference(&mut name_text, &reference, part, limits)?;
             }
             Ok(Event::End(element)) if local_name(element.name().as_ref()) == b"definedName" => {
-                if skip_scoped_name {
-                    skip_scoped_name = false;
-                } else {
-                    let name = current_name
-                        .take()
-                        .ok_or_else(|| invalid(part, "definedName closes without opening"))?;
-                    info.names.push(DefinedName {
-                        name,
-                        expression: name_text.clone(),
-                    });
-                }
+                let name = current_name
+                    .take()
+                    .ok_or_else(|| invalid(part, "definedName closes without opening"))?;
+                info.names.push(DefinedName {
+                    name,
+                    expression: name_text.clone(),
+                    local_sheet: current_name_scope.take(),
+                });
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
@@ -2257,7 +2284,16 @@ struct WorksheetParseContext<'a> {
 #[derive(Clone, Copy, Debug)]
 struct FormulaNames<'a> {
     sheets: &'a BTreeMap<String, SheetId>,
+    /// Workbook-scoped defined names.
     names: &'a BTreeMap<String, NameId>,
+    /// Local defined names for the formula's owning worksheet.
+    local_names: &'a BTreeMap<String, NameId>,
+    /// Sheet-label/name pairs for local defined names, including promoted and
+    /// ultimately omitted targets, used by explicit `Sheet!Name` references.
+    qualified_local_names: &'a BTreeMap<(String, String), NameId>,
+    /// Generated local IDs that must not capture an otherwise unresolved bare
+    /// XLSX name token on a sheet where the local is not visible.
+    generated_local_name_spellings: &'a BTreeSet<String>,
 }
 
 fn parse_worksheet(
@@ -3794,15 +3830,24 @@ struct ImportedNames {
     omitted: BTreeSet<NameId>,
 }
 
+/// Identifier assignments for XLSX local names. A representable target is
+/// emitted under this promoted workbook ID; an unsupported target keeps the ID
+/// only long enough for the formula parser and omission pass to find callers.
+#[derive(Debug)]
+struct LocalNameIdentifiers {
+    by_sheet: Vec<BTreeMap<String, NameId>>,
+    qualified: BTreeMap<(String, String), NameId>,
+}
+
 /// True for the `_xlnm.` built-ins (print areas, print titles, filter
 /// databases) that Marksheet never represents as workbook names.
 fn is_builtin_defined_name(name: &str) -> bool {
     name.to_ascii_lowercase().starts_with("_xlnm.")
 }
 
-/// Chooses the Marksheet identifier for every defined name that can become a
-/// workbook name, keyed by the case-folded XLSX spelling a formula body uses to
-/// reach it.
+/// Chooses the Marksheet identifier for every workbook-scoped XLSX name, keyed
+/// by the case-folded spelling a formula body uses to reach it. Local names are
+/// assigned only after these IDs are reserved.
 ///
 /// Identifiers are claimed in workbook order, and also for names whose target
 /// later turns out to be unsupported, so an omitted name still owns the
@@ -3815,7 +3860,7 @@ fn assign_name_identifiers(
     let mut used = BTreeSet::new();
     let mut assigned = BTreeMap::new();
     for source in names {
-        if is_builtin_defined_name(&source.name) {
+        if source.local_sheet.is_some() || is_builtin_defined_name(&source.name) {
             continue;
         }
         let folded = source.name.to_lowercase();
@@ -3841,10 +3886,230 @@ fn assign_name_identifiers(
     Ok(assigned)
 }
 
+fn assign_local_name_identifiers(
+    names: &[DefinedName],
+    sheets: &[WorkbookSheet],
+    global_names: &BTreeMap<String, NameId>,
+    workbook_part: &str,
+) -> Result<LocalNameIdentifiers, ConvertError> {
+    let mut used: BTreeSet<_> = global_names
+        .values()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    let mut by_sheet = vec![BTreeMap::new(); sheets.len()];
+    let mut qualified = BTreeMap::new();
+    for source in names {
+        let Some(sheet_index) = source.local_sheet else {
+            continue;
+        };
+        let Some(sheet) = sheets.get(sheet_index) else {
+            return Err(invalid(
+                workbook_part,
+                "definedName localSheetId does not identify a workbook sheet",
+            ));
+        };
+        let folded = source.name.to_lowercase();
+        if by_sheet[sheet_index].contains_key(&folded) {
+            return Err(invalid(
+                workbook_part,
+                "duplicate case-insensitive defined name in one sheet scope",
+            ));
+        }
+        let id = unique_identifier::<NameId>(
+            &format!("xlsx_local_{}_{}", sheet_index + 1, source.name),
+            "xlsx_local_name",
+            &mut used,
+        )?;
+        by_sheet[sheet_index].insert(folded.clone(), id.clone());
+        qualified.insert((sheet.label.to_lowercase(), folded), id.clone());
+    }
+    Ok(LocalNameIdentifiers {
+        by_sheet,
+        qualified,
+    })
+}
+
+/// Collects identifier-like formula tokens conservatively. The set is used
+/// only to keep a later generated local-ID rename from capturing source that
+/// was previously unresolved, so false positives merely choose a longer ID.
+fn formula_identifier_spellings(sheets: &[Sheet]) -> BTreeSet<String> {
+    let mut spellings = BTreeSet::new();
+    for sheet in sheets {
+        for item in &sheet.items {
+            match item {
+                SheetItem::Block(block) => {
+                    collect_block_formula_identifiers(block, &mut spellings);
+                }
+                SheetItem::Table(table) => {
+                    collect_block_formula_identifiers(&table.block, &mut spellings);
+                }
+                SheetItem::Fill(fill) => {
+                    collect_formula_identifiers(fill.formula.as_str(), &mut spellings);
+                }
+                _ => {}
+            }
+        }
+    }
+    spellings
+}
+
+fn collect_block_formula_identifiers(block: &Block, spellings: &mut BTreeSet<String>) {
+    for row in &block.cells {
+        for cell in row {
+            if let Value::Formula(formula) = &cell.value {
+                collect_formula_identifiers(formula.as_str(), spellings);
+            }
+        }
+    }
+}
+
+fn collect_formula_identifiers(formula: &str, spellings: &mut BTreeSet<String>) {
+    let bytes = formula.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_alphabetic() || bytes[index] == b'_' {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            spellings.insert(formula[start..index].to_ascii_lowercase());
+        } else {
+            index += 1;
+        }
+    }
+}
+
+/// Local IDs are assigned before worksheet tables are known because formulas
+/// need them during the streaming sheet pass. If a later table happens to
+/// claim the same normalized ID, rename only that generated local ID and every
+/// typed formula reference to it. A valid package must not fail because of a
+/// collision the importer itself invented.
+fn disambiguate_local_name_ids(
+    local_names: &mut LocalNameIdentifiers,
+    global_names: &BTreeMap<String, NameId>,
+    table_ids: &BTreeSet<String>,
+    sheets: &mut [Sheet],
+    workbook_part: &str,
+    limits: ConversionLimits,
+) -> Result<(), ConvertError> {
+    let table_spellings = table_ids;
+    if !local_names
+        .by_sheet
+        .iter()
+        .flat_map(|names| names.values())
+        .any(|id| table_spellings.contains(id.as_str()))
+    {
+        return Ok(());
+    }
+    let formula_name_spellings = formula_identifier_spellings(sheets);
+    let mut used: BTreeSet<_> = global_names
+        .values()
+        .map(|name| name.as_str().to_owned())
+        .chain(table_spellings.iter().cloned())
+        .chain(formula_name_spellings)
+        .chain(
+            local_names
+                .by_sheet
+                .iter()
+                .flat_map(|names| names.values())
+                .map(|name| name.as_str().to_owned()),
+        )
+        .collect();
+    let mut renamed = BTreeMap::<NameId, NameId>::new();
+    for names in &mut local_names.by_sheet {
+        for id in names.values_mut() {
+            if !table_spellings.contains(id.as_str()) {
+                continue;
+            }
+            let replacement = unique_identifier::<NameId>(
+                &format!("{}_name", id.as_str()),
+                "xlsx_local_name",
+                &mut used,
+            )?;
+            renamed.insert(id.clone(), replacement.clone());
+            *id = replacement;
+        }
+    }
+    for id in local_names.qualified.values_mut() {
+        if let Some(replacement) = renamed.get(id) {
+            *id = replacement.clone();
+        }
+    }
+    let rewrites: Vec<_> = renamed
+        .into_iter()
+        .map(|(from, to)| FormulaRewrite::RenameName { from, to })
+        .collect();
+    for sheet in sheets {
+        for item in &mut sheet.items {
+            match item {
+                SheetItem::Block(block) => {
+                    rewrite_block_name_ids(block, &rewrites, workbook_part, limits)?;
+                }
+                SheetItem::Table(table) => {
+                    rewrite_block_name_ids(&mut table.block, &rewrites, workbook_part, limits)?;
+                }
+                SheetItem::Fill(fill) => {
+                    rewrite_imported_formula_ids(
+                        &mut fill.formula,
+                        &rewrites,
+                        workbook_part,
+                        limits,
+                    )?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_block_name_ids(
+    block: &mut Block,
+    rewrites: &[FormulaRewrite],
+    workbook_part: &str,
+    limits: ConversionLimits,
+) -> Result<(), ConvertError> {
+    for row in &mut block.cells {
+        for cell in row {
+            if let Value::Formula(formula) = &mut cell.value {
+                rewrite_imported_formula_ids(formula, rewrites, workbook_part, limits)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_imported_formula_ids(
+    formula: &mut FormulaSource,
+    rewrites: &[FormulaRewrite],
+    workbook_part: &str,
+    limits: ConversionLimits,
+) -> Result<(), ConvertError> {
+    let rewritten = rewrite_formula(formula, rewrites).map_err(|error| {
+        ConvertError::new(
+            ConvertErrorCode::Internal,
+            format!("generated local-name ID could not be rewritten safely: {error}"),
+        )
+        .at(xlsx_location(workbook_part, None))
+    })?;
+    if rewritten.source.as_str().len() > limits.max_string_bytes {
+        return Err(resource(
+            workbook_part,
+            "local-name ID disambiguation exceeds the formula string limit",
+        ));
+    }
+    *formula = rewritten.source;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn import_names(
     names: &[DefinedName],
     name_ids: &BTreeMap<String, NameId>,
+    local_name_ids: &LocalNameIdentifiers,
     source_sheets: &[WorkbookSheet],
     sheet_ids: &[SheetId],
     tables: &BTreeMap<String, TableId>,
@@ -3857,18 +4122,40 @@ fn import_names(
     let mut source_names = BTreeSet::new();
     let mut result = ImportedNames::default();
     for source in names {
+        let folded = source.name.to_lowercase();
+        let location_reference = source.local_sheet.map_or_else(
+            || source.name.clone(),
+            |sheet_index| format!("{}!{}", source_sheets[sheet_index].label, source.name),
+        );
         if is_builtin_defined_name(&source.name) {
+            let scope = if source.local_sheet.is_some() {
+                "sheet-scoped"
+            } else {
+                "global"
+            };
             report.omit(
                 ConversionEvent::new(
                     ConversionFeature::Name,
-                    "global built-in XLSX defined name is not represented in Marksheet",
+                    format!("{scope} built-in XLSX defined name is not represented in Marksheet"),
                 )
-                .at(xlsx_location(workbook_part, Some(&source.name))),
+                .at(xlsx_location(workbook_part, Some(&location_reference))),
             );
+            if let Some(sheet_index) = source.local_sheet {
+                result.omitted.insert(
+                    local_name_ids.by_sheet[sheet_index]
+                        .get(&folded)
+                        .cloned()
+                        .ok_or_else(|| {
+                            ConvertError::new(
+                                ConvertErrorCode::Internal,
+                                "sheet-scoped defined name was not assigned an identifier",
+                            )
+                        })?,
+                );
+            }
             continue;
         }
-        let folded = source.name.to_lowercase();
-        if !source_names.insert(folded.clone()) {
+        if source.local_sheet.is_none() && !source_names.insert(folded.clone()) {
             return Err(invalid(
                 workbook_part,
                 "duplicate case-insensitive defined name",
@@ -3883,15 +4170,21 @@ fn import_names(
         // The identifier is claimed even when the target turns out to be
         // unsupported, so a later name cannot silently occupy the spelling an
         // existing formula body uses for the omitted one.
-        let id = name_ids.get(&folded).cloned().ok_or_else(|| {
-            ConvertError::new(
-                ConvertErrorCode::Internal,
-                format!(
-                    "defined name {:?} was not assigned an identifier",
-                    source.name
-                ),
+        let id = source
+            .local_sheet
+            .map_or_else(
+                || name_ids.get(&folded).cloned(),
+                |sheet_index| local_name_ids.by_sheet[sheet_index].get(&folded).cloned(),
             )
-        })?;
+            .ok_or_else(|| {
+                ConvertError::new(
+                    ConvertErrorCode::Internal,
+                    format!(
+                        "defined name {:?} was not assigned an identifier",
+                        source.name
+                    ),
+                )
+            })?;
         // A collision between the identifier namespaces is a property of the
         // package, not of one name's target, so it stays fatal and is checked
         // before the target is resolved: an omitted name still claims its
@@ -3918,7 +4211,7 @@ fn import_names(
                         ConversionFeature::Name,
                         format!("defined name {:?} was not imported: {reason}", source.name),
                     )
-                    .at(xlsx_location(workbook_part, Some(&source.name))),
+                    .at(xlsx_location(workbook_part, Some(&location_reference))),
                 );
                 // Keyed by the assigned identifier, not the XLSX spelling:
                 // that is what a translated formula body now says.
@@ -3926,10 +4219,21 @@ fn import_names(
                 continue;
             }
         };
-        if id.as_str() == source.name {
+        if let Some(sheet_index) = source.local_sheet {
+            report.approximate(
+                ConversionEvent::new(
+                    ConversionFeature::Name,
+                    format!(
+                        "sheet-scoped defined name {:?} on sheet {:?} was promoted to workbook-scoped Marksheet ID {id}",
+                        source.name, source_sheets[sheet_index].label
+                    ),
+                )
+                .at(xlsx_location(workbook_part, Some(&location_reference))),
+            );
+        } else if id.as_str() == source.name {
             report.exact_event(
                 ConversionEvent::new(ConversionFeature::Name, "defined name target was imported")
-                    .at(xlsx_location(workbook_part, Some(&source.name))),
+                    .at(xlsx_location(workbook_part, Some(&location_reference))),
             );
         } else {
             report.approximate(
@@ -3940,7 +4244,7 @@ fn import_names(
                         source.name
                     ),
                 )
-                .at(xlsx_location(workbook_part, Some(&source.name))),
+                .at(xlsx_location(workbook_part, Some(&location_reference))),
             );
         }
         result.names.push(Name {
@@ -3979,8 +4283,13 @@ fn resolve_name_target(
         if skipped_sheets.contains(&sheet_ids[sheet_index]) {
             return Err(format!("it targets omitted sheet {sheet:?}"));
         }
-        let range = Range::parse(&area.replace('$', ""))
-            .map_err(|_| "it is not a finite A1 target".to_owned())?;
+        let range = if source.local_sheet.is_some() {
+            parse_xlsx_fully_absolute_range(&area)
+                .ok_or_else(|| "it is not a fully absolute finite A1 target".to_owned())?
+        } else {
+            Range::parse(&area.replace('$', ""))
+                .map_err(|_| "it is not a finite A1 target".to_owned())?
+        };
         if !coordinate_in_xlsx_grid(range.start) || !coordinate_in_xlsx_grid(range.end) {
             return Err("its target exceeds the XLSX grid".to_owned());
         }
@@ -3995,6 +4304,51 @@ fn resolve_name_target(
                 range,
             }))
         }
+    } else if let Some(sheet_index) = source.local_sheet {
+        // Excel permits a local name's target to omit its owning sheet. Once
+        // promoted, make that implicit scope explicit in the Marksheet target.
+        if let Some(range) = parse_xlsx_fully_absolute_range(&source.expression) {
+            if skipped_sheets.contains(&sheet_ids[sheet_index]) {
+                return Err(format!(
+                    "it targets omitted sheet {:?}",
+                    source_sheets[sheet_index].label
+                ));
+            }
+            if !coordinate_in_xlsx_grid(range.start) || !coordinate_in_xlsx_grid(range.end) {
+                return Err("its target exceeds the XLSX grid".to_owned());
+            }
+            if range.start == range.end {
+                return Ok(NameTarget::Cell(SheetCoordinate {
+                    sheet: sheet_ids[sheet_index].clone(),
+                    coordinate: range.start,
+                }));
+            }
+            return Ok(NameTarget::Range(SheetRange {
+                sheet: sheet_ids[sheet_index].clone(),
+                range,
+            }));
+        }
+        if parse_xlsx_absolute_range(&source.expression).is_some() {
+            return Err("its local A1 target is not fully absolute".to_owned());
+        }
+        if let Some((table, header)) = parse_structured_name(&source.expression) {
+            let table_id = tables
+                .get(&table.to_lowercase())
+                .ok_or_else(|| format!("it refers to unknown table {table}"))?;
+            if !table_headers
+                .get(table_id)
+                .is_some_and(|headers| headers.contains(&header))
+            {
+                return Err(format!(
+                    "it refers to missing header {header:?} on table {table}"
+                ));
+            }
+            return Ok(NameTarget::TableColumn {
+                table: table_id.clone(),
+                header,
+            });
+        }
+        Err("it is not a supported cell, range, or table column".to_owned())
     } else if let Some((table, header)) = parse_structured_name(&source.expression) {
         let table_id = tables
             .get(&table.to_lowercase())
@@ -4014,6 +4368,38 @@ fn resolve_name_target(
     } else {
         Err("it is not a supported cell, range, or table column".to_owned())
     }
+}
+
+/// A relative or mixed reference in an Excel defined-name target is resolved
+/// from the caller's position. Marksheet name targets are fixed, so only a
+/// fully absolute finite A1 shape can be promoted without changing meaning.
+fn parse_xlsx_fully_absolute_range(reference: &str) -> Option<Range> {
+    let (start, end) = match reference.split_once(':') {
+        Some((start, end)) if !end.contains(':') => (start, end),
+        Some(_) => return None,
+        None => (reference, reference),
+    };
+    Some(Range::new(
+        parse_xlsx_fully_absolute_coordinate(start)?,
+        parse_xlsx_fully_absolute_coordinate(end)?,
+    ))
+}
+
+fn parse_xlsx_fully_absolute_coordinate(reference: &str) -> Option<Coordinate> {
+    let reference = reference.strip_prefix('$')?;
+    let column_bytes = reference
+        .bytes()
+        .take_while(u8::is_ascii_alphabetic)
+        .count();
+    if column_bytes == 0 {
+        return None;
+    }
+    let (column, row) = reference.split_at(column_bytes);
+    let row = row.strip_prefix('$')?;
+    if row.is_empty() || !row.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Coordinate::parse(&format!("{column}{row}")).ok()
 }
 
 /// What one table calculated column already claimed in the report before
@@ -5434,6 +5820,30 @@ fn translate_excel_formula(formula: &str, names: FormulaNames<'_>) -> String {
                 }
             }
             if closed && bytes.get(index) == Some(&b'!') {
+                if let Some(reference) = qualified_local_reference(
+                    formula,
+                    index + 1,
+                    &label,
+                    names.qualified_local_names,
+                ) {
+                    match reference {
+                        QualifiedLocalReference::Resolved(local, end) => {
+                            output.push_str(local.as_str());
+                            index = end;
+                        }
+                        QualifiedLocalReference::Unresolved(end) => {
+                            if let Some(sheet) = sheet_labels.get(&label.to_lowercase()) {
+                                output.push_str(sheet.as_str());
+                                output.push('!');
+                            } else {
+                                output.push_str(&formula[start..=index]);
+                            }
+                            output.push_str(&formula[index + 1..end]);
+                            index = end;
+                        }
+                    }
+                    continue;
+                }
                 if let Some(sheet) = sheet_labels.get(&label.to_lowercase()) {
                     output.push_str(sheet.as_str());
                     output.push('!');
@@ -5490,14 +5900,33 @@ fn translate_excel_formula(formula: &str, names: FormulaNames<'_>) -> String {
                     .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_'));
         if starts_name {
             let start = index;
-            index += 1;
-            while index < bytes.len()
-                && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'_' | b'.'))
-            {
-                index += 1;
-            }
+            index = excel_name_token_end(bytes, index).expect("starts_name was checked");
             if bytes.get(index) == Some(&b'!') {
                 let label = &formula[start..index];
+                if let Some(reference) = qualified_local_reference(
+                    formula,
+                    index + 1,
+                    label,
+                    names.qualified_local_names,
+                ) {
+                    match reference {
+                        QualifiedLocalReference::Resolved(local, end) => {
+                            output.push_str(local.as_str());
+                            index = end;
+                        }
+                        QualifiedLocalReference::Unresolved(end) => {
+                            if let Some(sheet) = sheet_labels.get(&label.to_lowercase()) {
+                                output.push_str(sheet.as_str());
+                                output.push('!');
+                            } else {
+                                output.push_str(&formula[start..=index]);
+                            }
+                            output.push_str(&formula[index + 1..end]);
+                            index = end;
+                        }
+                    }
+                    continue;
+                }
                 if let Some(sheet) = sheet_labels.get(&label.to_lowercase()) {
                     output.push_str(sheet.as_str());
                     output.push('!');
@@ -5509,11 +5938,25 @@ fn translate_excel_formula(formula: &str, names: FormulaNames<'_>) -> String {
             // A word that opens a call or a structured selector is a function
             // or a table, never a defined-name reference, even when a name
             // happens to share its spelling.
+            let folded = word.to_lowercase();
+            let opens_call_or_selector = word_opens_call_or_selector(bytes, index);
             let renamed = names
-                .names
-                .get(&word.to_lowercase())
-                .filter(|_| !word_opens_call_or_selector(bytes, index));
-            output.push_str(renamed.map_or(word, NameId::as_str));
+                .local_names
+                .get(&folded)
+                .or_else(|| names.names.get(&folded))
+                .filter(|_| !opens_call_or_selector);
+            if let Some(renamed) = renamed {
+                output.push_str(renamed.as_str());
+            } else if !opens_call_or_selector
+                && names.generated_local_name_spellings.contains(&folded)
+            {
+                // This token did not resolve to a name in Excel's current
+                // scope. Preserve its #NAME semantics instead of letting an
+                // importer-generated promoted ID capture it later.
+                output.push_str("#NAME?");
+            } else {
+                output.push_str(word);
+            }
             continue;
         }
         let character = formula[index..]
@@ -5524,6 +5967,53 @@ fn translate_excel_formula(formula: &str, names: FormulaNames<'_>) -> String {
         index += character.len_utf8();
     }
     output
+}
+
+fn excel_name_token_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let starts_name = bytes.get(start).is_some_and(|byte| {
+        byte.is_ascii_alphabetic()
+            || *byte == b'_'
+            || (*byte == b'\\'
+                && bytes
+                    .get(start + 1)
+                    .is_some_and(|next| next.is_ascii_alphabetic() || *next == b'_'))
+    });
+    if !starts_name {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'.'))
+    {
+        end += 1;
+    }
+    Some(end)
+}
+
+enum QualifiedLocalReference<'a> {
+    Resolved(&'a NameId, usize),
+    Unresolved(usize),
+}
+
+fn qualified_local_reference<'a>(
+    formula: &str,
+    start: usize,
+    sheet_label: &str,
+    local_names: &'a BTreeMap<(String, String), NameId>,
+) -> Option<QualifiedLocalReference<'a>> {
+    let end = excel_name_token_end(formula.as_bytes(), start)?;
+    let word = &formula[start..end];
+    if word_opens_call_or_selector(formula.as_bytes(), end) || Coordinate::parse(word).is_ok() {
+        return None;
+    }
+    let key = (sheet_label.to_lowercase(), word.to_lowercase());
+    Some(
+        local_names
+            .get(&key)
+            .map_or(QualifiedLocalReference::Unresolved(end), |name| {
+                QualifiedLocalReference::Resolved(name, end)
+            }),
+    )
 }
 
 /// True when the token that follows the word ending at `index` makes that word
@@ -5786,10 +6276,15 @@ mod tests {
     /// A workbook with no sheet labels or defined names to rewrite.
     static NO_SHEET_LABELS: BTreeMap<String, SheetId> = BTreeMap::new();
     static NO_DEFINED_NAMES: BTreeMap<String, NameId> = BTreeMap::new();
+    static NO_QUALIFIED_LOCAL_NAMES: BTreeMap<(String, String), NameId> = BTreeMap::new();
+    static NO_GENERATED_LOCAL_NAMES: BTreeSet<String> = BTreeSet::new();
     const fn no_formula_names() -> FormulaNames<'static> {
         FormulaNames {
             sheets: &NO_SHEET_LABELS,
             names: &NO_DEFINED_NAMES,
+            local_names: &NO_DEFINED_NAMES,
+            qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
+            generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
         }
     }
 
@@ -5809,6 +6304,9 @@ mod tests {
             formula_names: FormulaNames {
                 sheets: &labels,
                 names: &names,
+                local_names: &NO_DEFINED_NAMES,
+                qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
+                generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
             },
             date_1904: false,
             limits,
@@ -5840,9 +6338,12 @@ mod tests {
         report: &mut ConversionReport,
     ) -> Result<ImportedNames, ConvertError> {
         let name_ids = assign_name_identifiers(names)?;
+        let local_name_ids =
+            assign_local_name_identifiers(names, source_sheets, &name_ids, "xl/workbook.xml")?;
         import_names(
             names,
             &name_ids,
+            &local_name_ids,
             source_sheets,
             sheet_ids,
             tables,
@@ -7906,6 +8407,9 @@ mod tests {
             formula_names: FormulaNames {
                 sheets: &labels,
                 names: &defined_names,
+                local_names: &NO_DEFINED_NAMES,
+                qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
+                generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
             },
             date_1904: false,
             limits: ConversionLimits::default(),
@@ -9034,6 +9538,9 @@ mod tests {
             formula_names: FormulaNames {
                 sheets: &labels,
                 names: &defined_names,
+                local_names: &NO_DEFINED_NAMES,
+                qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
+                generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
             },
             date_1904: false,
             limits: ConversionLimits::default(),
@@ -9195,6 +9702,7 @@ mod tests {
         let name = DefinedName {
             name: "SALES".to_owned(),
             expression: "Data!A1".to_owned(),
+            local_sheet: None,
         };
         assert!(
             import_defined_names(
@@ -9221,6 +9729,7 @@ mod tests {
             &[DefinedName {
                 name: "_xlnm.Print_Area".to_owned(),
                 expression: "Data!A1".to_owned(),
+                local_sheet: None,
             }],
             &[WorkbookSheet {
                 label: "Data".to_owned(),
@@ -9252,6 +9761,7 @@ mod tests {
             &[DefinedName {
                 name: "missing_column".to_owned(),
                 expression: "sales[Missing]".to_owned(),
+                local_sheet: None,
             }],
             &[],
             &[],
@@ -9270,6 +9780,7 @@ mod tests {
         let outside_name = DefinedName {
             name: "outside".to_owned(),
             expression: "Data!XFE1".to_owned(),
+            local_sheet: None,
         };
         let mut outside_report =
             ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
@@ -9332,6 +9843,184 @@ mod tests {
     }
 
     #[test]
+    fn local_name_scope_validation_is_case_insensitive_and_scope_specific() {
+        let sheets = vec![
+            WorkbookSheet {
+                label: "Data".to_owned(),
+                relationship: "rId1".to_owned(),
+            },
+            WorkbookSheet {
+                label: "Other".to_owned(),
+                relationship: "rId2".to_owned(),
+            },
+        ];
+        let allowed = vec![
+            DefinedName {
+                name: "rate".to_owned(),
+                expression: "Data!A1".to_owned(),
+                local_sheet: None,
+            },
+            DefinedName {
+                name: "RATE".to_owned(),
+                expression: "Data!A1".to_owned(),
+                local_sheet: Some(0),
+            },
+            DefinedName {
+                name: "Rate".to_owned(),
+                expression: "Other!A1".to_owned(),
+                local_sheet: Some(1),
+            },
+        ];
+        let globals = assign_name_identifiers(&allowed).unwrap();
+        let locals =
+            assign_local_name_identifiers(&allowed, &sheets, &globals, "xl/workbook.xml").unwrap();
+        let ids: BTreeSet<_> = std::iter::once(globals["rate"].as_str())
+            .chain(
+                locals
+                    .by_sheet
+                    .iter()
+                    .flat_map(|scope| scope.values().map(NameId::as_str)),
+            )
+            .collect();
+        assert_eq!(
+            ids.len(),
+            3,
+            "global and both local scopes need distinct IDs"
+        );
+
+        let mut duplicate = allowed;
+        duplicate.push(DefinedName {
+            name: "rAtE".to_owned(),
+            expression: "Data!B1".to_owned(),
+            local_sheet: Some(0),
+        });
+        let globals = assign_name_identifiers(&duplicate).unwrap();
+        let error = assign_local_name_identifiers(&duplicate, &sheets, &globals, "xl/workbook.xml")
+            .unwrap_err();
+        assert!(error.message.contains("one sheet scope"), "{error:?}");
+    }
+
+    #[test]
+    fn malformed_and_out_of_range_local_sheet_ids_are_rejected() {
+        let malformed = br#"<workbook><sheets><sheet name="Data" id="rId1"/></sheets><definedNames><definedName name="rate" localSheetId="x">Data!A1</definedName></definedNames></workbook>"#;
+        let error =
+            parse_workbook(malformed, "xl/workbook.xml", ConversionLimits::default()).unwrap_err();
+        assert!(
+            error.message.contains("localSheetId is invalid"),
+            "{error:?}"
+        );
+
+        let names = [DefinedName {
+            name: "rate".to_owned(),
+            expression: "Data!A1".to_owned(),
+            local_sheet: Some(1),
+        }];
+        let sheets = [WorkbookSheet {
+            label: "Data".to_owned(),
+            relationship: "rId1".to_owned(),
+        }];
+        let error =
+            assign_local_name_identifiers(&names, &sheets, &BTreeMap::new(), "xl/workbook.xml")
+                .unwrap_err();
+        assert!(
+            error.message.contains("does not identify a workbook sheet"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn local_source_names_still_share_the_table_display_namespace() {
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        let error = import_defined_names(
+            &[DefinedName {
+                name: "Sales".to_owned(),
+                expression: "Data!A1".to_owned(),
+                local_sheet: Some(0),
+            }],
+            &[WorkbookSheet {
+                label: "Data".to_owned(),
+                relationship: "rId1".to_owned(),
+            }],
+            &[SheetId::parse("data").unwrap()],
+            &BTreeMap::from([("sales".to_owned(), TableId::parse("sales").unwrap())]),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &mut report,
+        )
+        .unwrap_err();
+        assert!(error.message.contains("display names share"), "{error:?}");
+    }
+
+    #[test]
+    fn generated_local_id_is_rewritten_around_a_later_table_collision() {
+        let source_names = [DefinedName {
+            name: "rate".to_owned(),
+            expression: "Data!$A$1".to_owned(),
+            local_sheet: Some(0),
+        }];
+        let source_sheets = [WorkbookSheet {
+            label: "Data".to_owned(),
+            relationship: "rId1".to_owned(),
+        }];
+        let globals = BTreeMap::new();
+        let mut locals = assign_local_name_identifiers(
+            &source_names,
+            &source_sheets,
+            &globals,
+            "xl/workbook.xml",
+        )
+        .unwrap();
+        let temporary = locals.by_sheet[0]["rate"].clone();
+        let table = TableId::parse(temporary.as_str()).unwrap();
+        let mut sheets = vec![Sheet {
+            id: SheetId::parse("data").unwrap(),
+            label: "Data".to_owned(),
+            items: vec![SheetItem::Block(
+                Block::new(
+                    Coordinate::parse("A1").unwrap(),
+                    vec![vec![
+                        Cell::new(Value::Formula(
+                            FormulaSource::new(format!("={temporary}*2")).unwrap(),
+                        )),
+                        Cell::new(Value::Formula(
+                            FormulaSource::new(format!("={temporary}_name+1")).unwrap(),
+                        )),
+                    ]],
+                )
+                .unwrap(),
+            )],
+            origin: None,
+        }];
+
+        disambiguate_local_name_ids(
+            &mut locals,
+            &globals,
+            &BTreeSet::from([table.as_str().to_owned()]),
+            &mut sheets,
+            "xl/workbook.xml",
+            ConversionLimits::default(),
+        )
+        .unwrap();
+
+        let final_id = &locals.by_sheet[0]["rate"];
+        assert_ne!(final_id, &temporary);
+        assert_ne!(final_id.as_str(), format!("{temporary}_name"));
+        let SheetItem::Block(block) = &sheets[0].items[0] else {
+            panic!("missing block")
+        };
+        assert_eq!(
+            block.cells[0][0].value,
+            Value::Formula(FormulaSource::new(format!("={final_id}*2")).unwrap())
+        );
+        assert_eq!(
+            block.cells[0][1].value,
+            Value::Formula(FormulaSource::new(format!("={temporary}_name+1")).unwrap()),
+            "a later generated ID must not capture an unresolved formula token"
+        );
+    }
+
+    #[test]
     fn import_resource_and_grid_limits_cover_all_semantic_tables() {
         let limits = ConversionLimits {
             max_shared_strings: 0,
@@ -9382,6 +10071,9 @@ mod tests {
             formula_names: FormulaNames {
                 sheets: &labels,
                 names: &defined_names,
+                local_names: &NO_DEFINED_NAMES,
+                qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
+                generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
             },
             date_1904: false,
             limits: ConversionLimits::default(),
@@ -9467,6 +10159,334 @@ mod tests {
         }
     }
 
+    fn local_name_package(target: &str) -> Vec<u8> {
+        let source = Workbook {
+            names: vec![Name {
+                id: NameId::parse("local_note").unwrap(),
+                target: NameTarget::Cell(SheetCoordinate {
+                    sheet: SheetId::parse("other").unwrap(),
+                    coordinate: Coordinate::parse("A1").unwrap(),
+                }),
+                origin: None,
+            }],
+            sheets: vec![
+                Sheet {
+                    id: SheetId::parse("data").unwrap(),
+                    label: "Data".to_owned(),
+                    items: vec![SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![vec![
+                                Cell::new(Value::Number(10.0)),
+                                Cell::new(Value::Formula(
+                                    FormulaSource::new("=local_note*2").unwrap(),
+                                )),
+                            ]],
+                        )
+                        .unwrap(),
+                    )],
+                    origin: None,
+                },
+                Sheet {
+                    id: SheetId::parse("other").unwrap(),
+                    label: "Other".to_owned(),
+                    items: vec![SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![vec![
+                                Cell::new(Value::Number(100.0)),
+                                Cell::new(Value::Formula(
+                                    FormulaSource::new("=local_note*4").unwrap(),
+                                )),
+                                Cell::new(Value::Formula(
+                                    FormulaSource::new("=local_note*5").unwrap(),
+                                )),
+                                Cell::new(Value::Formula(
+                                    FormulaSource::new("=local_note*6").unwrap(),
+                                )),
+                            ]],
+                        )
+                        .unwrap(),
+                    )],
+                    origin: None,
+                },
+            ],
+            ..Workbook::default()
+        };
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let workbook = package_text(&exported.value, "xl/workbook.xml").replace(
+            "</definedNames>",
+            &format!(
+                "<definedName name=\"Local_Note\" localSheetId=\"0\">{target}</definedName></definedNames>"
+            ),
+        );
+        let data = package_text(&exported.value, "xl/worksheets/sheet1.xml")
+            .replace("<f>local_note*2</f>", "<f>LOCAL_NOTE*2</f>");
+        let other = package_text(&exported.value, "xl/worksheets/sheet2.xml")
+            .replace("<f>local_note*4</f>", "<f>Local_Note*4</f>")
+            .replace("<f>local_note*5</f>", "<f>Data!Local_Note*5</f>")
+            .replace("<f>local_note*6</f>", "<f>'Data'!Local_Note*6</f>");
+        rewrite_package(
+            &exported.value,
+            &[
+                ("xl/workbook.xml", &workbook),
+                ("xl/worksheets/sheet1.xml", &data),
+                ("xl/worksheets/sheet2.xml", &other),
+            ],
+            &[],
+        )
+    }
+
+    fn imported_cell_value<'a>(workbook: &'a Workbook, sheet: &str, cell: &str) -> &'a Value {
+        let coordinate = Coordinate::parse(cell).unwrap();
+        workbook
+            .sheets
+            .iter()
+            .find(|candidate| candidate.id.as_str() == sheet)
+            .and_then(|sheet| {
+                sheet.items.iter().find_map(|item| match item {
+                    SheetItem::Block(block) if block.anchor == coordinate => {
+                        Some(&block.cells[0][0].value)
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap_or_else(|| panic!("missing {sheet}!{cell}"))
+    }
+
+    #[test]
+    fn representable_local_names_are_promoted_with_scope_aware_formula_rewrites() {
+        let imported = import_xlsx(
+            &local_name_package("'Data'!$A$1"),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+
+        let local = imported
+            .value
+            .names
+            .iter()
+            .find(|name| name.id.as_str() != "local_note")
+            .expect("local name was promoted");
+        assert_eq!(
+            local.target,
+            NameTarget::Cell(SheetCoordinate {
+                sheet: SheetId::parse("data").unwrap(),
+                coordinate: Coordinate::parse("A1").unwrap(),
+            })
+        );
+        let local_id = local.id.as_str();
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "B1"),
+            &Value::Formula(FormulaSource::new(format!("={local_id}*2")).unwrap())
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "other", "B1"),
+            &Value::Formula(FormulaSource::new("=local_note*4").unwrap()),
+            "the same-spelled global must remain active outside the local scope"
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "other", "C1"),
+            &Value::Formula(FormulaSource::new(format!("={local_id}*5")).unwrap()),
+            "a qualified cross-sheet local reference must reach the promoted name"
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "other", "D1"),
+            &Value::Formula(FormulaSource::new(format!("={local_id}*6")).unwrap()),
+            "a quoted cross-sheet local reference must reach the promoted name"
+        );
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "named_ranges"
+                && outcome.outcome == crate::FeatureOutcome::Approximated
+                && outcome.detail.as_deref().is_some_and(|detail| {
+                    detail.contains("sheet-scoped") && detail.contains("workbook-scoped")
+                })
+        }));
+
+        let engine = ReferenceCalcEngine;
+        let prepared = engine.prepare(&imported.value, CalcLimits::default());
+        assert!(
+            prepared.diagnostics.is_empty(),
+            "{:?}",
+            prepared.diagnostics
+        );
+        let mut calculation = prepared.calculation.unwrap();
+        for (sheet, cell, expected) in [
+            ("data", "B1", 20.0),
+            ("other", "B1", 400.0),
+            ("other", "C1", 50.0),
+            ("other", "D1", 60.0),
+        ] {
+            let result = engine.calculate(
+                &mut calculation,
+                &CalculationRequest::new(
+                    SheetId::parse(sheet).unwrap(),
+                    Range::parse(cell).unwrap(),
+                ),
+            );
+            assert_eq!(result.cells[0].value, CalcValue::Number(expected));
+        }
+        let marksheet = marksheet_syntax::serialize_workbook(&imported.value).unwrap();
+        assert!(!marksheet_syntax::parse(&marksheet).has_errors());
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        let reimported = import_xlsx(&reexported.value, ConversionLimits::default()).unwrap();
+        assert_eq!(reimported.value.names.len(), 2);
+        let prepared = engine.prepare(&reimported.value, CalcLimits::default());
+        assert!(
+            prepared.diagnostics.is_empty(),
+            "{:?}",
+            prepared.diagnostics
+        );
+    }
+
+    #[test]
+    fn relative_or_mixed_local_name_targets_are_omitted() {
+        for target in [
+            "'Data'!A1",
+            "'Data'!$A1",
+            "'Data'!A$1",
+            "A1",
+            "$A1",
+            "A$1",
+            "'Data'!$A$1:B$2",
+        ] {
+            let imported = import_xlsx(&local_name_package(target), ConversionLimits::default())
+                .unwrap_or_else(|error| panic!("{target}: {error}"));
+
+            assert_eq!(imported.value.names.len(), 1, "{target}");
+            assert_eq!(imported.value.names[0].id.as_str(), "local_note");
+            assert_eq!(
+                imported_cell_value(&imported.value, "data", "B1"),
+                &Value::Error(CellError::Name),
+                "{target}"
+            );
+            assert!(
+                omitted_name_details(&imported.report).iter().any(|detail| {
+                    detail.contains("Local_Note") && detail.contains("fully absolute")
+                }),
+                "{target}: {:?}",
+                imported.report.outcomes()
+            );
+        }
+    }
+
+    #[test]
+    fn generated_local_id_never_captures_an_unresolved_name_on_another_sheet() {
+        let package = local_name_package("'Data'!$A$1");
+        let other = package_text(&package, "xl/worksheets/sheet2.xml").replace(
+            "</row>",
+            "<c r=\"E1\"><f>xlsx_local_1_local_note+1</f></c></row>",
+        );
+        let bytes = rewrite_package(&package, &[("xl/worksheets/sheet2.xml", &other)], &[]);
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+
+        assert!(
+            imported
+                .value
+                .names
+                .iter()
+                .any(|name| name.id.as_str() == "xlsx_local_1_local_note")
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "other", "E1"),
+            &Value::Formula(FormulaSource::new("=#NAME?+1").unwrap()),
+            "the previously unresolved token must retain #NAME semantics"
+        );
+        let engine = ReferenceCalcEngine;
+        let prepared = engine.prepare(&imported.value, CalcLimits::default());
+        assert!(
+            prepared.diagnostics.is_empty(),
+            "{:?}",
+            prepared.diagnostics
+        );
+        let result = engine.calculate(
+            &mut prepared.calculation.unwrap(),
+            &CalculationRequest::new(
+                SheetId::parse("other").unwrap(),
+                Range::parse("E1").unwrap(),
+            ),
+        );
+        assert_eq!(result.cells[0].value, CalcValue::Error(CellError::Name));
+    }
+
+    #[test]
+    fn qualified_name_without_a_local_in_that_sheet_never_binds_the_callers_local() {
+        let package = local_name_package("'Data'!$A$1");
+        let data = package_text(&package, "xl/worksheets/sheet1.xml")
+            .replace("</row>", "<c r=\"C1\"><f>Other!Local_Note*7</f></c></row>");
+        let bytes = rewrite_package(&package, &[("xl/worksheets/sheet1.xml", &data)], &[]);
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "C1"),
+            &Value::Error(CellError::Name),
+            "Other!Local_Note must not fall back to Data's local name"
+        );
+        let outcomes = formula_outcomes_at(
+            &imported.report,
+            &ConversionLocation::cell(
+                SheetId::parse("data").unwrap(),
+                Coordinate::parse("C1").unwrap(),
+            ),
+        );
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+        assert!(
+            outcomes[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("outside portable-a1@1 syntax"))
+        );
+    }
+
+    #[test]
+    fn unrepresentable_local_names_replace_only_references_that_resolve_to_that_scope() {
+        let imported = import_xlsx(
+            &local_name_package("'Data'!$A:$A"),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+
+        assert_eq!(imported.value.names.len(), 1);
+        assert_eq!(imported.value.names[0].id.as_str(), "local_note");
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "B1"),
+            &Value::Error(CellError::Name)
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "other", "B1"),
+            &Value::Formula(FormulaSource::new("=local_note*4").unwrap())
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "other", "C1"),
+            &Value::Error(CellError::Name)
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "other", "D1"),
+            &Value::Error(CellError::Name)
+        );
+        let replacements: Vec<_> = imported
+            .report
+            .outcomes()
+            .iter()
+            .filter(|outcome| {
+                outcome.feature == "portable_formulas"
+                    && outcome.formula == Some(FormulaDisposition::Replaced)
+            })
+            .collect();
+        assert_eq!(replacements.len(), 3, "{replacements:?}");
+        assert!(replacements.iter().all(|outcome| {
+            outcome
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("omitted defined name"))
+        }));
+        assert!(omitted_name_details(&imported.report).iter().any(|detail| {
+            detail.contains("Local_Note") && detail.contains("finite A1 target")
+        }));
+        export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+    }
+
     fn formula_outcomes_at<'report>(
         report: &'report ConversionReport,
         location: &ConversionLocation,
@@ -9528,11 +10548,13 @@ mod tests {
             .map(|(name, expression)| DefinedName {
                 name: (*name).to_owned(),
                 expression: (*expression).to_owned(),
+                local_sheet: None,
             })
             .collect();
         names.push(DefinedName {
             name: "supported".to_owned(),
             expression: "Data!$B$2".to_owned(),
+            local_sheet: None,
         });
         let mut report =
             ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
@@ -9901,6 +10923,56 @@ mod tests {
         assert_calculated_column_degraded(&calculated_column_import_with_omitted_name());
     }
 
+    fn calculated_column_import_with_local_name(target: &str) -> Conversion<Workbook> {
+        let exported = export_xlsx(
+            &calculated_column_named_workbook(),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        let workbook = package_text(&exported.value, "xl/workbook.xml")
+            .replace("name=\"total\"", "name=\"Total\" localSheetId=\"0\"")
+            .replace("'Data'!$A$2:$A$3", target);
+        let bytes = rewrite_package(&exported.value, &[("xl/workbook.xml", &workbook)], &[]);
+        import_xlsx(&bytes, ConversionLimits::default()).unwrap()
+    }
+
+    #[test]
+    fn calculated_column_fill_uses_a_promoted_local_name_with_unqualified_target() {
+        let imported = calculated_column_import_with_local_name("$A$2:$A$3");
+        assert_eq!(imported.value.names.len(), 1);
+        let promoted = &imported.value.names[0];
+        assert_eq!(
+            promoted.target,
+            NameTarget::Range(SheetRange {
+                sheet: SheetId::parse("data").unwrap(),
+                range: Range::parse("A2:A3").unwrap(),
+            })
+        );
+        let fills: Vec<_> = imported.value.sheets[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SheetItem::Fill(fill) => Some(fill.formula.as_str().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills, [format!("=SUM({})", promoted.id)]);
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "named_ranges"
+                && outcome.outcome == crate::FeatureOutcome::Approximated
+                && outcome
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("promoted to workbook-scoped"))
+        }));
+        export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+    }
+
+    #[test]
+    fn calculated_column_fill_reaching_an_unrepresentable_local_name_is_replaced() {
+        assert_calculated_column_degraded(&calculated_column_import_with_local_name("$A:$A"));
+    }
+
     #[test]
     fn omitted_calculated_column_name_keeps_array_snapshot_supersession_evidence() {
         let exported = export_xlsx(
@@ -10148,6 +11220,7 @@ mod tests {
             &[DefinedName {
                 name: "My.Sales".to_owned(),
                 expression: "Data!$A:$A".to_owned(),
+                local_sheet: None,
             }],
             &[WorkbookSheet {
                 label: "Data".to_owned(),
@@ -10181,6 +11254,7 @@ mod tests {
             &[DefinedName {
                 name: "Total".to_owned(),
                 expression: "Data!$A:$A".to_owned(),
+                local_sheet: None,
             }],
             &[WorkbookSheet {
                 label: "Data".to_owned(),
@@ -10255,6 +11329,9 @@ mod tests {
             FormulaNames {
                 sheets: &sheets,
                 names: &names,
+                local_names: &NO_DEFINED_NAMES,
+                qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
+                generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
             },
         );
 
@@ -10379,6 +11456,9 @@ mod tests {
                 FormulaNames {
                     sheets: &BTreeMap::new(),
                     names: &names,
+                    local_names: &NO_DEFINED_NAMES,
+                    qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
+                    generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
                 },
             ),
             "=SUM(sales[Total])+named_total"
@@ -11006,6 +12086,9 @@ mod tests {
                 FormulaNames {
                     sheets: &BTreeMap::new(),
                     names: &names,
+                    local_names: &NO_DEFINED_NAMES,
+                    qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
+                    generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
                 },
             ),
             "=SUM(escaped_total)"
@@ -11022,6 +12105,9 @@ mod tests {
                 FormulaNames {
                     sheets: &BTreeMap::new(),
                     names: &names,
+                    local_names: &NO_DEFINED_NAMES,
+                    qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
+                    generated_local_name_spellings: &NO_GENERATED_LOCAL_NAMES,
                 },
             ),
             "=#REF!+named_ref"
