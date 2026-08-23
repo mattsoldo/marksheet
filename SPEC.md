@@ -1680,6 +1680,12 @@ choices, rich text, data validation, hidden/grouped dimensions, and other
 advanced formatting. Importers MUST also report any unsupported OOXML part
 instead of assuming it is harmless.
 
+Before resolving workbook sheet relationships, an XLSX importer MUST reject a
+`sheet` with a missing, malformed, zero, or duplicate `sheetId`, or a duplicate
+sheet relationship ID. A `sheetId` is a nonzero OOXML unsigned integer and both
+it and the relationship ID are workbook-wide identities; these are
+invalid-package errors at the workbook part rather than lossy conversions.
+
 The `ht` and `width` attributes on explicit OOXML row and column declarations
 are XML Schema doubles, but Draft 0.1 geometry is strictly positive. An XLSX
 importer MUST accept a finite zero, including negative zero, without emitting a

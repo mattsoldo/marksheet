@@ -1186,6 +1186,12 @@ fn parse_workbook(
     let mut current_name: Option<String> = None;
     let mut name_text = String::new();
     let mut current_name_scope = None;
+    // OOXML sheet IDs and relationship IDs identify the workbook topology,
+    // independently of the labels we use to derive Marksheet identifiers.
+    // Reject duplicate or malformed source identities before a relationship
+    // lookup could silently collapse two `<sheet>` entries onto one target.
+    let mut sheet_ids = BTreeSet::new();
+    let mut sheet_relationships = BTreeSet::new();
     loop {
         match reader.read_event() {
             Ok(Event::Start(element) | Event::Empty(element))
@@ -1206,9 +1212,31 @@ fn parse_workbook(
                 if label.len() > limits.max_string_bytes {
                     return Err(resource(part, "sheet label exceeds the string limit"));
                 }
+                let sheet_id_text =
+                    attribute(&reader, &element, b"sheetId", part)?.ok_or_else(|| {
+                        invalid(part, "sheet is missing required sheetId attribute")
+                            .at(xlsx_location(part, Some("sheetId")))
+                    })?;
+                let sheet_id = sheet_id_text.parse::<u32>().map_err(|_| {
+                    invalid(part, "sheetId is not a valid unsigned integer")
+                        .at(xlsx_location(part, Some(&sheet_id_text)))
+                })?;
+                if sheet_id == 0 {
+                    return Err(invalid(part, "sheetId must be a nonzero unsigned integer")
+                        .at(xlsx_location(part, Some(&sheet_id_text))));
+                }
+                if !sheet_ids.insert(sheet_id) {
+                    return Err(invalid(part, "duplicate sheetId")
+                        .at(xlsx_location(part, Some(&sheet_id_text))));
+                }
+                let relationship = required_attribute(&reader, &element, b"id", part)?;
+                if !sheet_relationships.insert(relationship.clone()) {
+                    return Err(invalid(part, "duplicate sheet relationship identifier")
+                        .at(xlsx_location(part, Some(&relationship))));
+                }
                 info.sheets.push(WorkbookSheet {
                     label,
-                    relationship: required_attribute(&reader, &element, b"id", part)?,
+                    relationship,
                 });
             }
             Ok(Event::Start(element)) if local_name(element.name().as_ref()) == b"definedName" => {
@@ -7197,6 +7225,161 @@ mod tests {
     }
 
     #[test]
+    fn package_sheet_topology_rejects_missing_malformed_or_zero_sheet_ids() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let workbook = package_text(&exported.value, "xl/workbook.xml");
+        let cases = [
+            ("missing", "sheetId=\"1\" ", "", "sheetId"),
+            (
+                "malformed",
+                "sheetId=\"1\"",
+                "sheetId=\"not-a-number\"",
+                "not-a-number",
+            ),
+            ("zero", "sheetId=\"1\"", "sheetId=\"0\"", "0"),
+            (
+                "overflow",
+                "sheetId=\"1\"",
+                "sheetId=\"4294967296\"",
+                "4294967296",
+            ),
+        ];
+
+        for (name, source, replacement, reference) in cases {
+            let malformed = workbook.replacen(source, replacement, 1);
+            assert_ne!(malformed, workbook, "{name} fixture was not applied");
+            let package = rewrite_package(&exported.value, &[("xl/workbook.xml", &malformed)], &[]);
+
+            let error = import_xlsx(&package, ConversionLimits::default()).unwrap_err();
+            assert_eq!(
+                error.code,
+                ConvertErrorCode::InvalidPackage,
+                "{name}: {error:?}"
+            );
+            assert!(error.message.contains("sheetId"), "{name}: {error:?}");
+            assert_eq!(
+                error.location,
+                Some(xlsx_location("xl/workbook.xml", Some(reference))),
+                "{name}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn package_sheet_topology_rejects_duplicate_sheet_ids_and_relationship_ids() {
+        let mut source = basic_workbook();
+        source.sheets.push(Sheet {
+            id: SheetId::parse("second").unwrap(),
+            label: "Second".to_owned(),
+            items: vec![],
+            origin: None,
+        });
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let workbook = package_text(&exported.value, "xl/workbook.xml");
+        let cases = [
+            ("sheetId", "sheetId=\"2\"", "sheetId=\"01\"", "01"),
+            ("relationship", "r:id=\"rId1\"", "r:id=\"rId2\"", "rId2"),
+        ];
+
+        for (name, source, replacement, reference) in cases {
+            let malformed = workbook.replacen(source, replacement, 1);
+            assert_ne!(malformed, workbook, "{name} fixture was not applied");
+            let package = rewrite_package(&exported.value, &[("xl/workbook.xml", &malformed)], &[]);
+
+            let error = import_xlsx(&package, ConversionLimits::default()).unwrap_err();
+            assert_eq!(
+                error.code,
+                ConvertErrorCode::InvalidPackage,
+                "{name}: {error:?}"
+            );
+            assert!(error.message.contains("duplicate"), "{name}: {error:?}");
+            assert_eq!(
+                error.location,
+                Some(xlsx_location("xl/workbook.xml", Some(reference))),
+                "{name}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn package_sheet_topology_accepts_unique_sheet_metadata_and_relationship_aliases() {
+        let mut source = basic_workbook();
+        source.sheets.push(Sheet {
+            id: SheetId::parse("second").unwrap(),
+            label: "Second".to_owned(),
+            items: vec![],
+            origin: None,
+        });
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+
+        let workbook = package_text(&exported.value, "xl/workbook.xml");
+        let maximum_sheet_id = workbook.replacen("sheetId=\"1\"", "sheetId=\"4294967295\"", 1);
+        assert_ne!(
+            maximum_sheet_id, workbook,
+            "maximum sheetId fixture was not applied"
+        );
+        let package = rewrite_package(
+            &exported.value,
+            &[("xl/workbook.xml", &maximum_sheet_id)],
+            &[],
+        );
+        assert_eq!(
+            import_xlsx(&package, ConversionLimits::default())
+                .unwrap()
+                .value
+                .sheets
+                .len(),
+            2
+        );
+
+        for relationship_type_base in [
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/",
+        ] {
+            let package = rewrite_relationship_type_base(&exported.value, relationship_type_base);
+            let imported = import_xlsx(&package, ConversionLimits::default()).unwrap();
+            assert_eq!(
+                imported
+                    .value
+                    .sheets
+                    .iter()
+                    .map(|sheet| sheet.label.as_str())
+                    .collect::<Vec<_>>(),
+                ["Data", "Second"]
+            );
+        }
+
+        // OPC permits multiple relationship IDs to resolve to one target. The
+        // workbook identities remain unambiguous because the `<sheet>` IDs
+        // and relationship IDs are distinct.
+        let relationships = package_text(&exported.value, "xl/_rels/workbook.xml.rels");
+        let aliased = relationships.replacen(
+            "Target=\"worksheets/sheet2.xml\"",
+            "Target=\"worksheets/sheet1.xml\"",
+            1,
+        );
+        assert_ne!(
+            aliased, relationships,
+            "relationship alias fixture was not applied"
+        );
+        let package = rewrite_package(
+            &exported.value,
+            &[("xl/_rels/workbook.xml.rels", &aliased)],
+            &[],
+        );
+        let imported = import_xlsx(&package, ConversionLimits::default()).unwrap();
+        assert_eq!(
+            imported
+                .value
+                .sheets
+                .iter()
+                .map(|sheet| sheet.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Data", "Second"]
+        );
+    }
+
+    #[test]
     fn transitional_and_strict_relationship_types_import_the_same_table_workbook() {
         const TRANSITIONAL: &str =
             "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
@@ -12279,7 +12462,7 @@ mod tests {
 
     #[test]
     fn malformed_and_out_of_range_local_sheet_ids_are_rejected() {
-        let malformed = br#"<workbook><sheets><sheet name="Data" id="rId1"/></sheets><definedNames><definedName name="rate" localSheetId="x">Data!A1</definedName></definedNames></workbook>"#;
+        let malformed = br#"<workbook><sheets><sheet name="Data" sheetId="1" id="rId1"/></sheets><definedNames><definedName name="rate" localSheetId="x">Data!A1</definedName></definedNames></workbook>"#;
         let error =
             parse_workbook(malformed, "xl/workbook.xml", ConversionLimits::default()).unwrap_err();
         assert!(
