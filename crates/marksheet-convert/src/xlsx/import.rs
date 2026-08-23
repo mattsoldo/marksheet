@@ -84,6 +84,13 @@ struct WorksheetData {
     formula_count: u64,
 }
 
+#[derive(Clone, Copy)]
+struct MergeCellsState {
+    expected_count: Option<u32>,
+    actual_count: u32,
+    depth: usize,
+}
+
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 enum CellTextState {
     #[default]
@@ -2790,9 +2797,14 @@ fn parse_worksheet(
     // markup must not turn an absent cache into a formula snapshot.
     let mut cell_content_depth = 0_usize;
     let mut shared_formula_cells = Vec::<CellBuilder>::new();
+    let mut xml_depth = 0_usize;
+    let mut merge_cells = None;
     loop {
         match reader.read_event() {
             Ok(Event::Start(element)) => {
+                xml_depth = xml_depth
+                    .checked_add(1)
+                    .ok_or_else(|| resource(part, "XML depth overflow"))?;
                 let qualified_name = element.name();
                 let name = local_name(qualified_name.as_ref());
                 if cell.is_some() && name != b"c" {
@@ -2898,6 +2910,19 @@ fn parse_worksheet(
                         .table_relationships
                         .push(required_attribute(&reader, &element, b"id", part)?),
                     b"mergeCells" => {
+                        if merge_cells.is_some() {
+                            return Err(invalid(part, "nested mergeCells elements are invalid"));
+                        }
+                        merge_cells = Some(MergeCellsState {
+                            expected_count: parse_u32_attribute(&reader, &element, b"count", part)?,
+                            actual_count: 0,
+                            depth: xml_depth,
+                        });
+                        worksheet.omitted_features.insert("merged_cells".to_owned());
+                    }
+                    b"mergeCell" => {
+                        parse_merge_cell_ref(&reader, &element, part)?;
+                        record_merge_cell(&mut merge_cells, xml_depth, part)?;
                         worksheet.omitted_features.insert("merged_cells".to_owned());
                     }
                     b"conditionalFormatting" => {
@@ -2938,6 +2963,9 @@ fn parse_worksheet(
                 }
             }
             Ok(Event::Empty(element)) => {
+                let element_depth = xml_depth
+                    .checked_add(1)
+                    .ok_or_else(|| resource(part, "XML depth overflow"))?;
                 let direct_cell_child = cell.is_some() && cell_content_depth == 0;
                 record_unsupported_worksheet_element(
                     &reader,
@@ -3034,6 +3062,18 @@ fn parse_worksheet(
                         .table_relationships
                         .push(required_attribute(&reader, &element, b"id", part)?),
                     b"mergeCells" => {
+                        if merge_cells.is_some() {
+                            return Err(invalid(part, "nested mergeCells elements are invalid"));
+                        }
+                        parse_u32_attribute(&reader, &element, b"count", part)?;
+                        return Err(invalid(
+                            part,
+                            "mergeCells must contain at least one mergeCell",
+                        ));
+                    }
+                    b"mergeCell" => {
+                        parse_merge_cell_ref(&reader, &element, part)?;
+                        record_merge_cell(&mut merge_cells, element_depth, part)?;
                         worksheet.omitted_features.insert("merged_cells".to_owned());
                     }
                     b"conditionalFormatting" => {
@@ -3114,6 +3154,15 @@ fn parse_worksheet(
                 let qualified_name = element.name();
                 let name = local_name(qualified_name.as_ref());
                 match name {
+                    b"mergeCells" => {
+                        let state = merge_cells
+                            .take()
+                            .ok_or_else(|| invalid(part, "mergeCells closes without opening"))?;
+                        if state.depth != xml_depth {
+                            return Err(invalid(part, "mergeCells nesting is invalid"));
+                        }
+                        finish_merge_cells(state, part)?;
+                    }
                     b"v" | b"f" | b"t" => {
                         if let Some(cell) = &mut cell {
                             cell.text_state = CellTextState::None;
@@ -3245,6 +3294,9 @@ fn parse_worksheet(
                                     context.limits,
                                 )?;
                                 cell_content_depth = 0;
+                                xml_depth = xml_depth.checked_sub(1).ok_or_else(|| {
+                                    invalid(part, "XML closes an element that was not open")
+                                })?;
                                 continue;
                             }
                             let strict_array_range =
@@ -3327,6 +3379,9 @@ fn parse_worksheet(
                 if name != b"c" && cell.is_some() && cell_content_depth > 0 {
                     cell_content_depth -= 1;
                 }
+                xml_depth = xml_depth
+                    .checked_sub(1)
+                    .ok_or_else(|| invalid(part, "XML closes an element that was not open"))?;
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
@@ -3336,8 +3391,51 @@ fn parse_worksheet(
     if cell.is_some() {
         return Err(invalid(part, "worksheet ended inside a cell"));
     }
+    if merge_cells.is_some() {
+        return Err(invalid(part, "worksheet ended inside mergeCells"));
+    }
     resolve_shared_formulas(&mut worksheet, &shared_formula_cells, context, part, report)?;
     Ok(worksheet)
+}
+
+fn record_merge_cell(
+    merge_cells: &mut Option<MergeCellsState>,
+    depth: usize,
+    part: &str,
+) -> Result<(), ConvertError> {
+    let state = merge_cells
+        .as_mut()
+        .ok_or_else(|| invalid(part, "mergeCell is outside mergeCells"))?;
+    if state.depth.checked_add(1) != Some(depth) {
+        return Err(invalid(
+            part,
+            "mergeCell must be a direct child of mergeCells",
+        ));
+    }
+    state.actual_count = state
+        .actual_count
+        .checked_add(1)
+        .ok_or_else(|| invalid(part, "mergeCell count overflows u32"))?;
+    Ok(())
+}
+
+fn finish_merge_cells(state: MergeCellsState, part: &str) -> Result<(), ConvertError> {
+    if state.actual_count == 0 {
+        return Err(invalid(
+            part,
+            "mergeCells must contain at least one mergeCell",
+        ));
+    }
+    if state
+        .expected_count
+        .is_some_and(|expected| expected != state.actual_count)
+    {
+        return Err(invalid(
+            part,
+            "mergeCells count does not match its mergeCell entries",
+        ));
+    }
+    Ok(())
 }
 
 /// Extracts the finite OOXML shared-formula group identifier. A missing or
@@ -5676,7 +5774,7 @@ fn record_unsupported_worksheet_element(
         None
     };
     let allowed_attributes: &[&[u8]] = match name {
-        b"dimension" => &[b"ref"],
+        b"dimension" | b"mergeCell" => &[b"ref"],
         b"row" => &[b"r", b"ht", b"customHeight"],
         b"col" => &[b"min", b"max", b"width", b"customWidth"],
         b"c" => &[b"r", b"t", b"s"],
@@ -5688,7 +5786,9 @@ fn record_unsupported_worksheet_element(
         ],
         b"f" => &[b"t"],
         b"t" => &[b"space"],
-        b"tableParts" => &[b"count"],
+        // `count` is inventory metadata, like `tableParts@count`; the
+        // individual merge references below carry the semantic validation.
+        b"tableParts" | b"mergeCells" => &[b"count"],
         b"tablePart" => &[b"id"],
         _ => &[],
     };
@@ -6943,6 +7043,21 @@ fn check_excel_coordinate(coordinate: Coordinate, part: &str) -> Result<(), Conv
         return Err(invalid(part, "cell coordinate exceeds the XLSX grid"));
     }
     Ok(())
+}
+
+/// Parses one OOXML merged-cell reference and applies the same grid bounds as
+/// ordinary cell records. Merge semantics are intentionally not represented in
+/// Marksheet, but malformed references still make the package invalid.
+fn parse_merge_cell_ref(
+    reader: &Reader<&[u8]>,
+    element: &quick_xml::events::BytesStart<'_>,
+    part: &str,
+) -> Result<Range, ConvertError> {
+    let range = Range::parse(&required_attribute(reader, element, b"ref", part)?)
+        .map_err(|error| invalid(part, &error.to_string()))?;
+    check_excel_coordinate(range.start, part)?;
+    check_excel_coordinate(range.end, part)?;
+    Ok(range)
 }
 
 fn record_unconsumed_package_content(
@@ -11966,6 +12081,178 @@ mod tests {
         );
         let error = import_xlsx(&bytes, ConversionLimits::default()).unwrap_err();
         assert_eq!(error.code, ConvertErrorCode::InvalidPackage);
+    }
+
+    #[test]
+    fn merge_cell_refs_are_bounded_and_reported_without_generic_attribute_loss() {
+        let mut source = basic_workbook();
+        source.sheets[0].label = "data".to_owned();
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let canonical = package_text(&exported.value, "xl/worksheets/sheet1.xml");
+        let valid = canonical.replacen(
+            "</worksheet>",
+            "<mergeCells count=\"1\"><mergeCell ref=\"A1:B1\"/></mergeCells></worksheet>",
+            1,
+        );
+        assert_ne!(valid, canonical, "merge-cell fixture was not applied");
+        let imported = import_xlsx(
+            &rewrite_package(
+                &exported.value,
+                &[("xl/worksheets/sheet1.xml", &valid)],
+                &[],
+            ),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "merged_cells" && outcome.outcome == crate::FeatureOutcome::Omitted
+        }));
+        assert!(
+            !imported
+                .report
+                .outcomes()
+                .iter()
+                .any(|outcome| outcome.feature == "unsupported_worksheet_attributes")
+        );
+
+        let no_count = canonical.replacen(
+            "</worksheet>",
+            "<mergeCells><mergeCell ref=\"A1:B1\"/></mergeCells></worksheet>",
+            1,
+        );
+        let imported = import_xlsx(
+            &rewrite_package(
+                &exported.value,
+                &[("xl/worksheets/sheet1.xml", &no_count)],
+                &[],
+            ),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        assert!(
+            !imported
+                .report
+                .outcomes()
+                .iter()
+                .any(|outcome| outcome.feature == "unsupported_worksheet_attributes")
+        );
+
+        let expanded = canonical.replacen(
+            "</worksheet>",
+            concat!(
+                "<mergeCells count=\"2\">",
+                "<mergeCell ref=\"A1:B1\"></mergeCell>",
+                "<mergeCell ref=\"C1:D1\"/>",
+                "</mergeCells></worksheet>"
+            ),
+            1,
+        );
+        let imported = import_xlsx(
+            &rewrite_package(
+                &exported.value,
+                &[("xl/worksheets/sheet1.xml", &expanded)],
+                &[],
+            ),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "merged_cells" && outcome.outcome == crate::FeatureOutcome::Omitted
+        }));
+        assert!(
+            !imported
+                .report
+                .outcomes()
+                .iter()
+                .any(|outcome| outcome.feature == "unsupported_worksheet_attributes")
+        );
+        assert_eq!(
+            imported
+                .report
+                .outcomes()
+                .iter()
+                .filter(|outcome| outcome.outcome != crate::FeatureOutcome::Exact)
+                .map(|outcome| outcome.feature.as_str())
+                .collect::<Vec<_>>(),
+            vec!["merged_cells"]
+        );
+
+        for (name, reference) in [
+            ("missing", None),
+            ("zero row", Some("A0")),
+            ("malformed", Some("A1:B1:C1")),
+            ("outside column grid", Some("XFE1")),
+            ("outside row grid", Some("A1048577")),
+        ] {
+            let merge_cell = reference.map_or_else(
+                || "<mergeCell/>".to_owned(),
+                |reference| format!("<mergeCell ref=\"{reference}\"/>"),
+            );
+            let worksheet = canonical.replacen(
+                "</worksheet>",
+                &format!("<mergeCells>{merge_cell}</mergeCells></worksheet>"),
+                1,
+            );
+            assert_ne!(worksheet, canonical, "{name} fixture was not applied");
+            let package = rewrite_package(
+                &exported.value,
+                &[("xl/worksheets/sheet1.xml", &worksheet)],
+                &[],
+            );
+            let error = import_xlsx(&package, ConversionLimits::default()).unwrap_err();
+            assert_eq!(
+                error.code,
+                ConvertErrorCode::InvalidPackage,
+                "{name}: {error:?}"
+            );
+        }
+
+        for (name, merge_cells) in [
+            ("empty element", "<mergeCells/>".to_owned()),
+            ("empty container", "<mergeCells></mergeCells>".to_owned()),
+            (
+                "malformed count",
+                "<mergeCells count=\"nope\"><mergeCell ref=\"A1:B1\"/></mergeCells>"
+                    .to_owned(),
+            ),
+            (
+                "overflow count",
+                "<mergeCells count=\"4294967296\"><mergeCell ref=\"A1:B1\"/></mergeCells>"
+                    .to_owned(),
+            ),
+            (
+                "zero count",
+                "<mergeCells count=\"0\"><mergeCell ref=\"A1:B1\"/></mergeCells>"
+                    .to_owned(),
+            ),
+            (
+                "count too small",
+                "<mergeCells count=\"1\"><mergeCell ref=\"A1:B1\"/><mergeCell ref=\"C1:D1\"/></mergeCells>"
+                    .to_owned(),
+            ),
+            (
+                "count too large",
+                "<mergeCells count=\"2\"><mergeCell ref=\"A1:B1\"/></mergeCells>".to_owned(),
+            ),
+        ] {
+            let worksheet = canonical.replacen(
+                "</worksheet>",
+                &format!("{merge_cells}</worksheet>"),
+                1,
+            );
+            assert_ne!(worksheet, canonical, "{name} fixture was not applied");
+            let package = rewrite_package(
+                &exported.value,
+                &[("xl/worksheets/sheet1.xml", &worksheet)],
+                &[],
+            );
+            let error = import_xlsx(&package, ConversionLimits::default()).unwrap_err();
+            assert_eq!(
+                error.code,
+                ConvertErrorCode::InvalidPackage,
+                "{name}: {error:?}"
+            );
+        }
     }
 
     #[test]
