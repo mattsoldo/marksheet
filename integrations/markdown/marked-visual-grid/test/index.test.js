@@ -62,15 +62,19 @@ test("recognizes a grid after an ordinary blank-line-delimited block", () => {
 
 test("honors heading, list, and blockquote boundaries and nested containers", () => {
   const markdown = renderer();
+  const headings = markdown.parse("# A │ B\n# 1 │ 2\n");
+  assert.doesNotMatch(headings, /marksheet-visual-grid/);
+  assert.equal(headings.match(/<h1>/g)?.length, 2);
+
   const afterHeading = markdown.parse("A │ B\n1 │ 2\n# Heading │ text\n");
   assert.equal(afterHeading.match(/marksheet-visual-grid/g)?.length, 1);
   assert.match(afterHeading, /<h1>Heading │ text<\/h1>/);
 
-  const list = markdown.parse("- A │ B\n  1 │ 2\n\n- C │ D\n  3 │ 4\n");
+  const list = markdown.parse("- A │ B\n  1 │ 2\n- C │ D\n  3 │ 4\n");
   assert.equal(list.match(/<ul>/g)?.length, 1);
   assert.equal(list.match(/marksheet-visual-grid/g)?.length, 2);
 
-  const blockquote = markdown.parse("A │ B\n1 │ 2\n\n> Q │ R\n> 3 │ 4\n");
+  const blockquote = markdown.parse("A │ B\n1 │ 2\n> Q │ R\n> 3 │ 4\n");
   assert.equal(blockquote.match(/marksheet-visual-grid/g)?.length, 2);
   assert.match(blockquote, /<blockquote>\n<table class="marksheet-visual-grid">/);
 });
@@ -86,6 +90,14 @@ test("rejects a whole candidate after malformed or over-limit grid continuations
   );
   assert.doesNotMatch(
     renderer({ maxRows: 2 }).parse("A │ B\n1 │ 2\n3 │ 4\n"),
+    /marksheet-visual-grid/,
+  );
+  assert.doesNotMatch(
+    renderer({ maxColumns: 2 }).parse("A │ B\n1 │ 2\n3 │ 4 │ 5\n"),
+    /marksheet-visual-grid/,
+  );
+  assert.doesNotMatch(
+    renderer({ maxSourceBytes: 15 }).parse("A │ B\n1 │ 2\n"),
     /marksheet-visual-grid/,
   );
 });

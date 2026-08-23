@@ -49,11 +49,11 @@ test("honors heading, list, and blockquote boundaries and nested containers", ()
   assert.equal(afterHeading.match(/marksheet-visual-grid/g)?.length, 1);
   assert.match(afterHeading, /<h1>Heading │ text<\/h1>/);
 
-  const list = markdown.render("- A │ B\n  1 │ 2\n\n- C │ D\n  3 │ 4\n");
+  const list = markdown.render("- A │ B\n  1 │ 2\n- C │ D\n  3 │ 4\n");
   assert.equal(list.match(/<ul>/g)?.length, 1);
   assert.equal(list.match(/marksheet-visual-grid/g)?.length, 2);
 
-  const blockquote = markdown.render("A │ B\n1 │ 2\n\n> Q │ R\n> 3 │ 4\n");
+  const blockquote = markdown.render("A │ B\n1 │ 2\n> Q │ R\n> 3 │ 4\n");
   assert.equal(blockquote.match(/marksheet-visual-grid/g)?.length, 2);
   assert.match(blockquote, /<blockquote>\n<table class="marksheet-visual-grid">/);
 });
@@ -70,4 +70,12 @@ test("rejects a whole candidate after malformed or over-limit grid continuations
   const tooMany = new MarkdownIt().use(marksheetVisualGrid, { maxRows: 2 })
     .render("A │ B\n1 │ 2\n3 │ 4\n");
   assert.doesNotMatch(tooMany, /marksheet-visual-grid/);
+
+  const tooWide = new MarkdownIt().use(marksheetVisualGrid, { maxColumns: 2 })
+    .render("A │ B\n1 │ 2\n3 │ 4 │ 5\n");
+  assert.doesNotMatch(tooWide, /marksheet-visual-grid/);
+
+  const tooManyBytes = new MarkdownIt().use(marksheetVisualGrid, { maxSourceBytes: 15 })
+    .render("A │ B\n1 │ 2\n");
+  assert.doesNotMatch(tooManyBytes, /marksheet-visual-grid/);
 });
