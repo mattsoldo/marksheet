@@ -127,7 +127,16 @@ struct ImportedTable {
 }
 
 #[derive(Clone, Debug, Default)]
+enum PatternFillKind {
+    #[default]
+    None,
+    Solid,
+    Unsupported(String),
+}
+
+#[derive(Clone, Debug, Default)]
 struct FillBuilder {
+    pattern: PatternFillKind,
     color: Option<Color>,
 }
 
@@ -249,6 +258,7 @@ fn import_xlsx_inner(
         let parsed = parse_styles(package.xml_part(part, limits)?, part, limits)?;
         record_consumed_part_omissions(part, parsed.unsupported, &mut report);
         record_dropped_number_formats(part, &parsed.dropped_number_formats, &mut report);
+        record_dropped_pattern_fills(part, &parsed.dropped_pattern_fills, &mut report);
         (parsed.definitions, parsed.default_font)
     } else {
         (vec![StyleProperties::default()], StyleProperties::default())
@@ -1330,6 +1340,31 @@ fn record_dropped_number_formats(
     }
 }
 
+/// Emits one omitted `xlsx_style_pattern_fill` outcome per source cell format
+/// that references the reserved `gray125` pattern. Merely declaring the
+/// canonical reserved fill table entry is inert and stays report-neutral.
+fn record_dropped_pattern_fills(
+    part: &str,
+    dropped: &[DroppedPatternFill],
+    report: &mut ConversionReport,
+) {
+    for fill in dropped {
+        report.omit(
+            ConversionEvent::new(
+                ConversionFeature::Other("xlsx_style_pattern_fill".to_owned()),
+                format!(
+                    "XLSX cell format references fillId {} with patternType {:?}; Marksheet can represent only a flat solid fill, so this pattern fill was omitted",
+                    fill.fill_id, fill.pattern
+                ),
+            )
+            .at(xlsx_location(
+                part,
+                Some(&format!("cellXfs[{}]", fill.index)),
+            )),
+        );
+    }
+}
+
 fn record_unsupported_style_element(
     reader: &Reader<&[u8]>,
     element: &quick_xml::events::BytesStart<'_>,
@@ -1654,11 +1689,28 @@ struct DroppedNumberFormat {
     code: Option<String>,
 }
 
+/// A referenced `gray125` pattern fill that the flat Marksheet fill model
+/// cannot carry, reported once per source cell format.
+#[derive(Clone, Debug)]
+struct DroppedPatternFill {
+    index: usize,
+    fill_id: usize,
+    pattern: String,
+}
+
+struct ParsedCellFormat {
+    properties: StyleProperties,
+    clamped_decimals: bool,
+    dropped_number_format: Option<u32>,
+    dropped_pattern_fill: Option<(usize, String)>,
+}
+
 #[derive(Clone, Debug)]
 struct ParsedStyles {
     definitions: Vec<StyleProperties>,
     unsupported: BTreeSet<String>,
     dropped_number_formats: Vec<DroppedNumberFormat>,
+    dropped_pattern_fills: Vec<DroppedPatternFill>,
     /// What a record formatted with the workbook default font and nothing
     /// else looks like: the properties `fonts[0]` alone implies.
     default_font: StyleProperties,
@@ -1751,10 +1803,12 @@ fn parse_styles(
     let mut section = StyleSection::None;
     let mut num_formats = BTreeMap::<u32, String>::new();
     let mut fonts = Vec::<StyleProperties>::new();
-    let mut fills = Vec::<Option<Color>>::new();
+    let mut fills = Vec::<FillBuilder>::new();
     let mut xfs = Vec::<StyleProperties>::new();
     let mut dropped_number_formats = Vec::<DroppedNumberFormat>::new();
+    let mut dropped_pattern_fills = Vec::<DroppedPatternFill>::new();
     let mut current_xf_number_format: Option<u32> = None;
+    let mut current_xf_pattern_fill: Option<(usize, String)> = None;
     let mut unsupported = BTreeSet::new();
     let mut clamped_decimals = false;
     prepared.record(
@@ -1822,7 +1876,7 @@ fn parse_styles(
                             .ok_or_else(|| resource(part, "base style count overflow"))?;
                     }
                     b"xf" if section == StyleSection::CellXfs => {
-                        let (style, clamped, number_format_loss) = xf_style(
+                        let parsed = xf_style(
                             &reader,
                             &element,
                             part,
@@ -1831,9 +1885,10 @@ fn parse_styles(
                             &num_formats,
                             base_xfs,
                         )?;
-                        clamped_decimals |= clamped;
-                        current_xf = Some(style);
-                        current_xf_number_format = number_format_loss;
+                        clamped_decimals |= parsed.clamped_decimals;
+                        current_xf = Some(parsed.properties);
+                        current_xf_number_format = parsed.dropped_number_format;
+                        current_xf_pattern_fill = parsed.dropped_pattern_fill;
                     }
                     b"alignment" if section == StyleSection::CellXfs => {
                         if let Some(style) = &mut current_xf {
@@ -1877,13 +1932,13 @@ fn parse_styles(
                 } else if element_name == b"font" && section == StyleSection::Fonts {
                     fonts.push(StyleProperties::default());
                 } else if element_name == b"fill" && section == StyleSection::Fills {
-                    fills.push(None);
+                    fills.push(FillBuilder::default());
                 } else if element_name == b"xf" && section == StyleSection::CellStyleXfs {
                     base_xfs = base_xfs
                         .checked_add(1)
                         .ok_or_else(|| resource(part, "base style count overflow"))?;
                 } else if element_name == b"xf" && section == StyleSection::CellXfs {
-                    let (style, clamped, number_format_loss) = xf_style(
+                    let parsed = xf_style(
                         &reader,
                         &element,
                         part,
@@ -1892,14 +1947,19 @@ fn parse_styles(
                         &num_formats,
                         base_xfs,
                     )?;
-                    clamped_decimals |= clamped;
+                    clamped_decimals |= parsed.clamped_decimals;
                     record_dropped_number_format(
                         &mut dropped_number_formats,
                         xfs.len(),
-                        number_format_loss,
+                        parsed.dropped_number_format,
                         &num_formats,
                     );
-                    xfs.push(style);
+                    record_dropped_pattern_fill(
+                        &mut dropped_pattern_fills,
+                        xfs.len(),
+                        parsed.dropped_pattern_fill,
+                    );
+                    xfs.push(parsed.properties);
                 } else if element_name == b"alignment" && section == StyleSection::CellXfs {
                     if let Some(style) = &mut current_xf {
                         read_alignment(&reader, &element, part, style)?;
@@ -1929,8 +1989,7 @@ fn parse_styles(
                 b"fill" if section == StyleSection::Fills => fills.push(
                     current_fill
                         .take()
-                        .ok_or_else(|| invalid(part, "fill closes without opening"))?
-                        .color,
+                        .ok_or_else(|| invalid(part, "fill closes without opening"))?,
                 ),
                 b"xf" if section == StyleSection::CellXfs => {
                     let style = current_xf
@@ -1941,6 +2000,11 @@ fn parse_styles(
                         xfs.len(),
                         current_xf_number_format.take(),
                         &num_formats,
+                    );
+                    record_dropped_pattern_fill(
+                        &mut dropped_pattern_fills,
+                        xfs.len(),
+                        current_xf_pattern_fill.take(),
                     );
                     xfs.push(style);
                 }
@@ -1984,6 +2048,7 @@ fn parse_styles(
         definitions: xfs,
         unsupported,
         dropped_number_formats,
+        dropped_pattern_fills,
         default_font: fonts.first().cloned().unwrap_or_default(),
     })
 }
@@ -1999,6 +2064,20 @@ fn record_dropped_number_format(
             index,
             id,
             code: num_formats.get(&id).cloned(),
+        });
+    }
+}
+
+fn record_dropped_pattern_fill(
+    dropped: &mut Vec<DroppedPatternFill>,
+    index: usize,
+    loss: Option<(usize, String)>,
+) {
+    if let Some((fill_id, pattern)) = loss {
+        dropped.push(DroppedPatternFill {
+            index,
+            fill_id,
+            pattern,
         });
     }
 }
@@ -2058,6 +2137,15 @@ fn update_style_component(
                 update_font_component(reader, element, part, font)?;
             }
         }
+        StyleSection::Fills if local_name(element.name().as_ref()) == b"patternFill" => {
+            if let Some(fill) = current_fill {
+                fill.pattern = match attribute(reader, element, b"patternType", part)?.as_deref() {
+                    None | Some("none") => PatternFillKind::None,
+                    Some("solid") => PatternFillKind::Solid,
+                    Some(pattern) => PatternFillKind::Unsupported(pattern.to_owned()),
+                };
+            }
+        }
         StyleSection::Fills if local_name(element.name().as_ref()) == b"fgColor" => {
             if let Some(fill) = current_fill {
                 if let Some(rgb) = attribute(reader, element, b"rgb", part)? {
@@ -2075,10 +2163,10 @@ fn xf_style(
     element: &quick_xml::events::BytesStart<'_>,
     part: &str,
     fonts: &[StyleProperties],
-    fills: &[Option<Color>],
+    fills: &[FillBuilder],
     num_formats: &BTreeMap<u32, String>,
     base_xfs: usize,
-) -> Result<(StyleProperties, bool, Option<u32>), ConvertError> {
+) -> Result<ParsedCellFormat, ConvertError> {
     let font_id = parse_usize_attribute(reader, element, b"fontId", part)?.unwrap_or(0);
     let fill_id = parse_usize_attribute(reader, element, b"fillId", part)?.unwrap_or(0);
     let number_id = parse_u32_attribute(reader, element, b"numFmtId", part)?.unwrap_or(0);
@@ -2100,14 +2188,26 @@ fn xf_style(
             return Err(invalid(part, "cell format xfId is out of bounds"));
         }
     }
-    if let Some(Some(fill)) = fills.get(fill_id) {
-        style.fill = Some(fill.clone());
-    }
+    let pattern_fill_loss = match &fills[fill_id].pattern {
+        PatternFillKind::Solid => {
+            style.fill.clone_from(&fills[fill_id].color);
+            None
+        }
+        PatternFillKind::Unsupported(pattern) if pattern == "gray125" => {
+            Some((fill_id, pattern.clone()))
+        }
+        PatternFillKind::None | PatternFillKind::Unsupported(_) => None,
+    };
     let custom = num_formats.get(&number_id);
     let mut clamped_decimals = false;
     apply_number_format(&mut style, number_id, custom, &mut clamped_decimals);
     let loss = number_format_loss(&style, number_id, custom);
-    Ok((style, clamped_decimals, loss))
+    Ok(ParsedCellFormat {
+        properties: style,
+        clamped_decimals,
+        dropped_number_format: loss,
+        dropped_pattern_fill: pattern_fill_loss,
+    })
 }
 
 fn read_alignment(
@@ -6473,16 +6573,47 @@ mod tests {
             .find('>')
             .map(|offset| cell_start + offset)
             .expect("cell start tag closes");
-        let style_start = worksheet[cell_start..cell_end]
+        if let Some(style_start) = worksheet[cell_start..cell_end]
             .find(" s=\"")
             .map(|offset| cell_start + offset + 4)
-            .expect("cell has a style index");
-        let style_end = worksheet[style_start..cell_end]
-            .find('"')
-            .map(|offset| style_start + offset)
-            .expect("style index closes");
-        worksheet.replace_range(style_start..style_end, &style.to_string());
+        {
+            let style_end = worksheet[style_start..cell_end]
+                .find('"')
+                .map(|offset| style_start + offset)
+                .expect("style index closes");
+            worksheet.replace_range(style_start..style_end, &style.to_string());
+        } else {
+            worksheet.insert_str(cell_end, &format!(" s=\"{style}\""));
+        }
         worksheet
+    }
+
+    fn replace_reserved_fill_and_apply(bytes: &[u8], fill: &str) -> Vec<u8> {
+        const RESERVED: &str = "<fill><patternFill patternType=\"gray125\"/></fill>";
+
+        let canonical = package_text(bytes, "xl/styles.xml");
+        assert!(
+            canonical.contains(RESERVED),
+            "reserved gray125 fill was not found"
+        );
+        let styles = canonical.replacen(RESERVED, fill, 1);
+        let with_count = styles.replacen("<cellXfs count=\"1\">", "<cellXfs count=\"2\">", 1);
+        assert_ne!(with_count, styles, "cell format count was not found");
+        let applied = with_count.replacen(
+            "</cellXfs>",
+            "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"1\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyNumberFormat=\"1\"/></cellXfs>",
+            1,
+        );
+        assert_ne!(applied, with_count, "cell format table was not found");
+        let worksheet = set_cell_style(package_text(bytes, "xl/worksheets/sheet1.xml"), "A1", 1);
+        rewrite_package(
+            bytes,
+            &[
+                ("xl/styles.xml", &applied),
+                ("xl/worksheets/sheet1.xml", &worksheet),
+            ],
+            &[],
+        )
     }
 
     #[test]
@@ -9416,6 +9547,177 @@ mod tests {
         assert!(features.contains("xlsx_style_borders"));
         assert!(features.contains("xlsx_style_theme_or_indexed_color"));
         assert!(features.contains("xlsx_style_table_defaults"));
+    }
+
+    #[test]
+    fn applied_gray125_fills_are_omitted_with_cell_format_loss_evidence() {
+        let mut source = basic_workbook();
+        source.sheets[0].label = "data".to_owned();
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        assert!(
+            import_xlsx(&exported.value, ConversionLimits::default())
+                .unwrap()
+                .report
+                .is_lossless(),
+            "the exporter's unused reserved gray125 fill must remain report-neutral"
+        );
+
+        for (case, fill) in [
+            (
+                "without foreground",
+                "<fill><patternFill patternType=\"gray125\"/></fill>",
+            ),
+            (
+                "with foreground",
+                "<fill><patternFill patternType=\"gray125\"><fgColor rgb=\"FFFF0000\"/></patternFill></fill>",
+            ),
+        ] {
+            let bytes = replace_reserved_fill_and_apply(&exported.value, fill);
+            let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+
+            assert_eq!(imported.report.fidelity(), crate::Fidelity::Lossy, "{case}");
+            let losses: Vec<_> = imported
+                .report
+                .outcomes()
+                .iter()
+                .filter(|outcome| outcome.outcome != crate::FeatureOutcome::Exact)
+                .collect();
+            assert_eq!(losses.len(), 1, "{case}: {losses:?}");
+            assert_eq!(losses[0].feature, "xlsx_style_pattern_fill", "{case}");
+            assert_eq!(losses[0].outcome, crate::FeatureOutcome::Omitted, "{case}");
+            assert_eq!(
+                losses[0].locations,
+                [ConversionLocation::Xlsx {
+                    part: "xl/styles.xml".to_owned(),
+                    reference: Some("cellXfs[1]".to_owned()),
+                }],
+                "{case}"
+            );
+            assert!(
+                losses[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("fillId 1")
+                        && detail.contains("gray125")),
+                "{case}: {:?}",
+                losses[0]
+            );
+            assert!(
+                imported
+                    .value
+                    .styles
+                    .iter()
+                    .all(|style| style.properties.fill.is_none()),
+                "{case}: gray125 foreground must not become a flat solid fill"
+            );
+            assert!(
+                imported.value.sheets[0]
+                    .items
+                    .iter()
+                    .all(|item| !matches!(item, SheetItem::Apply(_))),
+                "{case}: a gray125-only cell format should not create a default apply"
+            );
+
+            let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+            assert!(reexported.report.is_lossless(), "{case}");
+            let reexported_styles = package_text(&reexported.value, "xl/styles.xml");
+            let cell_formats = reexported_styles
+                .split_once("<cellXfs")
+                .expect("re-export contains cell formats")
+                .1;
+            assert!(!cell_formats.contains("fillId=\"1\""), "{case}");
+            assert!(
+                import_xlsx(&reexported.value, ConversionLimits::default())
+                    .unwrap()
+                    .report
+                    .is_lossless(),
+                "{case}: the downgraded re-export must be self-consistent"
+            );
+        }
+    }
+
+    #[test]
+    fn only_solid_pattern_foregrounds_lower_to_flat_fills() {
+        let mut source = basic_workbook();
+        source.sheets[0].label = "data".to_owned();
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+
+        let solid = replace_reserved_fill_and_apply(
+            &exported.value,
+            "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFF0000\"/><bgColor indexed=\"64\"/></patternFill></fill>",
+        );
+        let imported = import_xlsx(&solid, ConversionLimits::default()).unwrap();
+        assert!(
+            imported.report.is_lossless(),
+            "supported solid fill was not exact: {:?}",
+            imported.report.outcomes()
+        );
+        assert_eq!(imported.value.styles.len(), 1);
+        assert_eq!(
+            imported.value.styles[0]
+                .properties
+                .fill
+                .as_ref()
+                .map(Color::as_str),
+            Some("#FF0000")
+        );
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        assert!(reexported.report.is_lossless());
+        assert!(
+            import_xlsx(&reexported.value, ConversionLimits::default())
+                .unwrap()
+                .report
+                .is_lossless()
+        );
+
+        for (case, fill) in [
+            (
+                "none",
+                "<fill><patternFill patternType=\"none\"><fgColor rgb=\"FFFF0000\"/></patternFill></fill>",
+            ),
+            (
+                "omitted",
+                "<fill><patternFill><fgColor rgb=\"FFFF0000\"/></patternFill></fill>",
+            ),
+        ] {
+            let bytes = replace_reserved_fill_and_apply(&exported.value, fill);
+            let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+            assert!(
+                imported.report.is_lossless(),
+                "{case}: an inert foreground should be report-neutral: {:?}",
+                imported.report.outcomes()
+            );
+            assert!(
+                imported
+                    .value
+                    .styles
+                    .iter()
+                    .all(|style| style.properties.fill.is_none()),
+                "{case}: foreground color must not imply a solid fill"
+            );
+        }
+
+        let patterned = replace_reserved_fill_and_apply(
+            &exported.value,
+            "<fill><patternFill patternType=\"darkGrid\"><fgColor rgb=\"FFFF0000\"/></patternFill></fill>",
+        );
+        let imported = import_xlsx(&patterned, ConversionLimits::default()).unwrap();
+        assert!(
+            imported.report.outcomes().iter().any(|outcome| {
+                outcome.feature == "xlsx_style_pattern_fill"
+                    && outcome.outcome == crate::FeatureOutcome::Omitted
+            }),
+            "unsupported non-gray pattern needs loss evidence: {:?}",
+            imported.report.outcomes()
+        );
+        assert!(
+            imported
+                .value
+                .styles
+                .iter()
+                .all(|style| style.properties.fill.is_none()),
+            "unsupported pattern foreground must not become a flat solid fill"
+        );
     }
 
     #[test]

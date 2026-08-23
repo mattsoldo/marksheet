@@ -746,6 +746,14 @@ section itself spells an alphabetic code, the XLSX importer uppercases that
 three-letter token before applying the same predicate; it does not promote an
 arbitrary symbol or literal text to a currency code.
 
+XLSX fill parsing retains the pattern kind independently of its foreground
+color. Only a supported `solid` pattern lowers that color to the flat core
+`fill`; `none` or a missing pattern ignores inert foreground metadata, and an
+unsupported pattern never becomes a false solid. The conventional unused
+`gray125` fill-table sentinel remains report-neutral, while a `cellXfs` record
+that references it gets one precise `xlsx_style_pattern_fill` omission and no
+destination fill.
+
 Macros, external links, unsupported formula functions, advanced conditional
 formatting, pivots, and charts must appear in the conversion report.
 

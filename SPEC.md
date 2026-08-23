@@ -1680,6 +1680,14 @@ choices, rich text, data validation, hidden/grouped dimensions, and other
 advanced formatting. Importers MUST also report any unsupported OOXML part
 instead of assuming it is harmless.
 
+An OOXML pattern fill maps to the Draft 0.1 flat `fill` property only when its
+`patternType` is `solid` and its foreground is a supported direct RGB color.
+`none` or an omitted `patternType` means no fill even when an inert foreground
+color is present. Other pattern types MUST NOT be flattened to their foreground
+color. The conventional reserved `gray125` entry in the fill table has no
+conversion effect while unused; a cell format that references it MUST omit the
+destination fill and report `xlsx_style_pattern_fill` loss at that cell format.
+
 Calculators never rely on XLSX formula caches: a Marksheet formula has no
 authoritative cached result. During XLSX import only, an importer MAY materialize
 an explicitly present direct formula-cell `<v>` cache as a typed scalar snapshot
