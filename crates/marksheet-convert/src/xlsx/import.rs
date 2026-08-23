@@ -4230,10 +4230,26 @@ fn shared_formula_cached_value(
     reason: &str,
     report: &mut ConversionReport,
 ) -> Result<Value, ConvertError> {
+    if !builder.has_value {
+        report.approximate(
+            ConversionEvent::new(
+                ConversionFeature::Formula,
+                format!(
+                    "{reason}; formula was replaced with #NAME? because it has no explicit direct cache"
+                ),
+            )
+            .formula(FormulaDisposition::Replaced)
+            .at(ConversionLocation::cell(
+                context.sheet_id.clone(),
+                coordinate,
+            )),
+        );
+        return Ok(Value::Error(CellError::Name));
+    }
     report.approximate(
         ConversionEvent::new(
             ConversionFeature::Formula,
-            format!("{reason}; formula was replaced by its cached scalar value"),
+            format!("{reason}; formula was replaced by its explicit cached scalar snapshot"),
         )
         .formula(FormulaDisposition::Replaced)
         .at(ConversionLocation::cell(
@@ -4418,10 +4434,21 @@ fn cell_value(
             .map_err(|error| invalid(part, &error.to_string()));
     }
     if has_formula {
+        if !has_value {
+            report.approximate(
+                ConversionEvent::new(
+                    ConversionFeature::Formula,
+                    "formula record without a portable body was replaced with #NAME? because it has no explicit direct cache",
+                )
+                .formula(FormulaDisposition::Replaced)
+                .at(ConversionLocation::cell(sheet.clone(), coordinate)),
+            );
+            return Ok(Value::Error(CellError::Name));
+        }
         report.approximate(
             ConversionEvent::new(
                 ConversionFeature::Formula,
-                "formula record without a portable body was replaced by its cached scalar value",
+                "formula record without a portable body was replaced by its explicit cached scalar snapshot",
             )
             .formula(FormulaDisposition::Replaced)
             .at(ConversionLocation::cell(sheet.clone(), coordinate)),
@@ -12886,6 +12913,104 @@ mod tests {
     }
 
     #[test]
+    fn formula_records_without_direct_caches_never_materialize_scalar_snapshots() {
+        let (worksheet, report) = parse_shared_formula_worksheet(
+            br#"<worksheet><sheetData><row r="1"><c r="A1"><f>XLOOKUP(1,1,1)</f></c><c r="B1" t="str"><f>XLOOKUP(1,1,1)</f></c><c r="C1" t="b"><f>XLOOKUP(1,1,1)</f></c><c r="D1" t="e"><f>XLOOKUP(1,1,1)</f></c><c r="E1"><f/></c><c r="F1" t="str"><f/></c><c r="G1" t="b"><f/></c><c r="H1" t="e"><f/></c><c r="I1"><f/><v/></c><c r="J1" t="str"><f/><v/></c></row></sheetData></worksheet>"#,
+            ConversionLimits::default(),
+        );
+
+        for coordinate in ["A1", "B1", "C1", "D1", "E1", "F1", "G1", "H1"] {
+            assert_eq!(
+                worksheet_value(&worksheet, coordinate),
+                &Value::Error(CellError::Name),
+                "{coordinate}"
+            );
+        }
+        // Present empty direct caches remain snapshots: untyped numeric cells
+        // are Blank while formula-cached strings retain their empty text.
+        assert_eq!(worksheet_value(&worksheet, "I1"), &Value::Blank);
+        assert_eq!(
+            worksheet_value(&worksheet, "J1"),
+            &Value::Text(String::new())
+        );
+
+        let report = report.finish();
+        for coordinate in ["A1", "B1", "C1", "D1", "E1", "F1", "G1", "H1"] {
+            let location = ConversionLocation::cell(
+                SheetId::parse("data").unwrap(),
+                Coordinate::parse(coordinate).unwrap(),
+            );
+            let outcomes = formula_outcomes_at(&report, &location);
+            assert_eq!(outcomes.len(), 1, "{coordinate}: {outcomes:?}");
+            assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+            assert!(
+                !outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("cached scalar")),
+                "{coordinate}: {outcomes:?}"
+            );
+        }
+        for coordinate in ["I1", "J1"] {
+            let location = ConversionLocation::cell(
+                SheetId::parse("data").unwrap(),
+                Coordinate::parse(coordinate).unwrap(),
+            );
+            let outcomes = formula_outcomes_at(&report, &location);
+            assert_eq!(outcomes.len(), 1, "{coordinate}: {outcomes:?}");
+            assert!(
+                outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("explicit cached scalar snapshot"))
+            );
+        }
+    }
+
+    #[test]
+    fn absent_formula_caches_reexport_as_normal_name_errors() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let worksheet = r#"<worksheet><sheetData><row r="1"><c r="A1"><f>XLOOKUP(1,1,1)</f></c><c r="B1" t="str"><f>XLOOKUP(1,1,1)</f></c><c r="C1" t="b"><f/></c><c r="D1" t="e"><f/></c></row></sheetData></worksheet>"#;
+        let bytes = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", worksheet)],
+            &[],
+        );
+
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+        for coordinate in ["A1", "B1", "C1", "D1"] {
+            assert_eq!(
+                imported_cell_value(&imported.value, "data", coordinate),
+                &Value::Error(CellError::Name),
+                "{coordinate}"
+            );
+            let location = ConversionLocation::cell(
+                SheetId::parse("data").unwrap(),
+                Coordinate::parse(coordinate).unwrap(),
+            );
+            let outcomes = formula_outcomes_at(&imported.report, &location);
+            assert_eq!(outcomes.len(), 1, "{coordinate}: {outcomes:?}");
+            assert!(
+                !outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("cached scalar")),
+                "{coordinate}: {outcomes:?}"
+            );
+        }
+
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        let worksheet = package_text(&reexported.value, "xl/worksheets/sheet1.xml");
+        for coordinate in ["A1", "B1", "C1", "D1"] {
+            assert!(
+                worksheet.contains(&format!(r#"<c r="{coordinate}" t="e"><v>#NAME?</v></c>"#)),
+                "{coordinate}: {worksheet}"
+            );
+        }
+        assert!(!worksheet.contains("<f"), "{worksheet}");
+    }
+
+    #[test]
     fn rejected_formula_snapshot_keeps_portable_dependents_calculable() {
         let source = Workbook {
             sheets: vec![Sheet {
@@ -13806,6 +13931,59 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_shared_followers_without_direct_caches_become_name_errors() {
+        let (worksheet, report) = parse_shared_formula_worksheet(
+            br#"<worksheet><sheetData><row r="1"><c r="A1"><f t="shared" si="1"/></c><c r="B1" t="str"><f t="shared" si="1"/></c><c r="C1" t="b"><f t="shared" si="1"/></c><c r="D1" t="e"><f t="shared" si="1"/></c><c r="E1"><f t="shared" si="2"/><v/></c><c r="F1" t="str"><f t="shared" si="2"/><v/></c></row></sheetData></worksheet>"#,
+            ConversionLimits::default(),
+        );
+
+        for coordinate in ["A1", "B1", "C1", "D1"] {
+            assert_eq!(
+                worksheet_value(&worksheet, coordinate),
+                &Value::Error(CellError::Name),
+                "{coordinate}"
+            );
+        }
+        assert_eq!(worksheet_value(&worksheet, "E1"), &Value::Blank);
+        assert_eq!(
+            worksheet_value(&worksheet, "F1"),
+            &Value::Text(String::new())
+        );
+
+        let report = report.finish();
+        for coordinate in ["A1", "B1", "C1", "D1"] {
+            let location = ConversionLocation::cell(
+                SheetId::parse("data").unwrap(),
+                Coordinate::parse(coordinate).unwrap(),
+            );
+            let outcomes = formula_outcomes_at(&report, &location);
+            assert_eq!(outcomes.len(), 1, "{coordinate}: {outcomes:?}");
+            assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+            assert!(
+                !outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("cached scalar")),
+                "{coordinate}: {outcomes:?}"
+            );
+        }
+        for coordinate in ["E1", "F1"] {
+            let location = ConversionLocation::cell(
+                SheetId::parse("data").unwrap(),
+                Coordinate::parse(coordinate).unwrap(),
+            );
+            let outcomes = formula_outcomes_at(&report, &location);
+            assert_eq!(outcomes.len(), 1, "{coordinate}: {outcomes:?}");
+            assert!(
+                outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("explicit cached scalar snapshot"))
+            );
+        }
+    }
+
+    #[test]
     fn shared_formula_followers_expand_mixed_axes_ranges_and_same_sheet_qualifiers() {
         // The follower deliberately comes first in XML. OOXML's `si` group,
         // not traversal order, identifies its master.
@@ -13904,7 +14082,7 @@ mod tests {
                     && outcome.locations == [follower.clone()]
                     && outcome.detail.as_deref().is_some_and(|detail| {
                         detail.contains("no supported unique master")
-                            && detail.contains("cached scalar value")
+                            && detail.contains("explicit cached scalar snapshot")
                     })
             }));
         }
@@ -13952,7 +14130,7 @@ mod tests {
             outcome.formula == Some(FormulaDisposition::Replaced)
                 && outcome.detail.as_deref().is_some_and(|detail| {
                     detail.contains("outside the master footprint")
-                        && detail.contains("cached scalar value")
+                        && detail.contains("explicit cached scalar snapshot")
                 })
         }));
     }
@@ -13976,7 +14154,7 @@ mod tests {
             assert!(report.finish().outcomes().iter().any(|outcome| {
                 outcome.formula == Some(FormulaDisposition::Replaced)
                     && outcome.detail.as_deref().is_some_and(|detail| {
-                        detail.contains("cached scalar value")
+                        detail.contains("explicit cached scalar snapshot")
                     })
             }));
         }
