@@ -1,0 +1,25 @@
+[
+  {
+    "label": "Marksheet: Validate workbook",
+    "command": "marksheet",
+    "args": ["check", "$ZED_FILE"],
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false
+  },
+  {
+    "label": "Marksheet: Preview implicit grid",
+    "command": "marksheet",
+    "args": [
+      "calc",
+      "$ZED_FILE",
+      "--sheet",
+      "sheet1",
+      "--range",
+      "A1:L30",
+      "--format",
+      "text"
+    ],
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false
+  }
+]

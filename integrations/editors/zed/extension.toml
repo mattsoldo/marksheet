@@ -1,0 +1,15 @@
+id = "marksheet"
+name = "Marksheet"
+version = "0.1.0"
+schema_version = 1
+authors = ["Marksheet project contributors"]
+description = "Language support and live validation for Marksheet workbooks"
+repository = "https://github.com/mattsoldo/marksheet"
+
+[grammars.marksheet]
+repository = "https://github.com/tree-sitter-grammars/tree-sitter-csv"
+rev = "f6bf6e35eb0b95fbadea4bb39cb9709507fcb181"
+
+[language_servers.marksheet]
+name = "Marksheet Language Server"
+languages = ["Marksheet"]
