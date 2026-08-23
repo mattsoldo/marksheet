@@ -89,6 +89,10 @@ CSV fragments, and Markdown tables. Marksheet aims to provide the missing
 source format: small enough for an agent to author, expressive enough for a
 real workbook, and predictable enough for independent implementations.
 
+See the [adoption strategy](ADOPTION.md) for the progression from existing CSV
+through aligned text and Markdown interchange to extended workbooks, plus the
+editor and Markdown-ecosystem rollout.
+
 Bare documents conventionally use `.csv`; aligned-grid, Markdown-table, and
 extended documents conventionally use `.ms`. Extended documents begin with a
 self-identifying `#!marksheet` header. The contents, not the filename

@@ -1,0 +1,70 @@
+{
+  "version": "marksheet-visual-grid-vectors@1",
+  "cases": [
+    {
+      "id": "basic",
+      "source": "Item │ Cost\nRent │ 1500\n",
+      "form": "aligned_grid",
+      "diagnostics": [],
+      "decoded": [["Item", "Cost"], ["Rent", "1500"]]
+    },
+    {
+      "id": "padding-is-layout",
+      "source": "A      │ B\nlonger │ C\n",
+      "form": "aligned_grid",
+      "diagnostics": [],
+      "decoded": [["A", "B"], ["longer", "C"]]
+    },
+    {
+      "id": "edge-bars-are-cells",
+      "source": "│ A │\n│ B │\n",
+      "form": "aligned_grid",
+      "diagnostics": [],
+      "decoded": [["", "A", ""], ["", "B", ""]]
+    },
+    {
+      "id": "json-cell-transport",
+      "source": "\" left \" │ \"line\\nfeed\"\n\"x│y\" │ \"\\t\"\n",
+      "form": "aligned_grid",
+      "diagnostics": [],
+      "decoded": [[" left ", "line\nfeed"], ["x│y", "\t"]]
+    },
+    {
+      "id": "quoted-first-row-comma",
+      "source": "\"Last, First\" │ Age\n\"Doe, Jane\" │ 30\n",
+      "form": "aligned_grid",
+      "diagnostics": [],
+      "decoded": [["Last, First", "Age"], ["Doe, Jane", "30"]]
+    },
+    {
+      "id": "unquoted-first-row-comma-retains-csv",
+      "source": "Last, First │ Age\nDoe, Jane │ 30\n",
+      "form": "bare_csv",
+      "diagnostics": []
+    },
+    {
+      "id": "rfc-quoted-bar-retains-csv",
+      "source": "\"A │ B\",x\n1,2\n",
+      "form": "bare_csv",
+      "diagnostics": []
+    },
+    {
+      "id": "unqualified-bar-is-data",
+      "source": "a│b\nc│d\n",
+      "form": "bare_csv",
+      "diagnostics": []
+    },
+    {
+      "id": "ragged-grid-never-falls-back",
+      "source": "A │ B\nonly-one\n",
+      "form": "aligned_grid",
+      "diagnostics": ["MS1204"]
+    },
+    {
+      "id": "malformed-json-never-falls-back",
+      "source": "A │ \"bad\n1 │ 2\n",
+      "form": "aligned_grid",
+      "diagnostics": ["MS1103"]
+    }
+  ]
+}
