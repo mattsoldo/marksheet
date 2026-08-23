@@ -25,6 +25,7 @@ use crate::{
         EditError, EditOperation, EditResult, EditTransaction, LimitedEditError, ParsedBase,
         SourceFingerprint, execute_parsed_with_parse_options_and_limits,
     },
+    value_equality::values_equal,
 };
 
 /// A conservative semantic snapshot taken before an edit is executed.
@@ -64,18 +65,53 @@ pub enum OperationPrecondition {
 }
 
 /// The authored state of one target coordinate.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum CellPrecondition {
     MissingSheet,
     Absent,
     Authored(Value),
 }
 
+/// Compares the captured cell by exact typed value, as SPEC section 13.3
+/// defines scalar equality.
+///
+/// `Value`'s derived equality would accept a `DateTime` respelled to another
+/// offset of the same instant and a `-0` respelled as `0` as unchanged, so a
+/// rebase would overwrite that external edit instead of reporting a conflict.
+/// It would also make a NaN-bearing cell fail to match itself, conflicting
+/// even when nothing changed. This type intentionally mirrors `Value`, which
+/// cannot derive `Eq` because it holds `f64`.
+impl PartialEq for CellPrecondition {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::MissingSheet, Self::MissingSheet) | (Self::Absent, Self::Absent) => true,
+            (Self::Authored(left), Self::Authored(right)) => values_equal(left, right),
+            _ => false,
+        }
+    }
+}
+
 /// The semantic table content relevant to appending a row.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct TablePrecondition {
     pub anchor: Coordinate,
     pub cells: Vec<Vec<Value>>,
+}
+
+/// Compares the captured table cells by exact typed value, for the same
+/// reasons as [`CellPrecondition`].
+impl PartialEq for TablePrecondition {
+    fn eq(&self, other: &Self) -> bool {
+        self.anchor == other.anchor
+            && self.cells.len() == other.cells.len()
+            && self.cells.iter().zip(&other.cells).all(|(left, right)| {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(right)
+                        .all(|(left, right)| values_equal(left, right))
+            })
+    }
 }
 
 /// The sheet declaration fields relevant to renaming its identifier.
@@ -1353,5 +1389,118 @@ mod tests {
         assert!(!error.diagnostics().is_empty());
         assert_eq!(session.source(), invalid);
         assert_eq!(session.undo_len(), 1);
+    }
+
+    /// A `DateTime`'s stored UTC offset is part of its value (SPEC 13.3), so an
+    /// external respelling of the same instant under a different offset changed
+    /// the edited cell and must conflict rather than be silently overwritten.
+    #[test]
+    fn external_datetime_offset_respelling_conflicts_without_adopting_bytes() {
+        let source = b"#!marksheet 0.1\n@sheet data \"Data\"\n@block A1 csv\nFirst,Second\n2026-08-16T14:30:00Z,2\n@end\n".to_vec();
+        let mut session = EditSession::new(source.clone());
+        let intent = session.intent(set_a2(10.0)).unwrap();
+        let external = replace_bytes(
+            &source,
+            b"2026-08-16T14:30:00Z",
+            b"2026-08-16T10:30:00-04:00",
+        );
+
+        let error = session.rebase_and_execute(&external, intent).unwrap_err();
+        assert_eq!(error.kind, HistoryErrorKind::Conflict);
+        assert_eq!(session.source(), source);
+        assert_eq!(session.undo_len(), 0);
+    }
+
+    /// The same guard for a table's captured cells, which back an
+    /// `AppendTableRow` precondition rather than a single coordinate.
+    #[test]
+    fn external_table_datetime_offset_respelling_conflicts_without_adopting_bytes() {
+        let source = b"#!marksheet 0.1\n@sheet data \"Data\"\n@table things A1 csv\nName,When\nWidget,2026-08-16T14:30:00Z\n@end\n".to_vec();
+        let mut session = EditSession::new(source.clone());
+        let intent = session
+            .intent(EditTransaction::single(EditOperation::AppendTableRow {
+                table: TableId::parse("things").unwrap(),
+                fields: vec![Value::Text("Gadget".to_owned()), Value::Number(2.0)],
+            }))
+            .unwrap();
+        let external = replace_bytes(
+            &source,
+            b"2026-08-16T14:30:00Z",
+            b"2026-08-16T10:30:00-04:00",
+        );
+
+        let error = session.rebase_and_execute(&external, intent).unwrap_err();
+        assert_eq!(error.kind, HistoryErrorKind::Conflict);
+        assert_eq!(session.source(), source);
+        assert_eq!(session.undo_len(), 0);
+    }
+
+    /// The hand-written table comparison keeps the row-count and row-width
+    /// guards the derive used to supply: an externally appended row changes
+    /// the captured table and must conflict rather than be rebased over.
+    #[test]
+    fn external_table_row_append_conflicts_without_adopting_bytes() {
+        let source = b"#!marksheet 0.1\n@sheet data \"Data\"\n@table things A1 csv\nName,When\nWidget,2026-08-16T14:30:00Z\n@end\n".to_vec();
+        let mut session = EditSession::new(source.clone());
+        let intent = session
+            .intent(EditTransaction::single(EditOperation::AppendTableRow {
+                table: TableId::parse("things").unwrap(),
+                fields: vec![Value::Text("Gadget".to_owned()), Value::Number(2.0)],
+            }))
+            .unwrap();
+        let external = replace_bytes(
+            &source,
+            b"Widget,2026-08-16T14:30:00Z\n",
+            b"Widget,2026-08-16T14:30:00Z\nSprocket,2026-08-17T00:00:00Z\n",
+        );
+
+        let error = session.rebase_and_execute(&external, intent).unwrap_err();
+        assert_eq!(error.kind, HistoryErrorKind::Conflict);
+        assert_eq!(session.source(), source);
+        assert_eq!(session.undo_len(), 0);
+    }
+
+    /// `-0` and `0` are distinct authored binary64 values with distinct
+    /// canonical spellings, so replacing one with the other is an external
+    /// edit of the target cell.
+    #[test]
+    fn external_negative_zero_respelling_conflicts_without_adopting_bytes() {
+        let source =
+            b"#!marksheet 0.1\n@sheet data \"Data\"\n@block A1 csv\nFirst,Second\n-0,2\n@end\n"
+                .to_vec();
+        let mut session = EditSession::new(source.clone());
+        let intent = session.intent(set_a2(10.0)).unwrap();
+        let external = replace_bytes(&source, b"-0,2", b"0,2");
+
+        let error = session.rebase_and_execute(&external, intent).unwrap_err();
+        assert_eq!(error.kind, HistoryErrorKind::Conflict);
+        assert_eq!(session.source(), source);
+        assert_eq!(session.undo_len(), 0);
+    }
+
+    /// Preconditions are compared by exact typed value, not by IEEE numeric
+    /// equality. NaN is not a source number literal (SPEC 11.1), so this state
+    /// is unreachable by parsing today, but a precondition that cannot equal
+    /// itself would make every rebase of an unchanged cell conflict.
+    #[test]
+    fn cell_preconditions_compare_numbers_by_representation() {
+        let nan = CellPrecondition::Authored(Value::Number(f64::NAN));
+        let captured = nan.clone();
+        assert_eq!(nan, captured);
+        assert_ne!(
+            CellPrecondition::Authored(Value::Number(-0.0)),
+            CellPrecondition::Authored(Value::Number(0.0))
+        );
+    }
+
+    /// The same representation-level comparison for a table's captured cells.
+    #[test]
+    fn table_preconditions_compare_numbers_by_representation() {
+        let table = |value: f64| TablePrecondition {
+            anchor: coordinate("A1"),
+            cells: vec![vec![Value::Number(value)]],
+        };
+        assert_eq!(table(f64::NAN), table(f64::NAN));
+        assert_ne!(table(-0.0), table(0.0));
     }
 }

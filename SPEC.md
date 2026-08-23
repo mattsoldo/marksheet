@@ -1423,6 +1423,16 @@ validated patch plan can be calculated from the current source. Otherwise it
 MUST return a conflict diagnostic and no patches. It MUST NOT overwrite an
 externally changed file with a stale full-document snapshot.
 
+Operation preconditions that capture authored scalars MUST compare them by
+exact typed value. DateTime comparison follows section 13.3 and includes the
+stored UTC offset; number comparison is by binary64 representation, so `-0`
+and `0`, which section 11.1 gives distinct canonical spellings, are distinct
+captured values. An external respelling that changes only the offset of a
+captured instant, or exchanges `-0` and `0` in a captured cell, therefore
+changed that precondition and MUST produce a conflict rather than a rebase. A
+respelling that preserves the exact typed value, such as `1` rewritten as
+`1.00`, MUST NOT.
+
 ### 19.2 Semantic diff and equivalence
 
 `semantic_diff(left, right)` compares parsed semantic projections and reports

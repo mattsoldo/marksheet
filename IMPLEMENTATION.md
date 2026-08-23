@@ -447,6 +447,10 @@ with the current file. If the file changed externally, it must reparse and
 rebase the semantic transaction or ask the user to resolve the conflict. It
 must not overwrite newer source with an old full-document snapshot.
 
+Precondition comparison uses the crate's exact typed-value predicate rather
+than the IR's derived equality, which compares datetimes by instant alone and
+folds `-0` onto `0`.
+
 ## 9. Public library API
 
 The first API should be small and operation-oriented:

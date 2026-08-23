@@ -29,6 +29,7 @@ use crate::{
     markdown::encode_field as encode_markdown_field,
     patch::{PatchError, PatchSet, SourcePatch},
     resource::{EditParsePhase, EditResourceLimit},
+    value_equality::values_equal,
 };
 
 /// A deterministic, inexpensive identity for one exact source snapshot.
@@ -3114,23 +3115,6 @@ fn normalize_combined_patches(
         normalized.push(patch);
     }
     Ok(normalized)
-}
-
-/// Compares two authored scalars for the exact equality a no-op edit needs.
-///
-/// `Value`'s derived equality is too coarse for two variants: `f64` makes
-/// `-0.0` equal `0.0` and every NaN unequal to itself, and `time` compares
-/// `DateTime`s by instant alone.
-fn values_equal(left: &Value, right: &Value) -> bool {
-    match (left, right) {
-        (Value::Number(left), Value::Number(right)) => left.to_bits() == right.to_bits(),
-        // The stored offset is part of a DateTime's exact typed value, so the
-        // same instant spelled under a different offset is a real edit.
-        (Value::DateTime(left), Value::DateTime(right)) => {
-            left == right && left.offset() == right.offset()
-        }
-        _ => left == right,
-    }
 }
 
 fn encode_json_string(value: &str) -> Vec<u8> {

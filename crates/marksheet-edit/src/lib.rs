@@ -15,3 +15,4 @@ pub mod markdown;
 pub mod patch;
 pub mod resource;
 pub mod transaction;
+mod value_equality;
