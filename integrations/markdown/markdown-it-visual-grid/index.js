@@ -1,9 +1,9 @@
 import {
-  DEFAULT_LIMITS,
   firstCsvRecordHasComma,
   hasVisualGridDelimiter,
   parseVisualGrid,
   parseVisualGridRow,
+  resolveVisualGridLimits,
 } from "@marksheet/visual-grid";
 
 export { parseVisualGrid, parseVisualGridRow } from "@marksheet/visual-grid";
@@ -13,8 +13,10 @@ const encoder = new TextEncoder();
 function encodedLineBytes(state, line, source) {
   let bytes = encoder.encode(source).length;
   const ending = state.src.slice(state.eMarks[line], state.eMarks[line] + 2);
-  if (ending.startsWith("\r\n")) bytes += 2;
-  else if (ending.startsWith("\n") || ending.startsWith("\r")) bytes += 1;
+  // markdown-it normalizes line endings before block rules run. Count every
+  // retained newline as the largest admitted spelling so CRLF cannot bypass
+  // a byte limit merely because the host changed it to LF first.
+  if (ending.startsWith("\n") || ending.startsWith("\r")) bytes += 2;
   return bytes;
 }
 
@@ -24,6 +26,7 @@ function markdownBlockStart(source) {
 
 function visualGridRule(options) {
   function visualGrid(state, startLine, endLine, silent) {
+    if (!options) return false;
     if (state.sCount[startLine] - state.blkIndent >= 4) return false;
     const rowSource = (line) => state.src.slice(
       state.bMarks[line] + state.tShift[line],
@@ -87,7 +90,7 @@ function visualGridRule(options) {
 }
 
 export default function marksheetVisualGrid(markdown, userOptions = {}) {
-  const options = { ...DEFAULT_LIMITS, ...userOptions };
+  const options = resolveVisualGridLimits(userOptions);
   markdown.block.ruler.before("paragraph", "marksheet_visual_grid", visualGridRule(options), {
     alt: ["paragraph", "reference", "blockquote", "list"],
   });

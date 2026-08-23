@@ -100,4 +100,45 @@ test("rejects a whole candidate after malformed or over-limit grid continuations
     renderer({ maxSourceBytes: 15 }).parse("A │ B\n1 │ 2\n"),
     /marksheet-visual-grid/,
   );
+  assert.doesNotMatch(
+    renderer({ maxSourceBytes: 16 }).parse("A │ B\r\n1 │ 2\r\n"),
+    /marksheet-visual-grid/,
+  );
+  for (const maxRows of [Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.doesNotMatch(
+      renderer({ maxRows }).parse("A │ B\n1 │ 2\n"),
+      /marksheet-visual-grid/,
+    );
+  }
+});
+
+test("does not re-enter a rejected candidate inside list scopes", () => {
+  const malformed = renderer().parse(
+    "- A │ B\n  1 │ 2\n  bad │ wide │ x\n  3 │ 4\n  5 │ 6\n",
+  );
+  assert.doesNotMatch(malformed, /marksheet-visual-grid/);
+
+  const overRows = renderer({ maxRows: 2 }).parse(
+    "- A │ B\n  1 │ 2\n  3 │ 4\n  5 │ 6\n",
+  );
+  assert.doesNotMatch(overRows, /marksheet-visual-grid/);
+
+  const nested = renderer().parse(
+    "- outer\n  - A │ B\n    1 │ 2\n    bad │ wide │ x\n    3 │ 4\n    5 │ 6\n",
+  );
+  assert.doesNotMatch(nested, /marksheet-visual-grid/);
+
+  const afterBlank = renderer().parse(
+    "- A │ B\n  1 │ 2\n  bad │ wide │ x\n\n  3 │ 4\n  5 │ 6\n",
+  );
+  assert.equal(afterBlank.match(/marksheet-visual-grid/g)?.length, 1);
+
+  const sibling = renderer().parse(
+    "- A │ B\n  1 │ 2\n  bad │ wide │ x\n- C │ D\n  3 │ 4\n",
+  );
+  assert.equal(sibling.match(/marksheet-visual-grid/g)?.length, 1);
+
+  const reused = renderer();
+  assert.doesNotMatch(reused.parse("A │ B\n1 │ 2 │ 3\n"), /marksheet-visual-grid/);
+  assert.match(reused.parse("A │ B\n1 │ 2\n"), /marksheet-visual-grid/);
 });

@@ -18,9 +18,14 @@ violations remain ordinary Markdown source.
 
 Options are `maxSourceBytes` (8 MiB), `maxRows` (4096), `maxColumns` (4096),
 and `maxCellBytes` (1 MiB). These limits are enforced before table tokens are
-emitted.
+emitted. If a delimiter-bearing continuation is malformed, ragged, or over a
+limit, the complete candidate remains ordinary Markdown; the plugin never
+renders only its valid prefix. Native Markdown block starts terminate a grid,
+and grids nested inside list items or blockquotes stay inside those containers.
+Explicit limits must be finite, non-negative safe integers; `undefined` uses
+the default. Because markdown-it normalizes line endings before block plugins
+run, each candidate newline is conservatively charged as a two-byte CRLF.
 
 This package is local release material, not a published npm artifact. Before
-an upstream or registry submission, it needs maintainer feedback on block
-termination beside other Markdown constructs and fuzzing against the shared
-vectors.
+an upstream or registry submission, it needs maintainer feedback and fuzzing
+against the shared vectors.

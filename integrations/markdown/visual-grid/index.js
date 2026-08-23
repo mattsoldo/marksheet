@@ -7,6 +7,17 @@ export const DEFAULT_LIMITS = Object.freeze({
 
 const encoder = new TextEncoder();
 
+export function resolveVisualGridLimits(options = {}) {
+  const configured = options ?? {};
+  const limits = {};
+  for (const name of Object.keys(DEFAULT_LIMITS)) {
+    const value = configured[name] === undefined ? DEFAULT_LIMITS[name] : configured[name];
+    if (!Number.isSafeInteger(value) || value < 0) return null;
+    limits[name] = value;
+  }
+  return limits;
+}
+
 function horizontal(character) {
   return character === " " || character === "\t";
 }
@@ -166,7 +177,8 @@ function decodeCell(segment, maxCellBytes) {
 }
 
 export function parseVisualGridRow(source, options = {}) {
-  const limits = { ...DEFAULT_LIMITS, ...options };
+  const limits = resolveVisualGridLimits(options);
+  if (!limits) return null;
   if (source.length > limits.maxSourceBytes || encoder.encode(source).length > limits.maxSourceBytes) {
     return null;
   }
@@ -185,7 +197,8 @@ export function parseVisualGridRow(source, options = {}) {
 }
 
 export function parseVisualGrid(source, options = {}) {
-  const limits = { ...DEFAULT_LIMITS, ...options };
+  const limits = resolveVisualGridLimits(options);
+  if (!limits) return null;
   if (source.length > limits.maxSourceBytes || encoder.encode(source).length > limits.maxSourceBytes) {
     return null;
   }

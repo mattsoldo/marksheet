@@ -78,4 +78,14 @@ test("rejects a whole candidate after malformed or over-limit grid continuations
   const tooManyBytes = new MarkdownIt().use(marksheetVisualGrid, { maxSourceBytes: 15 })
     .render("A │ B\n1 │ 2\n");
   assert.doesNotMatch(tooManyBytes, /marksheet-visual-grid/);
+
+  const normalizedCrlf = new MarkdownIt().use(marksheetVisualGrid, { maxSourceBytes: 16 })
+    .render("A │ B\r\n1 │ 2\r\n");
+  assert.doesNotMatch(normalizedCrlf, /marksheet-visual-grid/);
+
+  for (const maxRows of [Number.NaN, Number.POSITIVE_INFINITY]) {
+    const invalid = new MarkdownIt().use(marksheetVisualGrid, { maxRows })
+      .render("A │ B\n1 │ 2\n");
+    assert.doesNotMatch(invalid, /marksheet-visual-grid/);
+  }
 });

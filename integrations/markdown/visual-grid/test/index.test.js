@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { parseVisualGrid, parseVisualGridRow } from "../index.js";
+import {
+  DEFAULT_LIMITS,
+  parseVisualGrid,
+  parseVisualGridRow,
+  resolveVisualGridLimits,
+} from "../index.js";
 
 const vectors = JSON.parse(await readFile(new URL("../../visual-grid-vectors.json", import.meta.url)));
 
@@ -23,6 +28,13 @@ test("enforces configured row, column, and cell limits", () => {
   assert.equal(parseVisualGrid("A │ B\n1 │ 2\n", { maxRows: 1 }), null);
   assert.equal(parseVisualGrid("A │ B\n1 │ 2\n", { maxColumns: 1 }), null);
   assert.equal(parseVisualGrid("long │ B\n1 │ 2\n", { maxCellBytes: 3 }), null);
+});
+
+test("defaults omitted limits and rejects non-finite configurations", () => {
+  assert.deepEqual(resolveVisualGridLimits({ maxRows: undefined }), DEFAULT_LIMITS);
+  assert.equal(resolveVisualGridLimits({ maxRows: null }), null);
+  assert.equal(resolveVisualGridLimits({ maxRows: Number.NaN }), null);
+  assert.equal(resolveVisualGridLimits({ maxRows: Number.POSITIVE_INFINITY }), null);
 });
 
 function countedString(value) {

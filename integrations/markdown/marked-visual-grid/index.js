@@ -1,11 +1,12 @@
 import {
-  DEFAULT_LIMITS,
   firstCsvRecordHasComma,
   hasVisualGridDelimiter,
   parseVisualGridRow,
+  resolveVisualGridLimits,
 } from "@marksheet/visual-grid";
 
 const encoder = new TextEncoder();
+const REJECTED_CANDIDATE = Symbol("rejected visual-grid candidate");
 
 function escapeHtml(value) {
   return value
@@ -21,7 +22,14 @@ function physicalLine(source, offset) {
   while (end < source.length && source[end] !== "\n" && source[end] !== "\r") end += 1;
   if (end < source.length && source[end] === "\r" && source[end + 1] !== "\n") return null;
   const next = end === source.length ? end : end + (source[end] === "\r" ? 2 : 1);
-  return { text: source.slice(offset, end), next };
+  return { text: source.slice(offset, end), next, terminated: end < source.length };
+}
+
+function encodedLineBytes(line) {
+  // Marked normalizes CRLF before extension tokenizers run. Conservatively
+  // charge two bytes for every remaining newline so the original spelling
+  // cannot exceed maxSourceBytes after being normalized to LF.
+  return encoder.encode(line.text).length + (line.terminated ? 2 : 0);
 }
 
 function markdownBlockStart(source) {
@@ -38,26 +46,28 @@ function tokenizeVisualGrid(source, limits) {
     || firstCsvRecordHasComma(firstLine.text)
   ) return null;
   const first = parseVisualGridRow(firstLine.text, limits);
-  if (!first) return null;
-  if (limits.maxRows < 2) return null;
+  if (!first) {
+    return hasVisualGridDelimiter(firstLine.text) ? REJECTED_CANDIDATE : null;
+  }
+  if (limits.maxRows < 2) return REJECTED_CANDIDATE;
 
   const rows = [first];
   let offset = firstLine.next;
-  let sourceBytes = encoder.encode(source.slice(0, offset)).length;
-  if (sourceBytes > limits.maxSourceBytes) return null;
+  let sourceBytes = encodedLineBytes(firstLine);
+  if (sourceBytes > limits.maxSourceBytes) return REJECTED_CANDIDATE;
   while (offset < source.length) {
     const line = physicalLine(source, offset);
-    if (!line) return null;
+    if (!line) return REJECTED_CANDIDATE;
     if (line.text === "" || markdownBlockStart(line.text)) break;
     const row = parseVisualGridRow(line.text, limits);
     if (!row) {
-      if (hasVisualGridDelimiter(line.text)) return null;
+      if (hasVisualGridDelimiter(line.text)) return REJECTED_CANDIDATE;
       break;
     }
-    if (row.length !== first.length) return null;
-    if (rows.length >= limits.maxRows) return null;
-    sourceBytes += encoder.encode(source.slice(offset, line.next)).length;
-    if (sourceBytes > limits.maxSourceBytes) return null;
+    if (row.length !== first.length) return REJECTED_CANDIDATE;
+    if (rows.length >= limits.maxRows) return REJECTED_CANDIDATE;
+    sourceBytes += encodedLineBytes(line);
+    if (sourceBytes > limits.maxSourceBytes) return REJECTED_CANDIDATE;
     rows.push(row);
     offset = line.next;
   }
@@ -67,13 +77,32 @@ function tokenizeVisualGrid(source, limits) {
 }
 
 export default function marksheetVisualGrid(userOptions = {}) {
-  const limits = { ...DEFAULT_LIMITS, ...userOptions };
+  const limits = resolveVisualGridLimits(userOptions);
+  const rejectedScopes = new WeakSet();
   return {
     extensions: [{
       name: "marksheetVisualGrid",
       level: "block",
-      tokenizer(source) {
+      tokenizer(source, tokens) {
+        if (!limits) return undefined;
+        if (rejectedScopes.has(tokens)) {
+          const line = physicalLine(source, 0);
+          if (line?.text === "") {
+            if (/^\n[ \t]*\n/.test(source)) rejectedScopes.delete(tokens);
+            return undefined;
+          }
+          if (
+            line
+            && !markdownBlockStart(line.text)
+            && hasVisualGridDelimiter(line.text)
+          ) return undefined;
+          rejectedScopes.delete(tokens);
+        }
         const token = tokenizeVisualGrid(source, limits);
+        if (token === REJECTED_CANDIDATE) {
+          rejectedScopes.add(tokens);
+          return undefined;
+        }
         return token && { type: "marksheetVisualGrid", ...token };
       },
       renderer(token) {
