@@ -42,12 +42,12 @@ fn quote_json_string(value: &str) -> Vec<u8> {
     for character in value.chars() {
         match character {
             '"' => output.extend_from_slice(br#"\""#),
-            '\\' => output.extend_from_slice(br#"\\"#),
-            '\u{08}' => output.extend_from_slice(br#"\b"#),
-            '\u{0c}' => output.extend_from_slice(br#"\f"#),
-            '\n' => output.extend_from_slice(br#"\n"#),
-            '\r' => output.extend_from_slice(br#"\r"#),
-            '\t' => output.extend_from_slice(br#"\t"#),
+            '\\' => output.extend_from_slice(br"\\"),
+            '\u{08}' => output.extend_from_slice(br"\b"),
+            '\u{0c}' => output.extend_from_slice(br"\f"),
+            '\n' => output.extend_from_slice(br"\n"),
+            '\r' => output.extend_from_slice(br"\r"),
+            '\t' => output.extend_from_slice(br"\t"),
             control if control.is_control() => {
                 let escaped = format!("\\u{:04x}", u32::from(control));
                 output.extend_from_slice(escaped.as_bytes());

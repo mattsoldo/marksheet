@@ -68,7 +68,7 @@ fn serve(reader: &mut impl BufRead, writer: &mut impl Write) -> io::Result<()> {
             }
             "textDocument/didClose" => {
                 if let Some(uri) = message["params"]["textDocument"]["uri"].as_str() {
-                    write_message(writer, &publish_message(uri, Vec::new()))?;
+                    write_message(writer, &publish_message(uri, &[]))?;
                 }
             }
             "shutdown" => {
@@ -95,14 +95,14 @@ fn serve(reader: &mut impl BufRead, writer: &mut impl Write) -> io::Result<()> {
 }
 
 fn publish_diagnostics(writer: &mut impl Write, uri: &str, text: &str) -> io::Result<()> {
-    let diagnostics = crate::commands::diagnostics_for_source(text.as_bytes())
+    let diagnostics: Vec<_> = crate::commands::diagnostics_for_source(text.as_bytes())
         .iter()
         .map(|diagnostic| lsp_diagnostic(text, diagnostic))
         .collect();
-    write_message(writer, &publish_message(uri, diagnostics))
+    write_message(writer, &publish_message(uri, &diagnostics))
 }
 
-fn publish_message(uri: &str, diagnostics: Vec<Value>) -> Value {
+fn publish_message(uri: &str, diagnostics: &[Value]) -> Value {
     json!({
         "jsonrpc": "2.0",
         "method": "textDocument/publishDiagnostics",
@@ -190,8 +190,8 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    fn framed(value: Value) -> Vec<u8> {
-        let payload = serde_json::to_vec(&value).unwrap();
+    fn framed(value: &Value) -> Vec<u8> {
+        let payload = serde_json::to_vec(value).unwrap();
         let mut message = format!("Content-Length: {}\r\n\r\n", payload.len()).into_bytes();
         message.extend(payload);
         message
@@ -208,18 +208,18 @@ mod tests {
     fn open_publishes_parser_diagnostics() {
         let mut input = Vec::new();
         input.extend(framed(
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
         ));
-        input.extend(framed(json!({
+        input.extend(framed(&json!({
             "jsonrpc":"2.0",
             "method":"textDocument/didOpen",
             "params":{"textDocument":{"uri":"file:///bad.csv","languageId":"marksheet","version":1,"text":"A,B\n1,\"bad\n"}}
         })));
         input.extend(framed(
-            json!({"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}),
+            &json!({"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}),
         ));
         input.extend(framed(
-            json!({"jsonrpc":"2.0","method":"exit","params":null}),
+            &json!({"jsonrpc":"2.0","method":"exit","params":null}),
         ));
         let mut output = Vec::new();
         serve(&mut Cursor::new(input), &mut output).unwrap();

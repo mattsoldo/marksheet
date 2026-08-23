@@ -151,10 +151,10 @@ const fn supported_conversion_pair(source: SourceFormat, target: ConversionTarge
             SourceFormat::Marksheet,
             ConversionTarget::Xlsx | ConversionTarget::Csv
         ) | (
-            SourceFormat::Xlsx | SourceFormat::Csv,
-            ConversionTarget::Marksheet
-        ) | (
-            SourceFormat::AlignedGrid | SourceFormat::MarkdownTable,
+            SourceFormat::Xlsx
+                | SourceFormat::Csv
+                | SourceFormat::AlignedGrid
+                | SourceFormat::MarkdownTable,
             ConversionTarget::Marksheet
         )
     )
@@ -231,40 +231,10 @@ fn perform_conversion(
             })
         }
         (SourceFormat::AlignedGrid, ConversionTarget::Marksheet) => {
-            let document = parse_with_extensions(source);
-            // Parser resource exhaustion is terminal and must not be hidden by
-            // a later option-shape rejection.
-            if document.parsed.resource_limit_exceeded() {
-                return Err(invalid_aligned_grid_promotion_failure(&document));
-            }
-            if has_conversion_selection_options(options) {
-                return Err(aligned_grid_promotion_failure(
-                    marksheet_convert::ConvertError::invalid_selection(
-                        "aligned-grid promotion does not accept CSV selection options",
-                    ),
-                ));
-            }
-            if document.parsed.workbook.is_some() && !document.parsed.has_errors() {
-                return promote_aligned_grid(&document.parsed, limits);
-            }
-            Err(invalid_aligned_grid_promotion_failure(&document))
+            promote_aligned_source(source, options, limits)
         }
         (SourceFormat::MarkdownTable, ConversionTarget::Marksheet) => {
-            let document = parse_with_extensions(source);
-            if document.parsed.resource_limit_exceeded() {
-                return Err(invalid_markdown_table_promotion_failure(&document));
-            }
-            if has_conversion_selection_options(options) {
-                return Err(markdown_table_promotion_failure(
-                    marksheet_convert::ConvertError::invalid_selection(
-                        "Markdown-table promotion does not accept CSV selection options",
-                    ),
-                ));
-            }
-            if document.parsed.workbook.is_some() && !document.parsed.has_errors() {
-                return promote_markdown_table(&document.parsed, limits);
-            }
-            Err(invalid_markdown_table_promotion_failure(&document))
+            promote_markdown_source(source, options, limits)
         }
         _ => Err(cli_conversion_failure(
             source_format,
@@ -276,6 +246,52 @@ fn perform_conversion(
             options,
         )),
     }
+}
+
+fn promote_aligned_source(
+    source: &[u8],
+    options: &ConvertOptions<'_>,
+    limits: marksheet_convert::ConversionLimits,
+) -> marksheet_convert::ConversionResult<Vec<u8>> {
+    let document = parse_with_extensions(source);
+    // Parser resource exhaustion is terminal and must not be hidden by a
+    // later option-shape rejection.
+    if document.parsed.resource_limit_exceeded() {
+        return Err(invalid_aligned_grid_promotion_failure(&document));
+    }
+    if has_conversion_selection_options(options) {
+        return Err(aligned_grid_promotion_failure(
+            marksheet_convert::ConvertError::invalid_selection(
+                "aligned-grid promotion does not accept CSV selection options",
+            ),
+        ));
+    }
+    if document.parsed.workbook.is_some() && !document.parsed.has_errors() {
+        return promote_aligned_grid(&document.parsed, limits);
+    }
+    Err(invalid_aligned_grid_promotion_failure(&document))
+}
+
+fn promote_markdown_source(
+    source: &[u8],
+    options: &ConvertOptions<'_>,
+    limits: marksheet_convert::ConversionLimits,
+) -> marksheet_convert::ConversionResult<Vec<u8>> {
+    let document = parse_with_extensions(source);
+    if document.parsed.resource_limit_exceeded() {
+        return Err(invalid_markdown_table_promotion_failure(&document));
+    }
+    if has_conversion_selection_options(options) {
+        return Err(markdown_table_promotion_failure(
+            marksheet_convert::ConvertError::invalid_selection(
+                "Markdown-table promotion does not accept CSV selection options",
+            ),
+        ));
+    }
+    if document.parsed.workbook.is_some() && !document.parsed.has_errors() {
+        return promote_markdown_table(&document.parsed, limits);
+    }
+    Err(invalid_markdown_table_promotion_failure(&document))
 }
 
 fn cli_conversion_failure(
@@ -924,9 +940,9 @@ fn print_conversion_report(report: &marksheet_convert::ConversionReport) -> Resu
 impl SourceFormat {
     fn descriptor(self) -> marksheet_convert::FormatDescriptor {
         match self {
-            Self::Marksheet => marksheet_convert::FormatDescriptor::marksheet_ir(),
-            Self::AlignedGrid => marksheet_convert::FormatDescriptor::marksheet_ir(),
-            Self::MarkdownTable => marksheet_convert::FormatDescriptor::marksheet_ir(),
+            Self::Marksheet | Self::AlignedGrid | Self::MarkdownTable => {
+                marksheet_convert::FormatDescriptor::marksheet_ir()
+            }
             Self::Xlsx => marksheet_convert::FormatDescriptor::xlsx(),
             Self::Csv => marksheet_convert::FormatDescriptor::csv(),
         }
