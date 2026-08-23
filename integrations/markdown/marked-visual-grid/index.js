@@ -7,6 +7,16 @@ import {
 
 const encoder = new TextEncoder();
 const REJECTED_CANDIDATE = Symbol("rejected visual-grid candidate");
+const htmlBlockStart = new RegExp(
+  "^ {0,3}(?:<!--|<\\?|<![A-Z]|<!\\[CDATA\\[|"
+    + "</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|"
+    + "col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|"
+    + "footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|"
+    + "link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|"
+    + "pre|script|search|section|style|summary|table|tbody|td|tfoot|th|thead|"
+    + "title|tr|track|ul)(?:[ \\t]|/?>|$)|<(?:script|pre|style|textarea)(?:[ \\t]|>|$))",
+  "i",
+);
 
 function escapeHtml(value) {
   return value
@@ -33,7 +43,8 @@ function encodedLineBytes(line) {
 }
 
 function markdownBlockStart(source) {
-  return /^(?: {0,3}(?:>{1}|#{1,6}(?:[ \t]|$)|(?:[*+-]|\d{1,9}[.)])(?:[ \t]|$)|`{3,}|~{3,})|(?: {4}|\t))/.test(source);
+  return /^(?: {0,3}(?:>|#{1,6}(?:[ \t]|$)|(?:[*+-]|\d{1,9}[.)])(?:[ \t]|$)|`{3,}|~{3,})|(?: {4}|\t))/.test(source)
+    || htmlBlockStart.test(source);
 }
 
 function tokenizeVisualGrid(source, limits) {

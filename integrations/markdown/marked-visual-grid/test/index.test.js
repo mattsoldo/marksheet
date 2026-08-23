@@ -77,6 +77,12 @@ test("honors heading, list, and blockquote boundaries and nested containers", ()
   const blockquote = markdown.parse("A │ B\n1 │ 2\n> Q │ R\n> 3 │ 4\n");
   assert.equal(blockquote.match(/marksheet-visual-grid/g)?.length, 2);
   assert.match(blockquote, /<blockquote>\n<table class="marksheet-visual-grid">/);
+
+  const html = markdown.parse(
+    'A │ B\n1 │ 2\n<script data-x="a │ b">\nx\n</script>\nC │ D\n3 │ 4\n',
+  );
+  assert.equal(html.match(/marksheet-visual-grid/g)?.length, 2);
+  assert.match(html, /<script data-x="a │ b">/);
 });
 
 test("rejects a whole candidate after malformed or over-limit grid continuations", () => {
@@ -141,4 +147,14 @@ test("does not re-enter a rejected candidate inside list scopes", () => {
   const reused = renderer();
   assert.doesNotMatch(reused.parse("A │ B\n1 │ 2 │ 3\n"), /marksheet-visual-grid/);
   assert.match(reused.parse("A │ B\n1 │ 2\n"), /marksheet-visual-grid/);
+
+  for (const boundary of [
+    '<script data-x="a │ b">\nx\n</script>\n',
+    "<!-- a │ b -->\n",
+  ]) {
+    const afterHtml = renderer().parse(
+      `A │ B\n1 │ 2\nbad │ wide │ x\n3 │ 4\n${boundary}C │ D\n5 │ 6\n`,
+    );
+    assert.equal(afterHtml.match(/marksheet-visual-grid/g)?.length, 1);
+  }
 });

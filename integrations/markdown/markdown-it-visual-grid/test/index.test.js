@@ -56,6 +56,12 @@ test("honors heading, list, and blockquote boundaries and nested containers", ()
   const blockquote = markdown.render("A │ B\n1 │ 2\n> Q │ R\n> 3 │ 4\n");
   assert.equal(blockquote.match(/marksheet-visual-grid/g)?.length, 2);
   assert.match(blockquote, /<blockquote>\n<table class="marksheet-visual-grid">/);
+
+  const html = new MarkdownIt({ html: true }).use(marksheetVisualGrid).render(
+    'A │ B\n1 │ 2\n<script data-x="a │ b">\nx\n</script>\nC │ D\n3 │ 4\n',
+  );
+  assert.equal(html.match(/marksheet-visual-grid/g)?.length, 2);
+  assert.match(html, /<script data-x="a │ b">/);
 });
 
 test("rejects a whole candidate after malformed or over-limit grid continuations", () => {
