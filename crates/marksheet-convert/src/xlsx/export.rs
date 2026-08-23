@@ -9,7 +9,7 @@ use std::{
 
 use marksheet_calc::formula::{
     A1Reference, Expr, ExprKind, ParseLimits, Reference, StructuredReference,
-    TableRegion as FormulaTableRegion, parse as parse_formula,
+    parse as parse_formula,
 };
 use marksheet_model::{
     CellError, Color, Coordinate, FillTarget, HorizontalAlignment, NameTarget, NumberFormat,
@@ -24,7 +24,10 @@ use crate::{
     FormatDescriptor, FormulaDisposition, formula_profile::validate_formula_expression,
 };
 
-use super::xml::{escape_attribute, escape_text, is_xml_character};
+use super::{
+    structured::{render_excel_column_selector, render_excel_structured_selector},
+    xml::{escape_attribute, escape_text, is_xml_character},
+};
 use crate::project::{
     ProjectedSheet, ProjectedTable, ProjectedWorkbook, RowGeometryWorkBudget, XLSX_MAX_COLUMN,
     XLSX_MAX_ROW, effective_column_runs, effective_row_heights, project,
@@ -99,7 +102,7 @@ fn export_xlsx_inner(
         ("_rels/.rels".to_owned(), root_relationships()),
         (
             "xl/workbook.xml".to_owned(),
-            workbook_xml(&projected, &sheet_labels, &table_names, &name_names)?,
+            workbook_xml(&projected, &sheet_labels, &table_names, &name_names, limits)?,
         ),
         (
             "xl/_rels/workbook.xml.rels".to_owned(),
@@ -203,6 +206,7 @@ fn workbook_xml(
     labels: &[String],
     table_names: &BTreeMap<String, String>,
     name_names: &BTreeMap<String, String>,
+    limits: ConversionLimits,
 ) -> Result<Vec<u8>, ConvertError> {
     let mut xml = format!(
         "{XML_HEADER}<workbook xmlns=\"{MAIN_NS}\" xmlns:r=\"{REL_NS}\"><workbookPr date1904=\"0\"/><sheets>"
@@ -225,7 +229,7 @@ fn workbook_xml(
                     "projected name has no deterministic export name",
                 )
             })?;
-            let target = name_target_formula(&name.target, projected, labels, table_names)?;
+            let target = name_target_formula(&name.target, projected, labels, table_names, limits)?;
             xml.push_str(&format!(
                 "<definedName name=\"{}\">{}</definedName>",
                 escape_attribute(export_name),
@@ -244,8 +248,9 @@ fn name_target_formula(
     workbook: &ProjectedWorkbook,
     labels: &[String],
     table_names: &BTreeMap<String, String>,
+    limits: ConversionLimits,
 ) -> Result<String, ConvertError> {
-    match target {
+    let target = match target {
         NameTarget::Cell(target) => {
             check_reference_coordinate(target.coordinate)?;
             let label = label_for_sheet(&target.sheet, workbook, labels)?;
@@ -272,9 +277,22 @@ fn name_target_formula(
                     format!("name refers to unresolved table {table}"),
                 )
             })?;
-            Ok(format!("{table}[{}]", header.replace(']', "]]")))
+            Ok(format!(
+                "{table}{}",
+                render_excel_column_selector(header).map_err(|error| {
+                    invalid_workbook(format!(
+                        "table-column name cannot be written as an Excel structured reference: {error}"
+                    ))
+                })?
+            ))
         }
+    }?;
+    if target.len() > limits.max_string_bytes {
+        return Err(resource(
+            "translated defined-name target exceeds the configured string limit",
+        ));
     }
+    Ok(target)
 }
 
 fn label_for_sheet<'a>(
@@ -998,7 +1016,15 @@ fn translate_formula(
         ConvertError::new(ConvertErrorCode::UnsupportedPackage, error.to_string())
     })?;
     let mut replacements = Vec::new();
-    collect_reference_replacements(&formula.expression, symbols, &mut replacements)?;
+    let mut replacement_bytes = 0_usize;
+    collect_reference_replacements(
+        &formula.expression,
+        symbols,
+        source.len(),
+        limits.max_string_bytes,
+        &mut replacement_bytes,
+        &mut replacements,
+    )?;
     replacements.sort_by_key(|(start, _, _)| *start);
     for pair in replacements.windows(2) {
         if pair[0].1 > pair[1].0 {
@@ -1008,34 +1034,75 @@ fn translate_formula(
             ));
         }
     }
-    let mut translated = source.to_owned();
-    for (start, end, replacement) in replacements.into_iter().rev() {
-        if end > translated.len()
+    // The portable source includes `=` while XLSX stores only its body. A
+    // saturating increment keeps `usize::MAX` usable as the conventional
+    // effectively-unbounded public limit.
+    let maximum_source_length = limits.max_string_bytes.saturating_add(1);
+    let mut translated = String::with_capacity(source.len());
+    let mut copied_end = 0;
+    for (start, end, replacement) in replacements {
+        if end > source.len()
             || start > end
-            || !translated.is_char_boundary(start)
-            || !translated.is_char_boundary(end)
+            || start < copied_end
+            || !source.is_char_boundary(start)
+            || !source.is_char_boundary(end)
         {
             return Err(ConvertError::new(
                 ConvertErrorCode::Internal,
                 "formula reference span is outside its source",
             ));
         }
-        translated.replace_range(start..end, &replacement);
+        append_translated_formula_fragment(
+            &mut translated,
+            &source[copied_end..start],
+            maximum_source_length,
+        )?;
+        append_translated_formula_fragment(&mut translated, &replacement, maximum_source_length)?;
+        copied_end = end;
     }
-    translated
-        .strip_prefix('=')
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            ConvertError::new(
-                ConvertErrorCode::InvalidWorkbook,
-                "formula source is missing its leading equals sign",
-            )
-        })
+    append_translated_formula_fragment(
+        &mut translated,
+        &source[copied_end..],
+        maximum_source_length,
+    )?;
+    let body = translated.strip_prefix('=').ok_or_else(|| {
+        ConvertError::new(
+            ConvertErrorCode::InvalidWorkbook,
+            "formula source is missing its leading equals sign",
+        )
+    })?;
+    if body.len() > limits.max_string_bytes {
+        return Err(resource(
+            "translated formula exceeds the configured formula string limit",
+        ));
+    }
+    Ok(body.to_owned())
+}
+
+fn append_translated_formula_fragment(
+    translated: &mut String,
+    fragment: &str,
+    maximum_source_length: usize,
+) -> Result<(), ConvertError> {
+    let length = translated
+        .len()
+        .checked_add(fragment.len())
+        .ok_or_else(|| resource("translated formula string length overflow"))?;
+    if length > maximum_source_length {
+        return Err(resource(
+            "translated formula exceeds the configured formula string limit",
+        ));
+    }
+    translated.push_str(fragment);
+    Ok(())
 }
 
 fn collect_reference_replacements(
     expression: &Expr,
     symbols: &FormulaSymbols,
+    source_bytes: usize,
+    maximum_body_bytes: usize,
+    replacement_bytes: &mut usize,
     output: &mut Vec<(usize, usize, String)>,
 ) -> Result<(), ConvertError> {
     match &expression.kind {
@@ -1046,18 +1113,61 @@ fn collect_reference_replacements(
             let end = usize::try_from(expression.span.end).map_err(|_| {
                 ConvertError::new(ConvertErrorCode::Internal, "formula span exceeds usize")
             })?;
-            output.push((start, end, render_excel_reference(reference, symbols)?));
+            let replacement = render_excel_reference(reference, symbols)?;
+            *replacement_bytes = replacement_bytes
+                .checked_add(replacement.len())
+                .ok_or_else(|| resource("translated formula replacement length overflow"))?;
+            // Before retaining every rendered replacement, prove that their
+            // total can still fit beside a source-sized collection of spans in
+            // the final bounded formula. This keeps a source at the configured
+            // limit from allocating unbounded identifier/header expansions.
+            let replacement_budget =
+                source_bytes.saturating_add(maximum_body_bytes.saturating_add(1));
+            if *replacement_bytes > replacement_budget {
+                return Err(resource(
+                    "translated formula exceeds the configured formula string limit",
+                ));
+            }
+            output.push((start, end, replacement));
         }
         ExprKind::Unary { operand, .. } => {
-            collect_reference_replacements(operand, symbols, output)?;
+            collect_reference_replacements(
+                operand,
+                symbols,
+                source_bytes,
+                maximum_body_bytes,
+                replacement_bytes,
+                output,
+            )?;
         }
         ExprKind::Binary { left, right, .. } => {
-            collect_reference_replacements(left, symbols, output)?;
-            collect_reference_replacements(right, symbols, output)?;
+            collect_reference_replacements(
+                left,
+                symbols,
+                source_bytes,
+                maximum_body_bytes,
+                replacement_bytes,
+                output,
+            )?;
+            collect_reference_replacements(
+                right,
+                symbols,
+                source_bytes,
+                maximum_body_bytes,
+                replacement_bytes,
+                output,
+            )?;
         }
         ExprKind::Call { call } => {
             for argument in &call.arguments {
-                collect_reference_replacements(argument, symbols, output)?;
+                collect_reference_replacements(
+                    argument,
+                    symbols,
+                    source_bytes,
+                    maximum_body_bytes,
+                    replacement_bytes,
+                    output,
+                )?;
             }
         }
         ExprKind::Literal { .. } => {}
@@ -1114,27 +1224,28 @@ fn render_excel_reference(
             Ok,
         ),
         Reference::Structured(reference) => match reference {
-            StructuredReference::Column { table, header } => Ok(format!(
-                "{}[{}]",
+            StructuredReference::Column { table, .. }
+            | StructuredReference::Region { table, .. } => Ok(format!(
+                "{}{}",
                 mapped_table_name(table, symbols)?,
-                header.replace(']', "]]"),
+                render_excel_structured_selector(reference).map_err(|error| {
+                    invalid_workbook(format!(
+                        "formula structured reference cannot be written to Excel: {error}"
+                    ))
+                })?,
             )),
-            StructuredReference::Region { table, region } => Ok(format!(
-                "{}[{}]",
-                mapped_table_name(table, symbols)?,
-                match region {
-                    FormulaTableRegion::Headers => "#Headers",
-                    FormulaTableRegion::Data => "#Data",
-                }
-            )),
-            StructuredReference::CurrentRow { table, header } => Ok(format!(
-                "{}[@{}]",
+            StructuredReference::CurrentRow { table, .. } => Ok(format!(
+                "{}{}",
                 table
                     .as_ref()
                     .map(|table| mapped_table_name(table, symbols))
                     .transpose()?
                     .unwrap_or_default(),
-                header.replace(']', "]]"),
+                render_excel_structured_selector(reference).map_err(|error| {
+                    invalid_workbook(format!(
+                        "formula structured reference cannot be written to Excel: {error}"
+                    ))
+                })?,
             )),
         },
     }
@@ -2039,5 +2150,192 @@ mod tests {
             .expect_err("XML has no spelling for a C0 control other than tab, LF, and CR");
         assert_eq!(failure.error.code, ConvertErrorCode::UnsupportedPackage);
         assert!(failure.error.message.contains("control character"));
+    }
+
+    #[test]
+    fn edge_space_table_headers_are_rejected_only_when_structured_referenced() {
+        for header in [" leading", "trailing "] {
+            let table = TableId::parse("sales").unwrap();
+            let workbook = Workbook {
+                sheets: vec![Sheet {
+                    id: SheetId::parse("data").unwrap(),
+                    label: "Data".to_owned(),
+                    items: vec![SheetItem::Table(Table {
+                        id: table.clone(),
+                        block: Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![vec![Cell::new(Value::Text(header.to_owned()))]],
+                        )
+                        .unwrap(),
+                        origin: None,
+                    })],
+                    origin: None,
+                }],
+                ..Workbook::default()
+            };
+            let exported = export_xlsx(&workbook, ConversionLimits::default()).unwrap();
+            assert!(exported.report.is_lossless(), "{header:?}");
+            assert!(
+                crate::import_xlsx(&exported.value, ConversionLimits::default()).is_ok(),
+                "{header:?}"
+            );
+
+            let mut formula_workbook = workbook.clone();
+            formula_workbook.sheets[0].items.push(SheetItem::Block(
+                Block::new(
+                    Coordinate::parse("C1").unwrap(),
+                    vec![vec![Cell::new(Value::Formula(
+                        FormulaSource::new(format!("=sales[{header}]")).unwrap(),
+                    ))]],
+                )
+                .unwrap(),
+            ));
+            let error = export_xlsx(&formula_workbook, ConversionLimits::default()).unwrap_err();
+            assert_eq!(
+                error.error.code,
+                ConvertErrorCode::InvalidWorkbook,
+                "{header:?}"
+            );
+            assert!(
+                error.error.message.contains("structured reference"),
+                "{header:?}: {error:?}"
+            );
+
+            let mut name_workbook = workbook;
+            name_workbook.names.push(Name {
+                id: NameId::parse("selected").unwrap(),
+                target: NameTarget::TableColumn {
+                    table,
+                    header: header.to_owned(),
+                },
+                origin: None,
+            });
+            let error = export_xlsx(&name_workbook, ConversionLimits::default()).unwrap_err();
+            assert_eq!(
+                error.error.code,
+                ConvertErrorCode::InvalidWorkbook,
+                "{header:?}"
+            );
+            assert!(
+                error.error.message.contains("structured reference"),
+                "{header:?}: {error:?}"
+            );
+        }
+
+        // Marksheet projection already rejects an empty table header before
+        // XLSX emission; the codec separately guards that same invariant.
+        let empty = Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![SheetItem::Table(Table {
+                    id: TableId::parse("sales").unwrap(),
+                    block: Block::new(
+                        Coordinate::parse("A1").unwrap(),
+                        vec![vec![Cell::new(Value::Text(String::new()))]],
+                    )
+                    .unwrap(),
+                    origin: None,
+                })],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+        assert_eq!(
+            export_xlsx(&empty, ConversionLimits::default())
+                .unwrap_err()
+                .error
+                .code,
+            ConvertErrorCode::InvalidWorkbook
+        );
+    }
+
+    #[test]
+    fn structured_selector_encoding_obeys_the_post_translation_formula_limit() {
+        let formula = "=SUM(sales[#Items],sales[#Items])";
+        let source = Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Table(Table {
+                        id: TableId::parse("sales").unwrap(),
+                        block: Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![
+                                vec![Cell::new(Value::Text("#Items".to_owned()))],
+                                vec![Cell::new(Value::Number(1.0))],
+                            ],
+                        )
+                        .unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("C1").unwrap(),
+                            vec![vec![Cell::new(Value::Formula(
+                                FormulaSource::new(formula).unwrap(),
+                            ))]],
+                        )
+                        .unwrap(),
+                    ),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+        let error = export_xlsx(
+            &source,
+            ConversionLimits {
+                max_string_bytes: formula.len(),
+                ..ConversionLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.error.code, ConvertErrorCode::ResourceLimit);
+        assert!(error.error.message.contains("translated formula"));
+    }
+
+    #[test]
+    fn structured_name_target_encoding_obeys_the_string_limit() {
+        let table = TableId::parse("sales").unwrap();
+        let source = Workbook {
+            names: vec![Name {
+                id: NameId::parse("items").unwrap(),
+                target: NameTarget::TableColumn {
+                    table: table.clone(),
+                    header: "#Items".to_owned(),
+                },
+                origin: None,
+            }],
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![SheetItem::Table(Table {
+                    id: table,
+                    block: Block::new(
+                        Coordinate::parse("A1").unwrap(),
+                        vec![
+                            vec![Cell::new(Value::Text("#Items".to_owned()))],
+                            vec![Cell::new(Value::Number(1.0))],
+                        ],
+                    )
+                    .unwrap(),
+                    origin: None,
+                })],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+        let error = export_xlsx(
+            &source,
+            ConversionLimits {
+                max_string_bytes: 13,
+                ..ConversionLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.error.code, ConvertErrorCode::ResourceLimit);
+        assert!(error.error.message.contains("defined-name target"));
     }
 }

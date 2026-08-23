@@ -1756,6 +1756,61 @@ The report MUST mark this as a lossy `portable_formulas` translation, retract
 any superseded exact formula claim, and preserve independent formula-mode loss
 evidence.
 
+XLSX and Marksheet use different structured-selector escape grammars. In an
+XLSX selector, an apostrophe escapes literal `'`, `[`, `]`, `#`, and `@` in a
+column header; in Marksheet only a closing bracket is doubled. An XLSX importer
+MUST decode a complete XLSX selector to its typed column, region, or
+current-row meaning before rendering portable source. In particular,
+`sales['#Items]` is the column named `#Items`, not text beginning with an
+apostrophe, while unescaped `sales[#Data]` and `sales[#Headers]` remain
+regions. The empty selector `sales[]` means `sales[#Data]`; the representable
+nested spellings `sales[[Header]]`, `[@[Header]]`,
+`sales[[#Data],[Header]]`, and `sales[[#This Row],[Header]]` lower to the same
+typed simple column or current-row selectors. A multi-item selector without a
+portable equivalent, malformed apostrophe escaping, or an escaped column whose
+Marksheet spelling would be retyped as a region (`#Data` or `#Headers`) or a
+current-row selector (a leading `@`) MUST use the existing unsupported-formula
+cache/replacement path with formula-loss evidence; it MUST NOT silently change
+the selector kind or report an exact formula translation. Typed table-column
+defined-name targets remain eligible because they retain their column kind
+outside portable formula text.
+
+ASCII readability spaces immediately inside an XLSX selector bracket level are
+syntax, not header data: for example, `sales[ Amount ]` and
+`sales[[#Data], [ Amount ]]` select `Amount`. Export still rejects a typed
+header that begins or ends with ASCII space because Excel cannot emit that as a
+literal simple-column header.
+
+Where an XLSX table header is resolvable, lookup MUST prefer an exact spelling
+and otherwise use the unique Unicode-lowercased declared header, retaining
+that declaration spelling in portable formulas and table-column name targets.
+If canonicalizing a portable column would retype it as `#Data`, `#Headers`, or
+a current-row selector, that formula node MUST instead become typed `#REF!`;
+a typed table-column name target remains eligible. An ambiguous folded
+inventory is not a valid resolution.
+
+An XLSX writer MUST render typed column headers with XLSX apostrophe escapes
+in formula cells, calculated-column bodies, fills, and table-column defined
+names. It MUST preserve unescaped `#Data` and `#Headers` only for typed
+regions. A source table-column reference whose header is empty or begins or
+ends with an ASCII space MUST be rejected for XLSX export rather than emitted
+as an invalid simple selector. The converter MUST apply its formula-string
+resource limit after spelling translation as well as before it; a post-
+translation overflow is a resource-limit error, not an unsupported-formula
+cache fallback.
+
+In an XLSX calculated column, a plain `[Header]` or `table[Header]` selector
+can take Excel implicit-intersection semantics that differ from Marksheet's
+table-range semantics. An importer MUST retain explicit current-row `@`
+selectors when otherwise eligible, but MUST NOT present a calculated-column
+formula containing a plain table-column selector as an exact Marksheet fill.
+It MUST omit that fill and translate affected retained body selector nodes to
+`#REF!` with formula-loss evidence, preserving enclosing portable expressions.
+Only body cells that carried an XLSX formula record may be reconstructed from
+the declaration; scalar-only table cells remain scalar. Any reconstructed
+formula uses the original body's relative-A1 position, and counts against the
+same configured formula resource budget as the source formula record.
+
 An explicit `totalsRowShown=false` with a zero count is inert and MUST NOT by
 itself make conversion lossy.
 

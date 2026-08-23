@@ -390,6 +390,66 @@ impl ConversionReport {
                 || !event.locations.iter().all(&covers)
         });
     }
+    /// Withdraws single-cell outcomes for several features and sheets in one
+    /// indexed pass. Converters can accumulate later semantic corrections for
+    /// a whole workbook without repeatedly scanning its growing report.
+    pub(crate) fn retract_cells_for_feature_groups(
+        &mut self,
+        features: &[ConversionFeature],
+        cells: &std::collections::BTreeMap<SheetId, std::collections::BTreeSet<String>>,
+    ) {
+        let features: std::collections::BTreeSet<_> =
+            features.iter().cloned().map(String::from).collect();
+        let mut retracted_details = std::collections::BTreeMap::<
+            SheetId,
+            std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+        >::new();
+        self.outcomes.retain(|event| {
+            let Some(ConversionLocation::Cell {
+                sheet: candidate_sheet,
+                cell,
+            }) = event.locations.as_slice().first()
+            else {
+                return true;
+            };
+            let superseded = features.contains(&event.feature)
+                && event.locations.len() == 1
+                && cells
+                    .get(candidate_sheet)
+                    .is_some_and(|sheet_cells| sheet_cells.contains(cell));
+            if superseded {
+                if let Some(detail) = &event.detail {
+                    retracted_details
+                        .entry(candidate_sheet.clone())
+                        .or_default()
+                        .entry(cell.clone())
+                        .or_default()
+                        .insert(detail.clone());
+                }
+            }
+            !superseded
+        });
+        if retracted_details.is_empty() {
+            return;
+        }
+        self.diagnostics.retain(|diagnostic| {
+            if diagnostic.code != "MS4102" || diagnostic.locations.len() != 1 {
+                return true;
+            }
+            let Some(ConversionLocation::Cell {
+                sheet: candidate_sheet,
+                cell,
+            }) = diagnostic.locations.first()
+            else {
+                return true;
+            };
+            !retracted_details
+                .get(candidate_sheet)
+                .and_then(|sheet_details| sheet_details.get(cell))
+                .is_some_and(|details| details.contains(&diagnostic.message))
+        });
+        self.recompute_fidelity();
+    }
     /// Rederives fidelity from the surviving outcomes. Fidelity is evidence,
     /// never independent state, so retracting the only lossy outcome has to
     /// restore `Lossless` rather than leave the report claiming a loss it can
@@ -1167,6 +1227,42 @@ mod tests {
         assert_eq!(report.diagnostics().len(), 1);
         assert_eq!(report.diagnostics()[0].locations, [neighbor]);
         assert_eq!(report.fidelity(), Fidelity::Lossy);
+    }
+
+    #[test]
+    fn bulk_cell_retraction_keeps_range_evidence_and_removes_matching_diagnostics() {
+        let sheet = SheetId::parse("summary").unwrap();
+        let cells = std::collections::BTreeSet::from(["A3".to_owned(), "A4".to_owned()]);
+        let first = ConversionLocation::cell(sheet.clone(), Coordinate::parse("A3").unwrap());
+        let second = ConversionLocation::cell(sheet.clone(), Coordinate::parse("A4").unwrap());
+        let range = ConversionLocation::range(sheet.clone(), Range::parse("A3:A4").unwrap());
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        for location in [first, second] {
+            report.approximate(
+                ConversionEvent::new(ConversionFeature::Formula, "cached formula body")
+                    .at(location)
+                    .formula(FormulaDisposition::Replaced),
+            );
+        }
+        report.approximate(
+            ConversionEvent::new(ConversionFeature::Formula, "array storage mode remains")
+                .at(range.clone())
+                .formula(FormulaDisposition::Replaced),
+        );
+
+        report.retract_cells_for_feature_groups(
+            &[ConversionFeature::Formula],
+            &std::collections::BTreeMap::from([(sheet, cells)]),
+        );
+
+        assert_eq!(report.outcomes().len(), 1);
+        assert_eq!(report.outcomes()[0].locations, [range]);
+        assert_eq!(report.diagnostics().len(), 1);
+        assert_eq!(
+            report.diagnostics()[0].locations,
+            report.outcomes()[0].locations
+        );
     }
 
     #[test]

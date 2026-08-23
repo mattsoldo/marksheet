@@ -36,6 +36,10 @@ use crate::{
 
 use super::{
     package::{Package, RelationshipKind},
+    structured::{
+        ExcelStructuredSelector, StructuredSelectorError, decode_excel_structured_selector,
+        render_portable_selector,
+    },
     xml::{
         attribute, invalid, is_xml_character, local_name, required_attribute, resource,
         xlsx_location,
@@ -71,6 +75,43 @@ struct WorkbookInfo {
 struct ImportedCell {
     value: Value,
     style: usize,
+    /// Retain whether the OOXML cell carried an `<f>` record even if its
+    /// formula was conservatively recovered as a scalar or typed error.
+    /// Calculated-column containment may only synthesize a replacement for
+    /// such formula-bearing cells; table metadata must not turn unrelated
+    /// body values into formulas.
+    has_formula: bool,
+}
+
+/// Exact and Unicode-folded table-header inventory. Build it once from each
+/// table declaration so case-insensitive Excel lookup does not rescan every
+/// column for every formula reference.
+#[derive(Clone, Debug, Default)]
+struct TableHeaderIndex {
+    exact: BTreeSet<String>,
+    folded: BTreeMap<String, Option<String>>,
+}
+
+impl FromIterator<String> for TableHeaderIndex {
+    fn from_iter<T: IntoIterator<Item = String>>(iter: T) -> Self {
+        let mut headers = Self::default();
+        for header in iter {
+            let folded = header.to_lowercase();
+            match headers.folded.entry(folded) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(Some(header.clone()));
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry)
+                    if entry.get().as_ref() != Some(&header) =>
+                {
+                    entry.insert(None);
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {}
+            }
+            headers.exact.insert(header);
+        }
+        headers
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -135,6 +176,10 @@ struct CellBuilder {
     inline_text: String,
     has_value: bool,
     has_formula: bool,
+    /// Whether the OOXML record originally contained a direct `<f>` child.
+    /// `has_formula` may be cleared while routing an unsupported shape through
+    /// scalar recovery, but table containment still needs the source fact.
+    source_has_formula: bool,
     formula_kind: Option<String>,
     shared_formula_index: Option<u32>,
     shared_formula_range: Option<Range>,
@@ -429,9 +474,10 @@ fn import_xlsx_inner(
     // deliberately contains only tables Marksheet can represent.
     let mut raw_table_display_names = BTreeSet::new();
     let mut table_name_map = BTreeMap::<String, TableId>::new();
-    let mut table_headers = BTreeMap::<TableId, BTreeSet<String>>::new();
+    let mut table_headers = BTreeMap::<TableId, TableHeaderIndex>::new();
     let mut fill_outcomes = FillOutcomes::new();
     let mut current_row_rewrites = CurrentRowFormulaRewrites::default();
+    let mut implicit_intersection_rewrites = ImplicitIntersectionFormulaRewrites::default();
     let mut sheets = Vec::with_capacity(workbook_info.sheets.len());
     let mut total_cells = 0_u64;
     let mut total_formulas = 0_u64;
@@ -652,6 +698,15 @@ fn import_xlsx_inner(
             ));
         }
 
+        // The worksheet is parsed once, while its tables are materialized
+        // below. Keep formula provenance indexed once per sheet so an
+        // adversarial workbook cannot turn one cell inventory scan into one
+        // scan per table.
+        let formula_bearing_cells: BTreeSet<_> = worksheet
+            .cells
+            .iter()
+            .filter_map(|(coordinate, cell)| cell.has_formula.then_some(*coordinate))
+            .collect();
         let mut table_cells = BTreeSet::new();
         let mut items = Vec::new();
         for (mut table, part) in imported_tables {
@@ -840,15 +895,40 @@ fn import_xlsx_inner(
                     );
                     continue;
                 }
-                let translated = translate_excel_formula(formula, formula_names);
+                let translated = translate_excel_formula(
+                    formula,
+                    formula_names,
+                    limits.max_string_bytes,
+                    Some(&table_id),
+                )
+                .map_err(|()| {
+                    resource(
+                        &part,
+                        "translated formula exceeds the configured formula string limit",
+                    )
+                })?;
                 // A calculated-column body Marksheet cannot parse is unsupported
                 // content in one column, not a broken package: the column keeps
                 // the values Excel cached and only the @fill is dropped, exactly
                 // as for a body that parses but leaves the portable profile.
-                let parsed = match parse_portable_formula(&translated, limits) {
-                    Ok(parsed) => parsed,
-                    Err(error) => {
+                let parsed = match translated.selector_error {
+                    Some(error) => {
                         report.approximate(
+                            ConversionEvent::new(
+                                ConversionFeature::Formula,
+                                format!(
+                                    "calculated-column formula has an unrepresentable Excel structured-reference selector ({error}) and was not converted to @fill"
+                                ),
+                            )
+                            .formula(FormulaDisposition::Replaced)
+                            .at(xlsx_location(&part, Some(header))),
+                        );
+                        continue;
+                    }
+                    None => match parse_portable_formula(&translated.source, limits) {
+                        Ok(parsed) => parsed,
+                        Err(error) => {
+                            report.approximate(
                             ConversionEvent::new(
                                 ConversionFeature::Formula,
                                 format!(
@@ -858,8 +938,9 @@ fn import_xlsx_inner(
                             .formula(FormulaDisposition::Replaced)
                             .at(xlsx_location(&part, Some(header))),
                         );
-                        continue;
-                    }
+                            continue;
+                        }
+                    },
                 };
                 if !formula_references_in_xlsx_grid(&parsed.expression) {
                     return Err(invalid(
@@ -880,7 +961,36 @@ fn import_xlsx_inner(
                     );
                     continue;
                 }
-                let formula = FormulaSource::new(translated).map_err(|error| {
+                // In an Excel calculated column, a bare or qualified column
+                // selector can be implicitly intersected with the current row.
+                // Marksheet gives a column selector range semantics instead.
+                // Keep explicit `[@Header]` selectors, but decline the
+                // ambiguous shape rather than creating an exact-looking @fill
+                // with a different dependency graph.
+                if expression_contains_structured_column(&parsed.expression) {
+                    implicit_intersection_rewrites.record_many(
+                        &sheet_ids[sheet_index],
+                        replace_calculated_column_structured_references(
+                            &mut cells,
+                            table.range,
+                            column_index,
+                            &part,
+                            limits,
+                            &formula_bearing_cells,
+                            translated.source.as_str(),
+                        )?,
+                    );
+                    report.approximate(
+                        ConversionEvent::new(
+                            ConversionFeature::Formula,
+                            "calculated-column formula uses an Excel table-column selector with implicit-intersection semantics and was not converted to @fill",
+                        )
+                        .formula(FormulaDisposition::Replaced)
+                        .at(xlsx_location(&part, Some(header))),
+                    );
+                    continue;
+                }
+                let formula = FormulaSource::new(translated.source).map_err(|error| {
                     invalid(
                         &part,
                         &format!("invalid calculated-column formula: {error}"),
@@ -1011,7 +1121,6 @@ fn import_xlsx_inner(
                 )),
             );
         }
-
         for (coordinate, imported) in &worksheet.cells {
             if !table_cells.contains(coordinate) {
                 items.push(SheetItem::Block(
@@ -1078,6 +1187,7 @@ fn import_xlsx_inner(
         .at(xlsx_location(&workbook_part, None)));
     }
 
+    implicit_intersection_rewrites.apply(&mut report);
     current_row_rewrites.apply(&mut report);
 
     let (styles, style_ids) = style_interner.finish(styles_part_name)?;
@@ -2907,6 +3017,7 @@ fn parse_worksheet(
                     b"f" if direct_cell_child => {
                         if let Some(cell) = &mut cell {
                             cell.has_formula = true;
+                            cell.source_has_formula = true;
                             cell.formula_kind = attribute(&reader, &element, b"t", part)?;
                             cell.shared_formula_index = shared_formula_index(
                                 &reader,
@@ -3071,6 +3182,7 @@ fn parse_worksheet(
                     b"f" if direct_cell_child => {
                         if let Some(cell) = &mut cell {
                             cell.has_formula = true;
+                            cell.source_has_formula = true;
                             cell.formula_kind = attribute(&reader, &element, b"t", part)?;
                             cell.shared_formula_index = shared_formula_index(
                                 &reader,
@@ -3382,6 +3494,7 @@ fn parse_worksheet(
                                     &mut worksheet,
                                     coordinate,
                                     value,
+                                    builder.source_has_formula,
                                     builder.style,
                                     context.styles,
                                     part,
@@ -3460,6 +3573,7 @@ fn parse_worksheet(
                                 &mut worksheet,
                                 coordinate,
                                 value,
+                                builder.source_has_formula,
                                 builder.style,
                                 context.styles,
                                 part,
@@ -3877,8 +3991,17 @@ fn formula_is_portable(
     part: &str,
     limits: ConversionLimits,
 ) -> Result<bool, ConvertError> {
-    let source = translate_excel_formula(formula, formula_names);
-    let Ok(parsed) = parse_portable_formula(&source, limits) else {
+    let translated = translate_excel_formula(formula, formula_names, limits.max_string_bytes, None)
+        .map_err(|()| {
+            resource(
+                part,
+                "translated formula exceeds the configured formula string limit",
+            )
+        })?;
+    if translated.selector_error.is_some() {
+        return Ok(false);
+    }
+    let Ok(parsed) = parse_portable_formula(&translated.source, limits) else {
         return Ok(false);
     };
     if !formula_references_in_xlsx_grid(&parsed.expression) {
@@ -3952,6 +4075,7 @@ fn resolve_shared_formulas(
                     worksheet,
                     coordinate,
                     value,
+                    builder.source_has_formula,
                     builder.style,
                     context.styles,
                     part,
@@ -3969,6 +4093,7 @@ fn resolve_shared_formulas(
                     worksheet,
                     coordinate,
                     value,
+                    builder.source_has_formula,
                     builder.style,
                     context.styles,
                     part,
@@ -3996,6 +4121,7 @@ fn resolve_shared_formulas(
             worksheet,
             coordinate,
             value,
+            builder.source_has_formula,
             builder.style,
             context.styles,
             part,
@@ -4083,6 +4209,7 @@ fn resolve_shared_formulas(
             worksheet,
             coordinate,
             value,
+            builder.source_has_formula,
             builder.style,
             context.styles,
             part,
@@ -4178,20 +4305,36 @@ fn cell_value(
     report: &mut ConversionReport,
 ) -> Result<Value, ConvertError> {
     if !formula.is_empty() {
-        let source = translate_excel_formula(formula, formula_names);
-        let parsed = parse_portable_formula(&source, limits);
-        if parsed
-            .as_ref()
-            .is_ok_and(|formula| !formula_references_in_xlsx_grid(&formula.expression))
-        {
+        let translated =
+            translate_excel_formula(formula, formula_names, limits.max_string_bytes, None)
+                .map_err(|()| {
+                    resource(
+                        part,
+                        "translated formula exceeds the configured formula string limit",
+                    )
+                })?;
+        let source = translated.source;
+        let selector_error = translated.selector_error;
+        check_translated_formula_limit(&source, part, limits)?;
+        let parsed = selector_error
+            .is_none()
+            .then(|| parse_portable_formula(&source, limits));
+        if parsed.as_ref().is_some_and(|result| {
+            result
+                .as_ref()
+                .is_ok_and(|formula| !formula_references_in_xlsx_grid(&formula.expression))
+        }) {
             return Err(invalid(part, "formula reference exceeds the XLSX grid")
                 .at(ConversionLocation::cell(sheet.clone(), coordinate)));
         }
         let profile_error = parsed
             .as_ref()
-            .ok()
+            .and_then(|result| result.as_ref().ok())
             .and_then(|formula| validate_formula_expression(&formula.expression).err());
-        if parsed.is_err() || profile_error.is_some() {
+        if selector_error.is_some()
+            || parsed.as_ref().is_some_and(Result::is_err)
+            || profile_error.is_some()
+        {
             let replacement = if profile_error
                 .as_ref()
                 .is_some_and(FormulaProfileError::is_invalid_arity)
@@ -4200,9 +4343,14 @@ fn cell_value(
             } else {
                 CellError::Name
             };
-            let reason = profile_error.as_ref().map_or_else(
-                || "formula is outside portable-a1@1 syntax".to_owned(),
-                ToString::to_string,
+            let reason = selector_error.map_or_else(
+                || {
+                    profile_error.as_ref().map_or_else(
+                        || "formula is outside portable-a1@1 syntax".to_owned(),
+                        ToString::to_string,
+                    )
+                },
+                |error| format!("unrepresentable Excel structured-reference selector ({error})"),
             );
             if has_value && matches!(formula_kind, None | Some("normal")) {
                 report.approximate(
@@ -4461,6 +4609,23 @@ fn parse_portable_formula(
     )
 }
 
+/// Formula text can expand when an XLSX spelling is rewritten to generated
+/// Marksheet IDs. It is not an unsupported-formula fallback: exceeding the
+/// configured post-translation bound is a conversion resource failure.
+fn check_translated_formula_limit(
+    source: &str,
+    part: &str,
+    limits: ConversionLimits,
+) -> Result<(), ConvertError> {
+    if source.len() > limits.max_string_bytes {
+        return Err(resource(
+            part,
+            "translated formula exceeds the configured formula string limit",
+        ));
+    }
+    Ok(())
+}
+
 fn formula_references_in_xlsx_grid(expression: &Expr) -> bool {
     match &expression.kind {
         ExprKind::Literal { .. } => true,
@@ -4480,6 +4645,298 @@ fn formula_references_in_xlsx_grid(expression: &Expr) -> bool {
             formula_references_in_xlsx_grid(left) && formula_references_in_xlsx_grid(right)
         }
         ExprKind::Call { call } => call.arguments.iter().all(formula_references_in_xlsx_grid),
+    }
+}
+
+/// A table-column expression inside a calculated-column formula is ambiguous:
+/// Excel may implicitly intersect it with the row being filled, while portable
+/// Marksheet always evaluates it as a table range. Explicit current-row
+/// selectors are typed separately and remain safe to import as fills.
+fn expression_contains_structured_column(expression: &Expr) -> bool {
+    match &expression.kind {
+        ExprKind::Literal { .. } => false,
+        ExprKind::Reference { reference } => matches!(
+            reference,
+            marksheet_calc::formula::Reference::Structured(
+                marksheet_calc::formula::StructuredReference::Column { .. }
+            )
+        ),
+        ExprKind::Unary { operand, .. } => expression_contains_structured_column(operand),
+        ExprKind::Binary { left, right, .. } => {
+            expression_contains_structured_column(left)
+                || expression_contains_structured_column(right)
+        }
+        ExprKind::Call { call } => call
+            .arguments
+            .iter()
+            .any(expression_contains_structured_column),
+    }
+}
+
+/// A calculated-column declaration applies its formula semantics to each body
+/// cell. When its plain column selector is ambiguous between Excel implicit
+/// intersection and Marksheet range evaluation, lower those matching body
+/// formulas too; merely omitting the `@fill` would leave live formulas with
+/// the wrong dependency graph in the retained table cells.
+#[allow(clippy::too_many_arguments)]
+fn replace_calculated_column_structured_references(
+    cells: &mut [Vec<Cell>],
+    table_range: Range,
+    column_index: usize,
+    part: &str,
+    limits: ConversionLimits,
+    formula_bearing_cells: &BTreeSet<Coordinate>,
+    declaration_formula: &str,
+) -> Result<BTreeSet<String>, ConvertError> {
+    let mut parsed = parse_portable_formula(declaration_formula, limits).map_err(|error| {
+        ConvertError::new(
+            ConvertErrorCode::Internal,
+            format!(
+                "imported calculated-column formula could not be reparsed for implicit-intersection lowering: {error}"
+            ),
+        )
+    })?;
+    if !replace_structured_column_references(&mut parsed.expression) {
+        return Err(ConvertError::new(
+            ConvertErrorCode::Internal,
+            "calculated-column selector did not lower to a structured column reference",
+        ));
+    }
+    let rewritten = format_formula(&parsed).map_err(|error| {
+        ConvertError::new(
+            ConvertErrorCode::Internal,
+            format!(
+                "calculated-column formula could not be formatted after implicit-intersection lowering: {error}"
+            ),
+        )
+    })?;
+    if rewritten.len() > limits.max_string_bytes {
+        return Err(resource(
+            part,
+            "calculated-column formula rewrite exceeds the formula string limit",
+        ));
+    }
+    let declaration_formula = FormulaSource::new(rewritten).map_err(|error| {
+        ConvertError::new(
+            ConvertErrorCode::Internal,
+            format!("calculated-column formula rewrite is not a model formula: {error}"),
+        )
+    })?;
+    let declaration_origin = cell_offset(table_range.start, column_index, 1)?;
+    let mut rewritten_cells = BTreeSet::new();
+    for (row_offset, row) in cells.iter_mut().enumerate().skip(1) {
+        let cell = row.get_mut(column_index).ok_or_else(|| {
+            ConvertError::new(
+                ConvertErrorCode::Internal,
+                "calculated column is outside its rectangular table cells",
+            )
+        })?;
+        let coordinate = cell_offset(table_range.start, column_index, row_offset)?;
+        if !formula_bearing_cells.contains(&coordinate) {
+            continue;
+        }
+        let replacement = match &mut cell.value {
+            // Preserve a physical body formula's row-relative A1 spelling
+            // whenever it can itself be lowered safely. Excel may store the
+            // expanded calculated-column formula separately at every row.
+            Value::Formula(formula) => {
+                let mut body = parse_portable_formula(formula.as_str(), limits).map_err(|error| {
+                    ConvertError::new(
+                        ConvertErrorCode::Internal,
+                        format!(
+                            "imported calculated-column body formula could not be reparsed: {error}"
+                        ),
+                    )
+                })?;
+                if replace_structured_column_references(&mut body.expression) {
+                    let rewritten = format_formula(&body).map_err(|error| {
+                        ConvertError::new(
+                            ConvertErrorCode::Internal,
+                            format!(
+                                "calculated-column body formula could not be formatted: {error}"
+                            ),
+                        )
+                    })?;
+                    if rewritten.len() > limits.max_string_bytes {
+                        return Err(resource(
+                            part,
+                            "calculated-column formula rewrite exceeds the formula string limit",
+                        ));
+                    }
+                    FormulaSource::new(rewritten).map_err(|error| {
+                        ConvertError::new(
+                            ConvertErrorCode::Internal,
+                            format!(
+                                "calculated-column body rewrite is not a model formula: {error}"
+                            ),
+                        )
+                    })?
+                } else {
+                    copy_calculated_column_formula(
+                        &declaration_formula,
+                        declaration_origin,
+                        coordinate,
+                        part,
+                        limits,
+                    )?
+                }
+            }
+            // A bare body selector is not valid standalone Marksheet syntax,
+            // so first-pass parsing may already have materialized its cache or
+            // #NAME?. The declaration is authoritative, but CopyA1 preserves
+            // its relative references at the body's actual row.
+            _ => copy_calculated_column_formula(
+                &declaration_formula,
+                declaration_origin,
+                coordinate,
+                part,
+                limits,
+            )?,
+        };
+        // Rebuild only cells that actually carried a formula record, never
+        // unrelated cached/scalar table values.
+        cell.value = Value::Formula(replacement);
+        rewritten_cells.insert(coordinate.to_string());
+    }
+    Ok(rewritten_cells)
+}
+
+/// Accumulates all unsafe calculated columns across the workbook so report
+/// supersession scans the report once instead of once per table or worksheet.
+#[derive(Default)]
+struct ImplicitIntersectionFormulaRewrites {
+    cells: BTreeMap<SheetId, BTreeSet<String>>,
+}
+
+impl ImplicitIntersectionFormulaRewrites {
+    fn record_many(&mut self, sheet: &SheetId, cells: BTreeSet<String>) {
+        self.cells.entry(sheet.clone()).or_default().extend(cells);
+    }
+
+    fn covers(&self, location: &ConversionLocation) -> bool {
+        matches!(location, ConversionLocation::Cell { sheet, cell }
+            if self.cells.get(sheet).is_some_and(|cells| cells.contains(cell)))
+    }
+
+    fn apply(self, report: &mut ConversionReport) {
+        if self.cells.is_empty() {
+            return;
+        }
+        let retained_mode_evidence: Vec<_> = report
+            .outcomes()
+            .iter()
+            .filter(|outcome| {
+                outcome.feature == "portable_formulas"
+                    && outcome.outcome == crate::FeatureOutcome::Approximated
+                    && formula_storage_mode_evidence(outcome)
+            })
+            .flat_map(|outcome| {
+                outcome
+                    .locations
+                    .iter()
+                    .filter(|location| self.covers(location))
+                    .map(|location| {
+                        let mut preserved = outcome.clone();
+                        preserved.locations = vec![location.clone()];
+                        preserved
+                    })
+            })
+            .collect();
+        // A declaration-driven reconstruction supersedes every prior per-cell
+        // formula/cache claim and scalar coercion at these cells. Retain only
+        // independent storage-mode evidence (shared/array/data-table
+        // flattening) after the indexed retraction, then record the actual
+        // #REF! lowering.
+        report.retract_cells_for_feature_groups(
+            &[ConversionFeature::Formula, ConversionFeature::Cell],
+            &self.cells,
+        );
+        for evidence in retained_mode_evidence {
+            report.approximate(evidence);
+        }
+        for (sheet, cells) in self.cells {
+            for cell in cells {
+                report.approximate(
+                    ConversionEvent::new(
+                        ConversionFeature::Formula,
+                        "calculated-column table-column selector was translated to #REF! because Excel implicit intersection cannot be represented exactly",
+                    )
+                    .formula(FormulaDisposition::Translated)
+                    .at(ConversionLocation::Cell {
+                        sheet: sheet.clone(),
+                        cell,
+                    }),
+                );
+            }
+        }
+    }
+}
+
+fn copy_calculated_column_formula(
+    declaration: &FormulaSource,
+    origin: Coordinate,
+    target: Coordinate,
+    part: &str,
+    limits: ConversionLimits,
+) -> Result<FormulaSource, ConvertError> {
+    let copied = rewrite_formula(
+        declaration,
+        &[FormulaRewrite::CopyA1 {
+            copy: A1Copy { origin, target },
+        }],
+    )
+    .map_err(|error| {
+        ConvertError::new(
+            ConvertErrorCode::Internal,
+            format!("calculated-column formula could not be copied to its body row: {error}"),
+        )
+    })?
+    .source;
+    if copied.as_str().len() > limits.max_string_bytes {
+        return Err(resource(
+            part,
+            "calculated-column formula rewrite exceeds the formula string limit",
+        ));
+    }
+    Ok(copied)
+}
+
+fn formula_storage_mode_evidence(outcome: &ConversionEvent) -> bool {
+    outcome.detail.as_deref().is_some_and(|detail| {
+        !detail.contains("cached scalar")
+            && (detail.contains("shared, array, or data-table mode was flattened")
+                || detail.contains("Excel data-table formula was discarded"))
+    })
+}
+
+fn replace_structured_column_references(expression: &mut Expr) -> bool {
+    if matches!(
+        expression.kind,
+        ExprKind::Reference {
+            reference: marksheet_calc::formula::Reference::Structured(
+                marksheet_calc::formula::StructuredReference::Column { .. }
+            )
+        }
+    ) {
+        expression.kind = ExprKind::Literal {
+            value: Literal::Error(CellError::Reference),
+        };
+        return true;
+    }
+    match &mut expression.kind {
+        ExprKind::Literal { .. } | ExprKind::Reference { .. } => false,
+        ExprKind::Unary { operand, .. } => replace_structured_column_references(operand),
+        ExprKind::Binary { left, right, .. } => {
+            let left_replaced = replace_structured_column_references(left);
+            replace_structured_column_references(right) || left_replaced
+        }
+        ExprKind::Call { call } => {
+            let mut replaced = false;
+            for argument in &mut call.arguments {
+                replaced |= replace_structured_column_references(argument);
+            }
+            replaced
+        }
     }
 }
 
@@ -4610,9 +5067,9 @@ fn parse_table(
     {
         return Err(invalid(part, "table column count does not match its range"));
     }
-    let unique: BTreeSet<_> = headers.iter().collect();
+    let unique: BTreeSet<_> = headers.iter().map(|header| header.to_lowercase()).collect();
     if unique.len() != headers.len() {
-        return Err(invalid(part, "table headers are not unique"));
+        return Err(invalid(part, "table headers are not unique ignoring case"));
     }
     Ok(ImportedTable {
         display_name: display_name.ok_or_else(|| invalid(part, "table name is missing"))?,
@@ -5191,7 +5648,7 @@ fn import_names(
     sheet_ids: &[SheetId],
     raw_table_display_names: &BTreeSet<String>,
     tables: &BTreeMap<String, TableId>,
-    table_headers: &BTreeMap<TableId, BTreeSet<String>>,
+    table_headers: &BTreeMap<TableId, TableHeaderIndex>,
     skipped_sheets: &BTreeSet<SheetId>,
     workbook_part: &str,
     report: &mut ConversionReport,
@@ -5342,9 +5799,15 @@ fn resolve_name_target(
     source_sheets: &[WorkbookSheet],
     sheet_ids: &[SheetId],
     tables: &BTreeMap<String, TableId>,
-    table_headers: &BTreeMap<TableId, BTreeSet<String>>,
+    table_headers: &BTreeMap<TableId, TableHeaderIndex>,
     skipped_sheets: &BTreeSet<SheetId>,
 ) -> Result<NameTarget, String> {
+    // Decode a complete typed table-column target before broad textual
+    // heuristics: a literal `#REF!` or `!` is valid header data once the
+    // selector codec has classified it, not a deleted-reference/sheet marker.
+    if let Some((table, header)) = parse_structured_name(&source.expression) {
+        return resolve_table_column_name_target(&table, &header, tables, table_headers);
+    }
     // A name left pointing at a deleted sheet or range keeps its `#REF!`
     // target in the file. Excel preserves such names, so a stale one is
     // ordinary workbook state rather than a malformed package.
@@ -5409,43 +5872,39 @@ fn resolve_name_target(
         if parse_xlsx_absolute_range(&source.expression).is_some() {
             return Err("its local A1 target is not fully absolute".to_owned());
         }
-        if let Some((table, header)) = parse_structured_name(&source.expression) {
-            let table_id = tables
-                .get(&table.to_lowercase())
-                .ok_or_else(|| format!("it refers to unknown table {table}"))?;
-            if !table_headers
-                .get(table_id)
-                .is_some_and(|headers| headers.contains(&header))
-            {
-                return Err(format!(
-                    "it refers to missing header {header:?} on table {table}"
-                ));
-            }
-            return Ok(NameTarget::TableColumn {
-                table: table_id.clone(),
-                header,
-            });
-        }
         Err("it is not a supported cell, range, or table column".to_owned())
-    } else if let Some((table, header)) = parse_structured_name(&source.expression) {
-        let table_id = tables
-            .get(&table.to_lowercase())
-            .ok_or_else(|| format!("it refers to unknown table {table}"))?;
-        if !table_headers
-            .get(table_id)
-            .is_some_and(|headers| headers.contains(&header))
-        {
-            return Err(format!(
-                "it refers to missing header {header:?} on table {table}"
-            ));
-        }
-        Ok(NameTarget::TableColumn {
-            table: table_id.clone(),
-            header,
-        })
     } else {
         Err("it is not a supported cell, range, or table column".to_owned())
     }
+}
+
+fn resolve_table_column_name_target(
+    table: &str,
+    header: &str,
+    tables: &BTreeMap<String, TableId>,
+    table_headers: &BTreeMap<TableId, TableHeaderIndex>,
+) -> Result<NameTarget, String> {
+    let table_id = tables
+        .get(&table.to_lowercase())
+        .ok_or_else(|| format!("it refers to unknown table {table}"))?;
+    let canonical_header = table_headers
+        .get(table_id)
+        .and_then(|headers| canonical_table_header(headers, header))
+        .ok_or_else(|| format!("it refers to missing header {header:?} on table {table}"))?;
+    Ok(NameTarget::TableColumn {
+        table: table_id.clone(),
+        header: canonical_header,
+    })
+}
+
+/// Excel resolves table headers case-insensitively. Retain the declaration's
+/// canonical spelling for Marksheet, but refuse a folded lookup if a malformed
+/// table inventory would make it ambiguous.
+fn canonical_table_header(headers: &TableHeaderIndex, requested: &str) -> Option<String> {
+    if let Some(exact) = headers.exact.get(requested) {
+        return Some(exact.clone());
+    }
+    headers.folded.get(&requested.to_lowercase())?.clone()
 }
 
 /// A relative or mixed reference in an Excel defined-name target is resolved
@@ -5542,11 +6001,28 @@ type FillOutcomes = BTreeMap<(TableId, String), FillOutcome>;
 #[derive(Clone, Copy)]
 struct CurrentRowContext<'a> {
     table: &'a TableId,
-    headers: &'a BTreeSet<String>,
+    headers: &'a TableHeaderIndex,
 }
 
-/// Replaces portable current-row selectors that would fail Marksheet
-/// validation after XLSX import.
+#[derive(Clone, Copy, Default)]
+struct StructuredReferenceNormalization {
+    canonicalized: bool,
+    replaced: bool,
+}
+
+impl StructuredReferenceNormalization {
+    const fn changed(self) -> bool {
+        self.canonicalized || self.replaced
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.canonicalized |= other.canonicalized;
+        self.replaced |= other.replaced;
+    }
+}
+
+/// Replaces structured selectors that would fail Marksheet validation after
+/// XLSX import.
 ///
 /// The worksheet pass can parse `[@Header]` before it knows whether its table
 /// will survive header/totals normalization. At this late point the final
@@ -5740,7 +6216,7 @@ impl CurrentRowNormalization {
 #[allow(clippy::too_many_arguments)]
 fn normalize_current_row_formula_contexts(
     sheets: &mut [Sheet],
-    table_headers: &BTreeMap<TableId, BTreeSet<String>>,
+    table_headers: &BTreeMap<TableId, TableHeaderIndex>,
     fill_outcomes: &FillOutcomes,
     workbook_part: &str,
     limits: ConversionLimits,
@@ -5756,6 +6232,7 @@ fn normalize_current_row_formula_contexts(
                         block,
                         &sheet_id,
                         None,
+                        table_headers,
                         workbook_part,
                         limits,
                         &mut normalization,
@@ -5776,6 +6253,7 @@ fn normalize_current_row_formula_contexts(
                             table: &table_id,
                             headers,
                         },
+                        table_headers,
                         workbook_part,
                         limits,
                         &mut normalization,
@@ -5813,11 +6291,12 @@ fn normalize_current_row_formula_contexts(
                     normalize_current_row_formula(
                         &mut fill.formula,
                         context,
+                        table_headers,
                         workbook_part,
                         limits,
                     )
-                    .map(|changed| {
-                        if changed {
+                    .map(|result| {
+                        if result.replaced {
                             if let FillTarget::TableColumn { table, header } = &fill.target {
                                 if let Some(outcome) =
                                     fill_outcomes.get(&(table.clone(), header.clone()))
@@ -5841,6 +6320,7 @@ fn normalize_current_row_table(
     table: &mut Table,
     sheet: &SheetId,
     context: CurrentRowContext<'_>,
+    table_headers: &BTreeMap<TableId, TableHeaderIndex>,
     workbook_part: &str,
     limits: ConversionLimits,
     normalization: &mut CurrentRowNormalization,
@@ -5853,11 +6333,21 @@ fn normalize_current_row_table(
             let Value::Formula(formula) = &mut cell.value else {
                 continue;
             };
-            if !normalize_current_row_formula(formula, row_context, workbook_part, limits)? {
+            let result = normalize_current_row_formula(
+                formula,
+                row_context,
+                table_headers,
+                workbook_part,
+                limits,
+            )?;
+            if !result.changed() {
                 continue;
             }
             let coordinate = cell_offset(anchor, column_offset, row_offset)?;
-            normalization.record_translation(ConversionLocation::cell(sheet.clone(), coordinate));
+            if result.replaced {
+                normalization
+                    .record_translation(ConversionLocation::cell(sheet.clone(), coordinate));
+            }
         }
     }
     Ok(())
@@ -5867,6 +6357,7 @@ fn normalize_current_row_block(
     block: &mut Block,
     sheet: &SheetId,
     context: Option<CurrentRowContext<'_>>,
+    table_headers: &BTreeMap<TableId, TableHeaderIndex>,
     workbook_part: &str,
     limits: ConversionLimits,
     normalization: &mut CurrentRowNormalization,
@@ -5877,32 +6368,46 @@ fn normalize_current_row_block(
             let Value::Formula(formula) = &mut cell.value else {
                 continue;
             };
-            if !normalize_current_row_formula(formula, context, workbook_part, limits)? {
+            let result = normalize_current_row_formula(
+                formula,
+                context,
+                table_headers,
+                workbook_part,
+                limits,
+            )?;
+            if !result.changed() {
                 continue;
             }
             let coordinate = cell_offset(anchor, column_offset, row_offset)?;
-            normalization.record_translation(ConversionLocation::cell(sheet.clone(), coordinate));
+            if result.replaced {
+                normalization
+                    .record_translation(ConversionLocation::cell(sheet.clone(), coordinate));
+            }
         }
     }
     Ok(())
 }
 
-/// Rewrites only the invalid nodes, keeping the enclosing portable expression
-/// live so `IFERROR`, short-circuiting, and other formula semantics remain.
+/// Rewrites only invalid structured-reference nodes, keeping the enclosing
+/// portable expression live so `IFERROR`, short-circuiting, and other formula
+/// semantics remain.
 fn normalize_current_row_formula(
     formula: &mut FormulaSource,
     context: Option<CurrentRowContext<'_>>,
+    table_headers: &BTreeMap<TableId, TableHeaderIndex>,
     workbook_part: &str,
     limits: ConversionLimits,
-) -> Result<bool, ConvertError> {
+) -> Result<StructuredReferenceNormalization, ConvertError> {
     let mut parsed = parse_portable_formula(formula.as_str(), limits).map_err(|error| {
         ConvertError::new(
             ConvertErrorCode::Internal,
             format!("imported portable formula could not be reparsed: {error}"),
         )
     })?;
-    if !replace_invalid_current_row_references(&mut parsed.expression, context) {
-        return Ok(false);
+    let result =
+        replace_invalid_current_row_references(&mut parsed.expression, context, table_headers);
+    if !result.changed() {
+        return Ok(result);
     }
     let source = format_formula(&parsed).map_err(|error| {
         ConvertError::new(
@@ -5922,46 +6427,116 @@ fn normalize_current_row_formula(
             format!("current-row formula normalization is not a model formula: {error}"),
         )
     })?;
-    Ok(true)
+    Ok(result)
 }
 
 fn replace_invalid_current_row_references(
     expression: &mut Expr,
     context: Option<CurrentRowContext<'_>>,
-) -> bool {
-    let invalid = match &expression.kind {
-        ExprKind::Reference {
-            reference:
-                marksheet_calc::formula::Reference::Structured(
-                    marksheet_calc::formula::StructuredReference::CurrentRow { table, header },
-                ),
-        } => !context.is_some_and(|context| {
-            table
-                .as_ref()
-                .is_none_or(|qualified| qualified == context.table)
-                && context.headers.contains(header)
-        }),
-        _ => false,
-    };
-    if invalid {
-        expression.kind = ExprKind::Literal {
-            value: Literal::Error(CellError::Reference),
-        };
-        return true;
-    }
+    table_headers: &BTreeMap<TableId, TableHeaderIndex>,
+) -> StructuredReferenceNormalization {
     match &mut expression.kind {
-        ExprKind::Literal { .. } | ExprKind::Reference { .. } => false,
-        ExprKind::Unary { operand, .. } => replace_invalid_current_row_references(operand, context),
+        ExprKind::Literal { .. } => StructuredReferenceNormalization::default(),
+        ExprKind::Reference { reference } => match reference {
+            marksheet_calc::formula::Reference::Structured(
+                marksheet_calc::formula::StructuredReference::Column { table, header },
+            ) => {
+                let Some(headers) = table_headers.get(table) else {
+                    // A table dropped later in the omission pass has a
+                    // different established #NAME? replacement policy.
+                    return StructuredReferenceNormalization::default();
+                };
+                let Some(canonical) = canonical_table_header(headers, header) else {
+                    expression.kind = ExprKind::Literal {
+                        value: Literal::Error(CellError::Reference),
+                    };
+                    return StructuredReferenceNormalization {
+                        canonicalized: false,
+                        replaced: true,
+                    };
+                };
+                // An escaped Excel header can be safely parsed as a portable
+                // column before case-insensitive lookup. Do not canonicalize
+                // it into a spelling that Marksheet reparses as a region or
+                // current-row selector (for example `#data` -> `#Data`).
+                if render_portable_selector(&ExcelStructuredSelector::Column(canonical.clone()))
+                    .is_err()
+                {
+                    expression.kind = ExprKind::Literal {
+                        value: Literal::Error(CellError::Reference),
+                    };
+                    return StructuredReferenceNormalization {
+                        canonicalized: false,
+                        replaced: true,
+                    };
+                }
+                if header != &canonical {
+                    *header = canonical;
+                    return StructuredReferenceNormalization {
+                        canonicalized: true,
+                        replaced: false,
+                    };
+                }
+                StructuredReferenceNormalization::default()
+            }
+            marksheet_calc::formula::Reference::Structured(
+                marksheet_calc::formula::StructuredReference::CurrentRow { table, header },
+            ) => {
+                let Some(context) = context.filter(|context| {
+                    table
+                        .as_ref()
+                        .is_none_or(|qualified| qualified == context.table)
+                }) else {
+                    expression.kind = ExprKind::Literal {
+                        value: Literal::Error(CellError::Reference),
+                    };
+                    return StructuredReferenceNormalization {
+                        canonicalized: false,
+                        replaced: true,
+                    };
+                };
+                let Some(canonical) = canonical_table_header(context.headers, header) else {
+                    expression.kind = ExprKind::Literal {
+                        value: Literal::Error(CellError::Reference),
+                    };
+                    return StructuredReferenceNormalization {
+                        canonicalized: false,
+                        replaced: true,
+                    };
+                };
+                if header != &canonical {
+                    *header = canonical;
+                    return StructuredReferenceNormalization {
+                        canonicalized: true,
+                        replaced: false,
+                    };
+                }
+                StructuredReferenceNormalization::default()
+            }
+            _ => StructuredReferenceNormalization::default(),
+        },
+        ExprKind::Unary { operand, .. } => {
+            replace_invalid_current_row_references(operand, context, table_headers)
+        }
         ExprKind::Binary { left, right, .. } => {
-            let left_replaced = replace_invalid_current_row_references(left, context);
-            replace_invalid_current_row_references(right, context) || left_replaced
+            let mut result = replace_invalid_current_row_references(left, context, table_headers);
+            result.merge(replace_invalid_current_row_references(
+                right,
+                context,
+                table_headers,
+            ));
+            result
         }
         ExprKind::Call { call } => {
-            let mut replaced = false;
+            let mut result = StructuredReferenceNormalization::default();
             for argument in &mut call.arguments {
-                replaced |= replace_invalid_current_row_references(argument, context);
+                result.merge(replace_invalid_current_row_references(
+                    argument,
+                    context,
+                    table_headers,
+                ));
             }
-            replaced
+            result
         }
     }
 }
@@ -5975,7 +6550,7 @@ fn record_current_row_formula_translation(
     report.approximate(
         ConversionEvent::new(
             ConversionFeature::Formula,
-            "current-row structured reference without a retained matching table context was translated to #REF!",
+            "structured reference could not retain its Excel table/header semantics and was translated to #REF!",
         )
         .formula(FormulaDisposition::Translated)
         .at(location),
@@ -7238,10 +7813,12 @@ fn read_column_geometry(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_cell(
     worksheet: &mut WorksheetData,
     coordinate: Coordinate,
     value: Value,
+    has_formula: bool,
     style: usize,
     styles: &[StyleProperties],
     part: &str,
@@ -7264,7 +7841,14 @@ fn insert_cell(
     if worksheet.style_only.contains_key(&coordinate)
         || worksheet
             .cells
-            .insert(coordinate, ImportedCell { value, style })
+            .insert(
+                coordinate,
+                ImportedCell {
+                    value,
+                    style,
+                    has_formula,
+                },
+            )
             .is_some()
     {
         return Err(invalid(part, "duplicate cell coordinate"));
@@ -7584,9 +8168,64 @@ fn split_sheet_reference(expression: &str) -> Option<(String, String)> {
 /// assigned them. Excel spells both case-insensitively while portable-a1@1
 /// requires the exact lowercase identifier, so a body that is not rewritten
 /// would fail to parse — even when the name it reaches was imported.
-fn translate_excel_formula(formula: &str, names: FormulaNames<'_>) -> String {
+#[derive(Debug)]
+struct ExcelFormulaTranslation {
+    source: String,
+    selector_error: Option<StructuredSelectorError>,
+}
+
+struct BoundedFormulaTranslation {
+    source: String,
+    maximum: usize,
+}
+
+impl BoundedFormulaTranslation {
+    fn new(maximum: usize) -> Result<Self, ()> {
+        let mut output = Self {
+            source: String::new(),
+            maximum,
+        };
+        output.push('=')?;
+        Ok(output)
+    }
+
+    fn push_str(&mut self, fragment: &str) -> Result<(), ()> {
+        let length = self.source.len().checked_add(fragment.len()).ok_or(())?;
+        if length > self.maximum {
+            return Err(());
+        }
+        self.source.push_str(fragment);
+        Ok(())
+    }
+
+    fn push(&mut self, character: char) -> Result<(), ()> {
+        let length = self
+            .source
+            .len()
+            .checked_add(character.len_utf8())
+            .ok_or(())?;
+        if length > self.maximum {
+            return Err(());
+        }
+        self.source.push(character);
+        Ok(())
+    }
+}
+
+/// Rewrites Excel formula spelling into portable-a1@1 source, retaining a
+/// structured-selector error separately from ordinary syntax errors. A
+/// selector like `['#Data]` is valid Excel but cannot be rendered into a
+/// Marksheet formula without changing its AST kind, so callers must use their
+/// existing cached-value or formula-replacement policy rather than parse a
+/// misleading spelling.
+fn translate_excel_formula(
+    formula: &str,
+    names: FormulaNames<'_>,
+    max_string_bytes: usize,
+    calculated_table: Option<&TableId>,
+) -> Result<ExcelFormulaTranslation, ()> {
     let sheet_labels = names.sheets;
-    let mut output = String::from("=");
+    let mut output = BoundedFormulaTranslation::new(max_string_bytes)?;
     let bytes = formula.as_bytes();
     let mut index = 0_usize;
     while index < bytes.len() {
@@ -7604,7 +8243,7 @@ fn translate_excel_formula(formula: &str, names: FormulaNames<'_>) -> String {
                 }
                 index += 1;
             }
-            output.push_str(&formula[start..index]);
+            output.push_str(&formula[start..index])?;
             continue;
         }
         if bytes[index] == b'\'' {
@@ -7640,52 +8279,65 @@ fn translate_excel_formula(formula: &str, names: FormulaNames<'_>) -> String {
                 ) {
                     match reference {
                         QualifiedLocalReference::Resolved(local, end) => {
-                            output.push_str(local.as_str());
+                            output.push_str(local.as_str())?;
                             index = end;
                         }
                         QualifiedLocalReference::Unresolved(end) => {
                             if let Some(sheet) = sheet_labels.get(&label.to_lowercase()) {
-                                output.push_str(sheet.as_str());
-                                output.push('!');
+                                output.push_str(sheet.as_str())?;
+                                output.push('!')?;
                             } else {
-                                output.push_str(&formula[start..=index]);
+                                output.push_str(&formula[start..=index])?;
                             }
-                            output.push_str(&formula[index + 1..end]);
+                            output.push_str(&formula[index + 1..end])?;
                             index = end;
                         }
                     }
                     continue;
                 }
                 if let Some(sheet) = sheet_labels.get(&label.to_lowercase()) {
-                    output.push_str(sheet.as_str());
-                    output.push('!');
+                    output.push_str(sheet.as_str())?;
+                    output.push('!')?;
                 } else {
-                    output.push_str(&formula[start..=index]);
+                    output.push_str(&formula[start..=index])?;
                 }
                 index += 1;
                 continue;
             }
-            output.push_str(&formula[start..index]);
+            output.push_str(&formula[start..index])?;
             continue;
         }
-        // Structured selectors contain exact header data, not formula name
-        // tokens. Copy the selector spelling wholesale so an identically
-        // spelled defined name cannot rewrite its header.
+        // Decode the complete Excel selector before we render portable source:
+        // Excel apostrophe escapes do not have Marksheet semantics, and an
+        // escaped `#Data` must not turn into Marksheet's data-region AST.
         if bytes[index] == b'[' {
-            let start = index;
-            index += 1;
-            while index < bytes.len() {
-                if bytes[index] == b']' {
-                    if bytes.get(index + 1) == Some(&b']') {
-                        index += 2;
-                        continue;
-                    }
-                    index += 1;
-                    break;
+            let (end, selector) = match decode_excel_structured_selector(formula, index) {
+                Ok(decoded) => decoded,
+                Err(error) => {
+                    return Ok(ExcelFormulaTranslation {
+                        source: output.source,
+                        selector_error: Some(error),
+                    });
                 }
-                index += 1;
+            };
+            let portable = match render_portable_selector(&selector) {
+                Ok(portable) => portable,
+                Err(error) => {
+                    return Ok(ExcelFormulaTranslation {
+                        source: output.source,
+                        selector_error: Some(error),
+                    });
+                }
+            };
+            if matches!(selector, ExcelStructuredSelector::Column(_))
+                && excel_structured_selector_is_bare(formula, index)
+            {
+                if let Some(table) = calculated_table {
+                    output.push_str(table.as_str())?;
+                }
             }
-            output.push_str(&formula[start..index]);
+            output.push_str(&portable)?;
+            index = end;
             continue;
         }
         // Error literals have word-shaped bodies (`#REF!`, `#NAME?`, ...),
@@ -7701,7 +8353,7 @@ fn translate_excel_formula(formula: &str, names: FormulaNames<'_>) -> String {
             if matches!(bytes.get(index), Some(b'!' | b'?')) {
                 index += 1;
             }
-            output.push_str(&formula[start..index]);
+            output.push_str(&formula[start..index])?;
             continue;
         }
         let starts_name = bytes[index].is_ascii_alphabetic()
@@ -7723,25 +8375,25 @@ fn translate_excel_formula(formula: &str, names: FormulaNames<'_>) -> String {
                 ) {
                     match reference {
                         QualifiedLocalReference::Resolved(local, end) => {
-                            output.push_str(local.as_str());
+                            output.push_str(local.as_str())?;
                             index = end;
                         }
                         QualifiedLocalReference::Unresolved(end) => {
                             if let Some(sheet) = sheet_labels.get(&label.to_lowercase()) {
-                                output.push_str(sheet.as_str());
-                                output.push('!');
+                                output.push_str(sheet.as_str())?;
+                                output.push('!')?;
                             } else {
-                                output.push_str(&formula[start..=index]);
+                                output.push_str(&formula[start..=index])?;
                             }
-                            output.push_str(&formula[index + 1..end]);
+                            output.push_str(&formula[index + 1..end])?;
                             index = end;
                         }
                     }
                     continue;
                 }
                 if let Some(sheet) = sheet_labels.get(&label.to_lowercase()) {
-                    output.push_str(sheet.as_str());
-                    output.push('!');
+                    output.push_str(sheet.as_str())?;
+                    output.push('!')?;
                     index += 1;
                     continue;
                 }
@@ -7761,27 +8413,27 @@ fn translate_excel_formula(formula: &str, names: FormulaNames<'_>) -> String {
                 .or_else(|| names.names.get(&folded))
                 .filter(|_| !opens_call_or_selector);
             if let Some(renamed) = renamed {
-                output.push_str(renamed.as_str());
+                output.push_str(renamed.as_str())?;
             } else if !opens_function {
                 if let Some(table) = names.bare_table_names.get(&folded) {
                     // In Excel, a table display name by itself refers to its
                     // data body. Normalize an explicit selector to the
                     // assigned table ID too, then make only the bare form
                     // explicit.
-                    output.push_str(table.as_str());
+                    output.push_str(table.as_str())?;
                     if !opens_selector {
-                        output.push_str("[#Data]");
+                        output.push_str("[#Data]")?;
                     }
                 } else if !opens_selector && names.generated_name_spellings.contains(&folded) {
                     // This token did not resolve to a name in Excel's current
                     // scope. Preserve its #NAME semantics instead of letting
                     // an importer-generated promoted ID capture it later.
-                    output.push_str("#NAME?");
+                    output.push_str("#NAME?")?;
                 } else {
-                    output.push_str(word);
+                    output.push_str(word)?;
                 }
             } else {
-                output.push_str(word);
+                output.push_str(word)?;
             }
             continue;
         }
@@ -7789,10 +8441,27 @@ fn translate_excel_formula(formula: &str, names: FormulaNames<'_>) -> String {
             .chars()
             .next()
             .expect("index is within UTF-8 formula");
-        output.push(character);
+        output.push(character)?;
         index += character.len_utf8();
     }
-    output
+    Ok(ExcelFormulaTranslation {
+        source: output.source,
+        selector_error: None,
+    })
+}
+
+/// In a calculated-column declaration, an unqualified `[Header]` is an Excel
+/// table-column selector rather than valid standalone Marksheet syntax. The
+/// caller gives it the owning table only long enough to parse and conservatively
+/// lower its typed selector; ordinary formulas retain their original scope.
+fn excel_structured_selector_is_bare(formula: &str, start: usize) -> bool {
+    formula[..start]
+        .chars()
+        .rev()
+        .find(|character| !character.is_whitespace())
+        .is_none_or(|character| {
+            !(character.is_ascii_alphanumeric() || matches!(character, '_' | '.'))
+        })
 }
 
 fn excel_name_token_end(bytes: &[u8], start: usize) -> Option<usize> {
@@ -7856,8 +8525,18 @@ fn word_following_delimiter(bytes: &[u8], index: usize) -> Option<u8> {
 }
 
 fn parse_structured_name(expression: &str) -> Option<(String, String)> {
-    let (table, header) = expression.split_once('[')?;
-    let header = header.strip_suffix(']')?.replace("]]", "]");
+    let start = expression.find('[')?;
+    let table = expression.get(..start)?;
+    if table.is_empty() {
+        return None;
+    }
+    let (end, selector) = decode_excel_structured_selector(expression, start).ok()?;
+    if end != expression.len() {
+        return None;
+    }
+    let ExcelStructuredSelector::Column(header) = selector else {
+        return None;
+    };
     Some((table.to_owned(), header))
 }
 fn style_id(index: usize) -> Result<StyleId, ConvertError> {
@@ -8522,7 +9201,7 @@ mod tests {
         source_sheets: &[WorkbookSheet],
         sheet_ids: &[SheetId],
         tables: &BTreeMap<String, TableId>,
-        table_headers: &BTreeMap<TableId, BTreeSet<String>>,
+        table_headers: &BTreeMap<TableId, TableHeaderIndex>,
         skipped_sheets: &BTreeSet<SheetId>,
         report: &mut ConversionReport,
     ) -> Result<ImportedNames, ConvertError> {
@@ -9805,6 +10484,818 @@ mod tests {
     }
 
     #[test]
+    fn escaped_structured_headers_survive_formula_fill_name_and_calculation_round_trip() {
+        let table_id = TableId::parse("sales").unwrap();
+        let source = Workbook {
+            names: vec![Name {
+                id: NameId::parse("items").unwrap(),
+                target: NameTarget::TableColumn {
+                    table: table_id.clone(),
+                    header: "#Items".to_owned(),
+                },
+                origin: None,
+            }],
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Table(Table {
+                        id: table_id.clone(),
+                        block: Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![
+                                vec![
+                                    Cell::new(Value::Text("#Items".to_owned())),
+                                    Cell::new(Value::Text("Total".to_owned())),
+                                ],
+                                vec![Cell::new(Value::Number(5.0)), Cell::new(Value::Blank)],
+                            ],
+                        )
+                        .unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Fill(Fill {
+                        target: FillTarget::TableColumn {
+                            table: table_id,
+                            header: "Total".to_owned(),
+                        },
+                        formula: FormulaSource::new("=[@#Items]").unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("C1").unwrap(),
+                            vec![vec![Cell::new(Value::Formula(
+                                FormulaSource::new("=SUM(sales[#Items])").unwrap(),
+                            ))]],
+                        )
+                        .unwrap(),
+                    ),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml");
+        let table = package_text(&exported.value, "xl/tables/table1.xml");
+        let workbook = package_text(&exported.value, "xl/workbook.xml");
+        assert!(
+            worksheet.contains("<f>SUM(sales['#Items])</f>"),
+            "{worksheet}"
+        );
+        assert!(
+            table.contains("<calculatedColumnFormula>[@'#Items]</calculatedColumnFormula>"),
+            "{table}"
+        );
+        assert!(
+            workbook.contains("<definedName name=\"items\">sales['#Items]</definedName>"),
+            "{workbook}"
+        );
+
+        let imported = import_xlsx(&exported.value, ConversionLimits::default()).unwrap();
+        assert!(
+            !imported.report.outcomes().iter().any(|outcome| {
+                outcome.feature == "portable_formulas"
+                    && outcome.outcome != crate::FeatureOutcome::Exact
+            }),
+            "{:?}",
+            imported.report.outcomes()
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "C1"),
+            &Value::Formula(FormulaSource::new("=SUM(sales[#Items])").unwrap())
+        );
+        assert!(imported.value.names.iter().any(|name| {
+            matches!(
+                &name.target,
+                NameTarget::TableColumn { table, header }
+                    if table.as_str() == "sales" && header == "#Items"
+            )
+        }));
+        assert!(imported.value.sheets[0].items.iter().any(|item| {
+            matches!(
+                item,
+                SheetItem::Fill(Fill {
+                    target: FillTarget::TableColumn { table, header },
+                    formula,
+                    ..
+                }) if table.as_str() == "sales" && header == "Total" && formula.as_str() == "=[@#Items]"
+            )
+        }));
+        let marksheet = marksheet_syntax::serialize_workbook(&imported.value).unwrap();
+        assert!(
+            !marksheet_syntax::parse(&marksheet).has_errors(),
+            "{}",
+            String::from_utf8_lossy(&marksheet)
+        );
+        let engine = ReferenceCalcEngine;
+        let mut calculation = engine
+            .prepare(&imported.value, CalcLimits::default())
+            .calculation
+            .expect("escaped selector workbook prepares cleanly");
+        let calculated = engine.calculate(
+            &mut calculation,
+            &CalculationRequest::new(SheetId::parse("data").unwrap(), Range::parse("C1").unwrap()),
+        );
+        assert_eq!(calculated.cells[0].value, CalcValue::Number(5.0));
+
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        assert!(
+            package_text(&reexported.value, "xl/worksheets/sheet1.xml")
+                .contains("<f>SUM(sales['#Items])</f>")
+        );
+        assert!(
+            package_text(&reexported.value, "xl/tables/table1.xml")
+                .contains("<calculatedColumnFormula>[@'#Items]</calculatedColumnFormula>")
+        );
+        assert!(
+            package_text(&reexported.value, "xl/workbook.xml")
+                .contains("<definedName name=\"items\">sales['#Items]</definedName>")
+        );
+    }
+
+    #[test]
+    fn nested_structured_name_targets_preserve_literal_ref_and_bang_headers() {
+        let table_id = TableId::parse("sales").unwrap();
+        let source = Workbook {
+            names: vec![
+                Name {
+                    id: NameId::parse("literal_ref").unwrap(),
+                    target: NameTarget::TableColumn {
+                        table: table_id.clone(),
+                        header: "#REF!".to_owned(),
+                    },
+                    origin: None,
+                },
+                Name {
+                    id: NameId::parse("bang").unwrap(),
+                    target: NameTarget::TableColumn {
+                        table: table_id.clone(),
+                        header: "Hello!".to_owned(),
+                    },
+                    origin: None,
+                },
+            ],
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![SheetItem::Table(Table {
+                    id: table_id,
+                    block: Block::new(
+                        Coordinate::parse("A1").unwrap(),
+                        vec![
+                            vec![
+                                Cell::new(Value::Text("#REF!".to_owned())),
+                                Cell::new(Value::Text("Hello!".to_owned())),
+                            ],
+                            vec![Cell::new(Value::Number(1.0)), Cell::new(Value::Number(2.0))],
+                        ],
+                    )
+                    .unwrap(),
+                    origin: None,
+                })],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let workbook = package_text(&exported.value, "xl/workbook.xml");
+        assert!(workbook.contains("sales['#REF!]"), "{workbook}");
+        assert!(workbook.contains("sales[Hello!]"), "{workbook}");
+        let imported = import_xlsx(&exported.value, ConversionLimits::default()).unwrap();
+        for (id, header) in [("literal_ref", "#REF!"), ("bang", "Hello!")] {
+            assert!(imported.value.names.iter().any(|name| {
+                matches!(
+                    &name.target,
+                    NameTarget::TableColumn { table, header: target_header }
+                        if name.id.as_str() == id && table.as_str() == "sales" && target_header == header
+                )
+            }), "{id}: {:?}", imported.value.names);
+        }
+    }
+
+    #[test]
+    fn nested_excel_selectors_round_trip_formula_fill_and_name_targets() {
+        let table_id = TableId::parse("sales").unwrap();
+        let source = Workbook {
+            names: vec![Name {
+                id: NameId::parse("commission").unwrap(),
+                target: NameTarget::TableColumn {
+                    table: table_id.clone(),
+                    header: "% Commission".to_owned(),
+                },
+                origin: None,
+            }],
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Table(Table {
+                        id: table_id.clone(),
+                        block: Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![
+                                vec![
+                                    Cell::new(Value::Text("% Commission".to_owned())),
+                                    Cell::new(Value::Text("Total".to_owned())),
+                                ],
+                                vec![Cell::new(Value::Number(5.0)), Cell::new(Value::Blank)],
+                            ],
+                        )
+                        .unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Fill(Fill {
+                        target: FillTarget::TableColumn {
+                            table: table_id,
+                            header: "Total".to_owned(),
+                        },
+                        formula: FormulaSource::new("=[@% Commission]").unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("C1").unwrap(),
+                            vec![vec![Cell::new(Value::Formula(
+                                FormulaSource::new("=SUM(sales[% Commission])").unwrap(),
+                            ))]],
+                        )
+                        .unwrap(),
+                    ),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        assert!(
+            package_text(&exported.value, "xl/worksheets/sheet1.xml")
+                .contains("<f>SUM(sales[% Commission])</f>")
+        );
+        assert!(
+            package_text(&exported.value, "xl/tables/table1.xml")
+                .contains("<calculatedColumnFormula>[@[% Commission]]</calculatedColumnFormula>")
+        );
+        assert!(package_text(&exported.value, "xl/workbook.xml").contains("sales[% Commission]"));
+
+        let imported = import_xlsx(&exported.value, ConversionLimits::default()).unwrap();
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "C1"),
+            &Value::Formula(FormulaSource::new("=SUM(sales[% Commission])").unwrap())
+        );
+        assert!(imported.value.names.iter().any(|name| {
+            matches!(
+                &name.target,
+                NameTarget::TableColumn { table, header }
+                    if name.id.as_str() == "commission" && table.as_str() == "sales" && header == "% Commission"
+            )
+        }));
+        assert!(imported.value.sheets[0].items.iter().any(|item| {
+            matches!(item, SheetItem::Fill(Fill { formula, .. }) if formula.as_str() == "=[@% Commission]")
+        }));
+    }
+
+    #[test]
+    fn ambiguous_escaped_structured_header_uses_cached_formula_recovery() {
+        let table_id = TableId::parse("sales").unwrap();
+        let source = Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Table(Table {
+                        id: table_id,
+                        block: Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![
+                                vec![Cell::new(Value::Text("#Items".to_owned()))],
+                                vec![Cell::new(Value::Number(5.0))],
+                            ],
+                        )
+                        .unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("C1").unwrap(),
+                            vec![vec![Cell::new(Value::Formula(
+                                FormulaSource::new("=SUM(sales[#Items])").unwrap(),
+                            ))]],
+                        )
+                        .unwrap(),
+                    ),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml").replace(
+            "<f>SUM(sales['#Items])</f>",
+            "<f>SUM(sales['#Data])</f><v>123</v>",
+        );
+        let package = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", &worksheet)],
+            &[],
+        );
+
+        let imported = import_xlsx(&package, ConversionLimits::default()).unwrap();
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "C1"),
+            &Value::Number(123.0)
+        );
+        let location = ConversionLocation::cell(
+            SheetId::parse("data").unwrap(),
+            Coordinate::parse("C1").unwrap(),
+        );
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "portable_formulas"
+                && outcome.formula == Some(FormulaDisposition::Replaced)
+                && outcome.locations == [location.clone()]
+                && outcome.detail.as_deref().is_some_and(|detail| {
+                    detail.contains("unrepresentable Excel structured-reference selector")
+                })
+        }));
+    }
+
+    #[test]
+    fn post_translation_formula_growth_is_a_resource_limit_not_a_cached_fallback() {
+        let sheet = SheetId::parse("data").unwrap();
+        let coordinate = Coordinate::parse("A1").unwrap();
+        let names = BTreeMap::from([(
+            "thing".to_owned(),
+            NameId::parse("a_much_longer_name").unwrap(),
+        )]);
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        let error = cell_value(
+            None,
+            "99",
+            true,
+            "Thing+sales['#Data]",
+            true,
+            None,
+            "",
+            &StyleProperties::default(),
+            &[],
+            &sheet,
+            FormulaNames {
+                sheets: &NO_SHEET_LABELS,
+                names: &names,
+                local_names: &NO_DEFINED_NAMES,
+                qualified_local_names: &NO_QUALIFIED_LOCAL_NAMES,
+                generated_name_spellings: &NO_GENERATED_LOCAL_NAMES,
+                bare_table_names: &NO_TABLE_NAMES,
+            },
+            false,
+            coordinate,
+            "xl/worksheets/sheet1.xml",
+            ConversionLimits {
+                max_string_bytes: 5,
+                ..ConversionLimits::default()
+            },
+            &mut report,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::ResourceLimit);
+        assert!(error.message.contains("translated formula"), "{error:?}");
+        assert!(report.outcomes().is_empty());
+    }
+
+    #[test]
+    fn calculated_column_plain_structured_selectors_are_lowered_not_promoted_to_fills() {
+        let table_id = TableId::parse("sales").unwrap();
+        let source = Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Table(Table {
+                        id: table_id.clone(),
+                        block: Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![
+                                vec![
+                                    Cell::new(Value::Text("Amount".to_owned())),
+                                    Cell::new(Value::Text("Total".to_owned())),
+                                ],
+                                vec![Cell::new(Value::Number(2.0)), Cell::new(Value::Blank)],
+                                vec![Cell::new(Value::Number(3.0)), Cell::new(Value::Blank)],
+                            ],
+                        )
+                        .unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Fill(Fill {
+                        target: FillTarget::TableColumn {
+                            table: table_id,
+                            header: "Total".to_owned(),
+                        },
+                        formula: FormulaSource::new("=[@Amount]*2").unwrap(),
+                        origin: None,
+                    }),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let table = package_text(&exported.value, "xl/tables/table1.xml")
+            .replace("[@Amount]*2", "IFERROR(sales[Amount],7)");
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml")
+            .replace("[@Amount]*2", "IFERROR(sales[Amount],7)");
+        let package = rewrite_package(
+            &exported.value,
+            &[
+                ("xl/tables/table1.xml", &table),
+                ("xl/worksheets/sheet1.xml", &worksheet),
+            ],
+            &[],
+        );
+
+        let imported = import_xlsx(&package, ConversionLimits::default()).unwrap();
+        assert!(
+            !imported.value.sheets[0]
+                .items
+                .iter()
+                .any(|item| matches!(item, SheetItem::Fill(_))),
+            "ambiguous Excel column selectors must not become Marksheet fills"
+        );
+        let table = imported.value.sheets[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SheetItem::Table(table) => Some(table),
+                _ => None,
+            })
+            .expect("retained table");
+        for (row, coordinate) in [(1, "B2"), (2, "B3")] {
+            assert_eq!(
+                table.block.cells[row][1].value,
+                Value::Formula(FormulaSource::new("=IFERROR(#REF!,7)").unwrap()),
+                "{coordinate} must not retain range semantics"
+            );
+            let location = ConversionLocation::cell(
+                SheetId::parse("data").unwrap(),
+                Coordinate::parse(coordinate).unwrap(),
+            );
+            let outcomes = formula_outcomes_at(&imported.report, &location);
+            assert_eq!(outcomes.len(), 1, "{coordinate}: {outcomes:?}");
+            assert!(
+                outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("implicit intersection"))
+            );
+        }
+        let table_location = xlsx_location("xl/tables/table1.xml", Some("Total"));
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "portable_formulas"
+                && outcome.formula == Some(FormulaDisposition::Replaced)
+                && outcome.locations.contains(&table_location)
+                && outcome
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("implicit-intersection"))
+        }));
+    }
+
+    #[test]
+    fn calculated_column_bare_selectors_are_lowered_node_by_node() {
+        let table_id = TableId::parse("sales").unwrap();
+        let source = Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Table(Table {
+                        id: table_id.clone(),
+                        block: Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![
+                                vec![
+                                    Cell::new(Value::Text("Amount".to_owned())),
+                                    Cell::new(Value::Text("Total".to_owned())),
+                                ],
+                                vec![Cell::new(Value::Number(2.0)), Cell::new(Value::Blank)],
+                                vec![Cell::new(Value::Number(3.0)), Cell::new(Value::Blank)],
+                            ],
+                        )
+                        .unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Fill(Fill {
+                        target: FillTarget::TableColumn {
+                            table: table_id,
+                            header: "Total".to_owned(),
+                        },
+                        formula: FormulaSource::new("=[@Amount]*2").unwrap(),
+                        origin: None,
+                    }),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let table = package_text(&exported.value, "xl/tables/table1.xml")
+            .replace("[@Amount]*2", "IFERROR(sales[Amount]+A2,7)");
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml")
+            .replacen("<f>[@Amount]*2</f>", "<f>IFERROR([Amount]+A2,7)</f>", 1)
+            .replacen("<f>[@Amount]*2</f>", "<f t=\"shared\" si=\"1\"/>", 1);
+        let package = rewrite_package(
+            &exported.value,
+            &[
+                ("xl/tables/table1.xml", &table),
+                ("xl/worksheets/sheet1.xml", &worksheet),
+            ],
+            &[],
+        );
+
+        let imported = import_xlsx(&package, ConversionLimits::default()).unwrap();
+        assert!(
+            !imported.value.sheets[0]
+                .items
+                .iter()
+                .any(|item| matches!(item, SheetItem::Fill(_)))
+        );
+        let table = imported.value.sheets[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SheetItem::Table(table) => Some(table),
+                _ => None,
+            })
+            .expect("retained table");
+        for (row, expected) in [(1, "=IFERROR(#REF!+A2,7)"), (2, "=IFERROR(#REF!+A3,7)")] {
+            assert_eq!(
+                table.block.cells[row][1].value,
+                Value::Formula(FormulaSource::new(expected).unwrap()),
+                "bare selector must retain IFERROR and its row-relative A1 reference"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_implicit_intersection_columns_reconcile_report_evidence_once_per_body_cell() {
+        let table_id = TableId::parse("sales").unwrap();
+        let mut cells = vec![vec![
+            Cell::new(Value::Text("Amount".to_owned())),
+            Cell::new(Value::Text("Total2".to_owned())),
+            Cell::new(Value::Text("Total3".to_owned())),
+        ]];
+        for amount in 1..=64 {
+            cells.push(vec![
+                Cell::new(Value::Number(f64::from(amount))),
+                Cell::new(Value::Blank),
+                Cell::new(Value::Blank),
+            ]);
+        }
+        let source = Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Table(Table {
+                        id: table_id.clone(),
+                        block: Block::new(Coordinate::parse("A1").unwrap(), cells).unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Fill(Fill {
+                        target: FillTarget::TableColumn {
+                            table: table_id.clone(),
+                            header: "Total2".to_owned(),
+                        },
+                        formula: FormulaSource::new("=[@Amount]*2").unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Fill(Fill {
+                        target: FillTarget::TableColumn {
+                            table: table_id,
+                            header: "Total3".to_owned(),
+                        },
+                        formula: FormulaSource::new("=[@Amount]*3").unwrap(),
+                        origin: None,
+                    }),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let table = package_text(&exported.value, "xl/tables/table1.xml")
+            .replace("[@Amount]*2", "sales[Amount]*2")
+            .replace("[@Amount]*3", "sales[Amount]*3");
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml")
+            .replace("[@Amount]*2", "sales[Amount]*2")
+            .replace("[@Amount]*3", "sales[Amount]*3");
+        let package = rewrite_package(
+            &exported.value,
+            &[
+                ("xl/tables/table1.xml", &table),
+                ("xl/worksheets/sheet1.xml", &worksheet),
+            ],
+            &[],
+        );
+
+        let imported = import_xlsx(&package, ConversionLimits::default()).unwrap();
+        assert!(
+            !imported.value.sheets[0]
+                .items
+                .iter()
+                .any(|item| matches!(item, SheetItem::Fill(_)))
+        );
+        for row in 2..=65 {
+            for column in ['B', 'C'] {
+                let location = ConversionLocation::cell(
+                    SheetId::parse("data").unwrap(),
+                    Coordinate::parse(&format!("{column}{row}")).unwrap(),
+                );
+                let outcomes = formula_outcomes_at(&imported.report, &location);
+                assert_eq!(outcomes.len(), 1, "{location:?}: {outcomes:?}");
+                assert!(
+                    outcomes[0]
+                        .detail
+                        .as_deref()
+                        .is_some_and(|detail| detail.contains("implicit intersection"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn many_unsafe_tables_reconcile_report_evidence_once_per_sheet() {
+        const TABLE_COUNT: usize = 24;
+        let mut items = Vec::new();
+        for index in 0..TABLE_COUNT {
+            let table = TableId::parse(&format!("sales{index}")).unwrap();
+            let anchor = Coordinate::new(1 + u64::try_from(index).unwrap() * 4, 1).unwrap();
+            items.push(SheetItem::Table(Table {
+                id: table.clone(),
+                block: Block::new(
+                    anchor,
+                    vec![
+                        vec![
+                            Cell::new(Value::Text("Amount".to_owned())),
+                            Cell::new(Value::Text("Total".to_owned())),
+                        ],
+                        vec![Cell::new(Value::Number(1.0)), Cell::new(Value::Blank)],
+                    ],
+                )
+                .unwrap(),
+                origin: None,
+            }));
+            items.push(SheetItem::Fill(Fill {
+                target: FillTarget::TableColumn {
+                    table,
+                    header: "Total".to_owned(),
+                },
+                formula: FormulaSource::new("=[@Amount]*2").unwrap(),
+                origin: None,
+            }));
+        }
+        let source = Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items,
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let mut table_replacements = Vec::new();
+        for index in 0..TABLE_COUNT {
+            let part = format!("xl/tables/table{}.xml", index + 1);
+            let replacement = package_text(&exported.value, &part)
+                .replace("[@Amount]*2", &format!("sales{index}[Amount]*2"));
+            table_replacements.push((part, replacement));
+        }
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml")
+            .replace("[@Amount]*2", "[Amount]*2");
+        let mut replacements: Vec<_> = table_replacements
+            .iter()
+            .map(|(part, replacement)| (part.as_str(), replacement.as_str()))
+            .collect();
+        replacements.push(("xl/worksheets/sheet1.xml", &worksheet));
+        let package = rewrite_package(&exported.value, &replacements, &[]);
+
+        let imported = import_xlsx(&package, ConversionLimits::default()).unwrap();
+        assert!(
+            !imported.value.sheets[0]
+                .items
+                .iter()
+                .any(|item| matches!(item, SheetItem::Fill(_)))
+        );
+        for index in 0..TABLE_COUNT {
+            let column = 2 + u64::try_from(index).unwrap() * 4;
+            let location = ConversionLocation::cell(
+                SheetId::parse("data").unwrap(),
+                Coordinate::new(column, 2).unwrap(),
+            );
+            let outcomes = formula_outcomes_at(&imported.report, &location);
+            assert_eq!(outcomes.len(), 1, "{location:?}: {outcomes:?}");
+            assert!(
+                outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("implicit intersection"))
+            );
+        }
+    }
+
+    #[test]
+    fn unsafe_calculated_columns_reconcile_report_evidence_once_per_workbook() {
+        const SHEET_COUNT: usize = 8;
+        let sheets = (0..SHEET_COUNT)
+            .map(|index| {
+                let table = TableId::parse(&format!("sales{index}")).unwrap();
+                Sheet {
+                    id: SheetId::parse(&format!("data_{index}")).unwrap(),
+                    label: format!("Data {index}"),
+                    items: vec![
+                        SheetItem::Table(Table {
+                            id: table.clone(),
+                            block: Block::new(
+                                Coordinate::parse("A1").unwrap(),
+                                vec![
+                                    vec![
+                                        Cell::new(Value::Text("Amount".to_owned())),
+                                        Cell::new(Value::Text("Total".to_owned())),
+                                    ],
+                                    vec![Cell::new(Value::Number(1.0)), Cell::new(Value::Blank)],
+                                ],
+                            )
+                            .unwrap(),
+                            origin: None,
+                        }),
+                        SheetItem::Fill(Fill {
+                            target: FillTarget::TableColumn {
+                                table,
+                                header: "Total".to_owned(),
+                            },
+                            formula: FormulaSource::new("=[@Amount]*2").unwrap(),
+                            origin: None,
+                        }),
+                    ],
+                    origin: None,
+                }
+            })
+            .collect();
+        let exported = export_xlsx(
+            &Workbook {
+                sheets,
+                ..Workbook::default()
+            },
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        let mut owned_replacements = Vec::new();
+        for index in 0..SHEET_COUNT {
+            let table_part = format!("xl/tables/table{}.xml", index + 1);
+            owned_replacements.push((
+                table_part,
+                package_text(
+                    &exported.value,
+                    &format!("xl/tables/table{}.xml", index + 1),
+                )
+                .replace("[@Amount]*2", &format!("sales{index}[Amount]*2")),
+            ));
+            let worksheet_part = format!("xl/worksheets/sheet{}.xml", index + 1);
+            owned_replacements.push((
+                worksheet_part.clone(),
+                package_text(&exported.value, &worksheet_part).replace("[@Amount]*2", "[Amount]*2"),
+            ));
+        }
+        let replacements: Vec<_> = owned_replacements
+            .iter()
+            .map(|(part, replacement)| (part.as_str(), replacement.as_str()))
+            .collect();
+        let package = rewrite_package(&exported.value, &replacements, &[]);
+
+        let imported = import_xlsx(&package, ConversionLimits::default()).unwrap();
+        for index in 0..SHEET_COUNT {
+            let location = ConversionLocation::cell(
+                SheetId::parse(&format!("data_{index}")).unwrap(),
+                Coordinate::parse("B2").unwrap(),
+            );
+            let outcomes = formula_outcomes_at(&imported.report, &location);
+            assert_eq!(outcomes.len(), 1, "{location:?}: {outcomes:?}");
+            assert!(
+                outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("implicit intersection"))
+            );
+        }
+    }
+
+    #[test]
     fn totals_rows_remain_ordinary_cells_and_never_expand_table_data() {
         let package = totals_row_package();
         let imported = import_xlsx(&package, ConversionLimits::default()).unwrap();
@@ -10462,7 +11953,7 @@ mod tests {
             ("sales[@Age]", "=sales[@Age]", true),
             ("other[@Age]", "=#REF!", false),
             ("sales[@Missing]", "=#REF!", false),
-            ("sales[@age]", "=#REF!", false),
+            ("sales[@age]", "=sales[@Age]", true),
         ] {
             let worksheet = if formula == "[@Age]" {
                 source_sheet.clone()
@@ -10514,6 +12005,138 @@ mod tests {
                 assert!(prepared.diagnostics.is_empty(), "{formula}: {prepared:?}");
             }
         }
+    }
+
+    #[test]
+    fn structured_headers_canonicalize_unicode_case_for_formulas_and_names() {
+        let table = TableId::parse("sales").unwrap();
+        let headers = BTreeMap::from([(
+            table.clone(),
+            TableHeaderIndex::from_iter(["Ämount".to_owned()]),
+        )]);
+        let mut formula =
+            parse_portable_formula("=sales[äMOUNT]", ConversionLimits::default()).unwrap();
+        let normalization =
+            replace_invalid_current_row_references(&mut formula.expression, None, &headers);
+        assert!(normalization.canonicalized);
+        assert!(!normalization.replaced);
+        assert_eq!(format_formula(&formula).unwrap(), "=sales[Ämount]");
+
+        let target = resolve_name_target(
+            &DefinedName {
+                name: "selected".to_owned(),
+                expression: "sales[äMOUNT]".to_owned(),
+                local_sheet: None,
+            },
+            &[],
+            &[],
+            &BTreeMap::from([("sales".to_owned(), table.clone())]),
+            &headers,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(matches!(
+            target,
+            NameTarget::TableColumn { table: target_table, header }
+                if target_table == table && header == "Ämount"
+        ));
+    }
+
+    #[test]
+    fn reserved_header_canonicalization_lowers_formula_without_retyping_its_selector() {
+        let table = TableId::parse("sales").unwrap();
+        let headers = BTreeMap::from([(
+            table.clone(),
+            TableHeaderIndex::from_iter(["#Data".to_owned()]),
+        )]);
+        let mut formula =
+            parse_portable_formula("=IFERROR(sales[#data],7)", ConversionLimits::default())
+                .unwrap();
+        let normalization =
+            replace_invalid_current_row_references(&mut formula.expression, None, &headers);
+        assert!(!normalization.canonicalized);
+        assert!(normalization.replaced);
+        let source = format_formula(&formula).unwrap();
+        assert_eq!(source, "=IFERROR(#REF!,7)");
+        let reparsed = parse_portable_formula(&source, ConversionLimits::default()).unwrap();
+        assert_eq!(format_formula(&reparsed).unwrap(), source);
+
+        let target = resolve_name_target(
+            &DefinedName {
+                name: "selected".to_owned(),
+                expression: "sales['#data]".to_owned(),
+                local_sheet: None,
+            },
+            &[],
+            &[],
+            &BTreeMap::from([("sales".to_owned(), table.clone())]),
+            &headers,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(matches!(
+            target,
+            NameTarget::TableColumn { table: target_table, header }
+                if target_table == table && header == "#Data"
+        ));
+    }
+
+    #[test]
+    fn reserved_header_canonicalization_reports_selector_kind_loss_truthfully() {
+        let table = TableId::parse("sales").unwrap();
+        let source = Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Table(Table {
+                        id: table,
+                        block: Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![
+                                vec![Cell::new(Value::Text("#Data".to_owned()))],
+                                vec![Cell::new(Value::Number(1.0))],
+                            ],
+                        )
+                        .unwrap(),
+                        origin: None,
+                    }),
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("C1").unwrap(),
+                            vec![vec![Cell::new(Value::Formula(
+                                FormulaSource::new("=IFERROR(sales[#data],7)").unwrap(),
+                            ))]],
+                        )
+                        .unwrap(),
+                    ),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        assert!(
+            package_text(&exported.value, "xl/worksheets/sheet1.xml")
+                .contains("<f>IFERROR(sales['#data],7)</f>")
+        );
+        let imported = import_xlsx(&exported.value, ConversionLimits::default()).unwrap();
+        let location = ConversionLocation::cell(
+            SheetId::parse("data").unwrap(),
+            Coordinate::parse("C1").unwrap(),
+        );
+        assert_eq!(
+            imported_cell_value(&imported.value, "data", "C1"),
+            &Value::Formula(FormulaSource::new("=IFERROR(#REF!,7)").unwrap())
+        );
+        let outcomes = formula_outcomes_at(&imported.report, &location);
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(outcomes[0].detail.as_deref().is_some_and(|detail| {
+            detail.contains("could not retain its Excel table/header semantics")
+        }));
+        assert!(outcomes[0].detail.as_deref().is_none_or(|detail| {
+            !detail.contains("without a retained matching table/header context")
+        }));
     }
 
     #[test]
@@ -11787,6 +13410,31 @@ mod tests {
                 .detail
                 .as_deref()
                 .is_some_and(|detail| detail.contains("cached scalar snapshot"))
+        );
+    }
+
+    #[test]
+    fn escaped_structured_selectors_are_translated_for_shared_and_array_masters() {
+        let (shared, _) = parse_shared_formula_worksheet(
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"shared\" si=\"7\" ref=\"A1:A2\">sales['#Items]</f><v>0</v></c></row><row r=\"2\"><c r=\"A2\"><f t=\"shared\" si=\"7\"/><v>0</v></c></row></sheetData></worksheet>",
+            ConversionLimits::default(),
+        );
+        for coordinate in ["A1", "A2"] {
+            assert_eq!(
+                worksheet_value(&shared, coordinate),
+                &Value::Formula(FormulaSource::new("=sales[#Items]").unwrap()),
+                "shared master path: {coordinate}"
+            );
+        }
+
+        let (array, _) = parse_shared_formula_worksheet(
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1\">sales['#Items]</f><v>0</v></c></row></sheetData></worksheet>",
+            ConversionLimits::default(),
+        );
+        assert_eq!(
+            worksheet_value(&array, "A1"),
+            &Value::Formula(FormulaSource::new("=sales[#Items]").unwrap()),
+            "single-cell array master path"
         );
     }
 
@@ -14124,7 +15772,7 @@ mod tests {
         let mut table_names = BTreeMap::new();
         table_names.insert("sales".to_owned(), sales_id.clone());
         let mut headers = BTreeMap::new();
-        headers.insert(sales_id, BTreeSet::from(["Amount".to_owned()]));
+        headers.insert(sales_id, TableHeaderIndex::from_iter(["Amount".to_owned()]));
         // A name pointing at a column its table does not have is ordinary
         // leftover workbook state -- real published workbooks carry names for
         // deleted columns, array constants and sort bookkeeping -- so it is
@@ -14497,7 +16145,11 @@ mod tests {
                     generated_name_spellings: &generated,
                     bare_table_names: &NO_TABLE_NAMES,
                 },
-            ),
+                usize::MAX,
+                None,
+            )
+            .unwrap()
+            .source,
             "=#NAME?+1",
             "the valid XLSX name My.Sales does not make my_sales resolve"
         );
@@ -14522,7 +16174,11 @@ mod tests {
                     generated_name_spellings: &generated,
                     bare_table_names: &tables,
                 },
-            ),
+                usize::MAX,
+                None,
+            )
+            .unwrap()
+            .source,
             "=SUM(my_sales[#Data])"
         );
         assert_eq!(
@@ -14536,7 +16192,11 @@ mod tests {
                     generated_name_spellings: &generated,
                     bare_table_names: &tables,
                 },
-            ),
+                usize::MAX,
+                None,
+            )
+            .unwrap()
+            .source,
             "=SUM(my_sales[Amount])"
         );
     }
@@ -15303,7 +16963,8 @@ mod tests {
         let sheet_ids = [SheetId::parse("data").unwrap()];
         let sales_id = TableId::parse("sales").unwrap();
         let tables = BTreeMap::from([("sales".to_owned(), sales_id.clone())]);
-        let headers = BTreeMap::from([(sales_id, BTreeSet::from(["Amount".to_owned()]))]);
+        let headers =
+            BTreeMap::from([(sales_id, TableHeaderIndex::from_iter(["Amount".to_owned()]))]);
         let unsupported = [
             ("whole_column", "Data!$A:$A"),
             ("multi_area", "Data!$A$1,Data!$C$3"),
@@ -16131,10 +17792,13 @@ mod tests {
                 generated_name_spellings: &NO_GENERATED_LOCAL_NAMES,
                 bare_table_names: &NO_TABLE_NAMES,
             },
-        );
+            usize::MAX,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
-            translated,
+            translated.source,
             "=SUM (grand_total)+Sales[Amount]+\"Total\"".to_owned()
         );
     }
@@ -16259,7 +17923,11 @@ mod tests {
                     generated_name_spellings: &NO_GENERATED_LOCAL_NAMES,
                     bare_table_names: &NO_TABLE_NAMES,
                 },
-            ),
+                usize::MAX,
+                None,
+            )
+            .unwrap()
+            .source,
             "=SUM(sales[Total])+named_total"
         );
     }
@@ -17057,7 +18725,11 @@ mod tests {
                     generated_name_spellings: &NO_GENERATED_LOCAL_NAMES,
                     bare_table_names: &NO_TABLE_NAMES,
                 },
-            ),
+                usize::MAX,
+                None,
+            )
+            .unwrap()
+            .source,
             "=SUM(escaped_total)"
         );
     }
@@ -17077,7 +18749,11 @@ mod tests {
                     generated_name_spellings: &NO_GENERATED_LOCAL_NAMES,
                     bare_table_names: &NO_TABLE_NAMES,
                 },
-            ),
+                usize::MAX,
+                None,
+            )
+            .unwrap()
+            .source,
             "=#REF!+named_ref"
         );
     }

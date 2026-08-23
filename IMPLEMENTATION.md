@@ -802,6 +802,42 @@ now-superseded exact body-cell formula outcomes while preserving independent
 array/shared/data-table loss evidence, and reports the replacement at the
 table-column source location.
 
+The XLSX adapter owns a typed structured-selector codec rather than copying
+bracket text between formula dialects. Excel apostrophe-escapes `'`, `[`, `]`,
+`#`, and `@`, while Marksheet doubles only `]`; decoding the complete Excel
+atom before formatting portable source keeps `['#Items]` a column instead of a
+quoted header spelling. The codec recognizes the equivalent simple forms `[]`,
+`[[Header]]`, `[@[Header]]`, `[[#Data],[Header]]`, and
+`[[#This Row],[Header]]`; unsupported composite selectors and Marksheet-kind
+ambiguities intentionally flow through existing cached-snapshot or typed
+replacement reporting. The same codec renders formulas, table fills, and
+defined-name table-column targets on export, prefixing every Excel-special
+header character and rejecting empty or edge-space selectors when a formula or
+name target requires one. Formula string limits check again after selector and
+identifier rewrites.
+Readability spaces inside Excel selector bracket levels are normalized, so
+`[ Amount ]` and `[[#Data], [ Amount ]]` select `Amount`; they do not authorize
+literal edge-space headers.
+
+Table-header resolution prefers the exact declaration spelling, then one
+unique Unicode-lowercased match, and canonicalizes the retained portable
+header/name target to the declaration. If that formula canonicalization would
+retype a portable Column as a region or current-row selector, it lowers that
+node to `#REF!` instead; typed name targets retain their column kind. Folded
+duplicates are rejected rather than guessed.
+
+Excel calculated-column declarations also require a distinct conservative
+pass. A bare `[Header]` or `table[Header]` can be implicit intersection in
+Excel but means a Marksheet table range, so the importer does not materialize
+such a declaration as an exact fill. It removes the fill, rewrites structured
+column nodes in retained body formulas to typed `#REF!`, and reports the loss
+at the table-column source while leaving enclosing portable expressions live.
+Only physical formula-bearing body cells are reconstructed; scalar-only cells
+are never invented as formulas, and synthesized bare-selector cells use the
+same A1-copy rewrite as Excel's row fill while reusing the source formula-count
+budget. Explicit `@` current-row selectors remain eligible for the ordinary late
+context check.
+
 An empty table `autoFilter` may name either the source range including totals
 or the reduced header-and-data range: both shapes occur in conforming and
 widely generated packages, and neither carries retained filter semantics.
