@@ -1,0 +1,13 @@
+{
+  "name": "@marksheet/visual-grid",
+  "version": "0.1.0",
+  "description": "Bounded parser for Marksheet visual-grid blocks",
+  "type": "module",
+  "main": "index.js",
+  "exports": "./index.js",
+  "license": "MIT",
+  "files": ["index.js", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

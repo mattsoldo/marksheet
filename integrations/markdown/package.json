@@ -1,0 +1,12 @@
+{
+  "name": "marksheet-markdown-integrations",
+  "private": true,
+  "workspaces": [
+    "visual-grid",
+    "markdown-it-visual-grid",
+    "marked-visual-grid"
+  ],
+  "scripts": {
+    "test": "npm test --workspaces --if-present"
+  }
+}

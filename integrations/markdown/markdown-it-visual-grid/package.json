@@ -10,6 +10,9 @@
   "scripts": {
     "test": "node --test test/*.test.js"
   },
+  "dependencies": {
+    "@marksheet/visual-grid": "0.1.0"
+  },
   "peerDependencies": {
     "markdown-it": ">=14 <15"
   },

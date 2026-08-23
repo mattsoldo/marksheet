@@ -8,6 +8,13 @@ for source-form recognition and aligned cell decoding. The Rust reference test
 loads the same file, so a downstream parser plugin can reuse the vectors without
 transcribing examples from prose.
 
+The local packages demonstrate the same contract at three layers:
+
+- [`visual-grid`](visual-grid/) is the bounded, parser-independent decoder;
+- [`markdown-it-visual-grid`](markdown-it-visual-grid/) integrates it with
+  markdown-it; and
+- [`marked-visual-grid`](marked-visual-grid/) integrates it with Marked.
+
 The proposed Markdown rendering is a body-only HTML table. Marksheet aligned
 grids have no header separator and their first row is ordinary data. A plugin
 must not silently invent `<th>` semantics. It should preserve decoded text and

@@ -1,0 +1,25 @@
+{
+  "name": "@marksheet/marked-visual-grid",
+  "version": "0.1.0",
+  "description": "Opt-in Marked rendering for Marksheet visual grids",
+  "type": "module",
+  "main": "index.js",
+  "exports": "./index.js",
+  "license": "MIT",
+  "files": ["index.js", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@marksheet/visual-grid": "0.1.0"
+  },
+  "peerDependencies": {
+    "marked": ">=18 <19"
+  },
+  "devDependencies": {
+    "marked": "18.0.10"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

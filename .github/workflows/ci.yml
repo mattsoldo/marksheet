@@ -324,8 +324,8 @@ jobs:
         working-directory: integrations/editors/vscode
         run: npm test
 
-      - name: Test markdown-it visual-grid extension
-        working-directory: integrations/markdown/markdown-it-visual-grid
+      - name: Test Markdown visual-grid extensions
+        working-directory: integrations/markdown
         run: |
           npm ci
           npm test
