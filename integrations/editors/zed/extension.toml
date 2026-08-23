@@ -6,9 +6,10 @@ authors = ["Marksheet project contributors"]
 description = "Language support and live validation for Marksheet workbooks"
 repository = "https://github.com/mattsoldo/marksheet"
 
-[grammars.marksheet]
+[grammars.csv]
 repository = "https://github.com/tree-sitter-grammars/tree-sitter-csv"
 rev = "f6bf6e35eb0b95fbadea4bb39cb9709507fcb181"
+path = "csv"
 
 [language_servers.marksheet]
 name = "Marksheet Language Server"

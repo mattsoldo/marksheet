@@ -1,8 +1,7 @@
 name = "Marksheet"
-grammar = "marksheet"
+grammar = "csv"
 path_suffixes = ["ms"]
 first_line_pattern = "^#!marksheet(?:[ \\t]|$)"
-line_comments = ["# "]
 tab_size = 2
 hard_tabs = false
 autoclose_before = ";:.,=}])>"

@@ -14,6 +14,10 @@ are not workbooks. To validate a bare `.csv` or Markdown-table `.md` document,
 choose **Marksheet** from Zed's language selector for that buffer. Source-form
 selection still comes from the bytes, never the filename.
 
+The language does not register a line-comment prefix. `#` starts comments only
+in rich marked workbooks; it remains data in implicit CSV, aligned-grid, and
+Markdown-table sources, so a universal editor comment action would be unsafe.
+
 The language supplies two tasks:
 
 - **Marksheet: Validate workbook** runs the same validator as the LSP.
