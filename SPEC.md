@@ -365,11 +365,15 @@ prose or another block after a selected table is likewise table data and must
 be rectangular. The table may have no body rows.
 
 Opening or saving without edits MUST preserve exact bytes. Canonical formatting
-preserves the Markdown-table source form, emits compact leading and trailing
-borders without padding, at least three hyphens in every delimiter cell, the
-authored alignment direction, escaped literal pipes and backslashes, LF line
-endings, and one final newline. Compact borders also keep an edge-adjacent
-U+2502 from acquiring the whitespace qualification of section 5.2. Values
+preserves the Markdown-table source form, normally emits compact leading and
+trailing borders without padding, at least three hyphens in every delimiter
+cell, the authored alignment direction, escaped literal pipes and backslashes,
+LF line endings, and one final newline. Compact borders also keep an
+edge-adjacent U+2502 from acquiring the whitespace qualification of section
+5.2. When compact Markdown header spelling would expose a qualified U+2502
+that was shielded by a valid whole-row JSON string, canonical output MAY retain
+an unbordered whole-row JSON header to preserve the Markdown-table source form
+and decoded cell values. Values
 containing a physical newline, a carriage return, or significant leading or
 trailing ASCII space or tab are not representable in this source form; an edit
 or promotion that would require one MUST refuse rather than silently change
