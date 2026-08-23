@@ -124,7 +124,7 @@ export class ViewerApp {
           <div class="brand"><span class="brand-mark" aria-hidden="true">M</span> Marksheet</div>
           <span class="file-name" id="file-name">No workbook open</span>
           <div class="topbar-actions">
-            <input class="sr-only" id="file-input" type="file" accept=".ms,.csv,text/plain" />
+            <input class="sr-only" id="file-input" type="file" accept=".ms,.csv,.md,text/plain,text/markdown" />
             <button id="open-file" type="button">Open local file</button>
             <button id="save-file" class="primary" type="button" disabled>Save</button>
             <button id="cancel-work" type="button" disabled>Cancel work</button>
@@ -250,7 +250,13 @@ export class ViewerApp {
       }
       const handles = await picker({
         multiple: false,
-        types: [{ description: "Marksheet or CSV workbook", accept: { "text/plain": [".ms", ".csv"] } }],
+        types: [{
+          description: "Marksheet workbook",
+          accept: {
+            "text/plain": [".ms", ".csv"],
+            "text/markdown": [".md"],
+          },
+        }],
       });
       const handle = handles[0];
       if (!handle) return;

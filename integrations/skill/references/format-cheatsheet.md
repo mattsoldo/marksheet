@@ -1,9 +1,44 @@
 # Marksheet Draft 0.1 cheatsheet
 
-Marksheet has two source forms. An ordinary nonempty rectangular CSV document
-is already a bare Marksheet workbook with implicit sheet ID `sheet1`, label
+Marksheet has four source forms selected from the contents, in this order:
+
+1. `#!marksheet` at byte zero reserves extended syntax.
+2. A qualified visible `│` on the first physical row selects aligned-grid.
+3. A portable Markdown header and delimiter in the first two physical rows
+   selects Markdown-table.
+4. Every other nonempty document starts as bare RFC 4180 CSV.
+
+The three markerless forms are implicit workbooks with sheet ID `sheet1`, label
 `Sheet 1`, and one unnamed block at `A1`. Directives and comments have no
-special meaning in that form.
+special meaning in those forms.
+
+Aligned-grid is the native human-readable step beyond CSV. A `│` is structural
+only when ASCII space or tab appears immediately on both sides (or the relevant
+side is a row edge). Surrounding ASCII horizontal whitespace is delimiter
+padding, not cell content:
+
+```text
+Item      │ Cost │ Quantity
+Rent      │ 1500 │ 1
+Utilities │  200 │ 1
+```
+
+Every row has the same width. Use a whole-cell JSON string when leading or
+trailing space, tabs, controls, or a potentially structural `│` belong to the
+cell value.
+
+A Markdown table is also valid for copy and paste when its first two rows are
+a header and portable delimiter, it has at least two columns, and all body rows
+have exactly that width:
+
+```markdown
+| Item | Cost |
+| --- | ---: |
+| Rent | 1500 |
+```
+
+The delimiter row is metadata rather than workbook data. `\|` encodes a cell
+pipe and `\\` encodes a backslash; other inline Markdown remains literal text.
 
 Extended documents begin at byte zero with:
 
@@ -11,12 +46,13 @@ Extended documents begin at byte zero with:
 #!marksheet 0.1
 ```
 
-The filename extension does not select the form. The byte-zero prefix
-`#!marksheet` is reserved for extended syntax, so a bare document whose first
-field begins with that text must quote the field. A first field beginning
-U+FEFF must likewise be quoted so it cannot encode as a forbidden byte-order
-mark. Preserve the current source form during ordinary edits; promote a bare
-document only when an explicitly requested feature requires it.
+The filename extension does not select the form. Because `#!marksheet` at byte
+zero is reserved, a bare CSV first field beginning with that text must be CSV
+quoted; a first field beginning U+FEFF must likewise be quoted so it cannot
+encode as a forbidden byte-order mark. Writers also protect data that would
+accidentally form an aligned or Markdown signature. Preserve the current source
+form during ordinary edits; promote a markerless document only when an
+explicitly requested feature requires it.
 
 ## Workbook declarations
 

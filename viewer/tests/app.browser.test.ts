@@ -291,6 +291,34 @@ describe("viewer browser shell", () => {
     root.remove();
   });
 
+  it("opens Markdown tables through the byte-based worker path and preserves their save filename", async () => {
+    const root = document.createElement("main");
+    document.body.append(root);
+    const adapter = new MockAdapter();
+    const open = vi.spyOn(adapter, "open");
+    const app = new ViewerApp(root, adapter);
+    const markdown = "| Name | Amount |\n| --- | ---: |\n| Rent | 1500 |\n";
+    const file = new File([markdown], "budget.md", { type: "text/markdown" });
+    const input = root.querySelector<HTMLInputElement>("#file-input")!;
+    Object.defineProperty(input, "files", { configurable: true, value: [file] });
+
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+
+    await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(root.querySelector("#status")?.textContent)
+      .toBe("Opened budget.md at revision 1"));
+    expect(open).toHaveBeenCalledWith(encoder.encode(markdown));
+    expect(root.querySelector("#file-name")?.textContent).toBe("budget.md");
+
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    (root.querySelector("#save-file") as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(anchorClick).toHaveBeenCalledTimes(1));
+    expect(anchorClick.mock.instances[0]).toHaveProperty("download", "budget.md");
+    anchorClick.mockRestore();
+    app.dispose();
+    root.remove();
+  });
+
   it("renders calculated values from visible-region without standalone calculation", async () => {
     const root = document.createElement("main");
     document.body.append(root);

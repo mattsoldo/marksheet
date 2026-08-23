@@ -12,8 +12,9 @@ Viewer types are re-exported directly from the binding's generated
 
 The viewer provides:
 
-- local `.ms` and bare `.csv` open, guarded File System Access saves when a
-  browser supplies a file handle, and an explicit download fallback otherwise;
+- local `.ms`, bare `.csv`, and Markdown-table `.md` open, guarded File System
+  Access saves when a browser supplies a file handle, and an explicit download
+  fallback otherwise;
 - source-order sheet tabs and a finite 30×12 viewport with three-cell overscan;
 - separate authored, formula, calculated, virtual-fill, resolved-style, and
   geometry layers;
@@ -109,6 +110,11 @@ view should show only the focused source change.
 For the bare-form proof, open
 `../tests/conformance/valid/bare_csv.csv`. Confirm that it appears as `Sheet 1`
 and that Save retains both the CSV source form and the `.csv` filename.
+
+For Markdown interoperability, open
+`../tests/conformance/valid/markdown_table.ms` (or copy it to a `.md` file).
+Confirm that the header is the first data row, the delimiter row is omitted
+from the grid, and Save retains the Markdown-table source form and filename.
 
 In a browser that supports the File System Access API, this flow opens through
 the file picker and Save rereads the selected file's exact bytes before it
