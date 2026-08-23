@@ -2,12 +2,10 @@
   "protocol": "marksheet-conversion-fixture@1",
   "request": {"source": {"format": "marksheet", "version": "0.1", "path": "sources/core.ms"}, "destination": "csv", "selection": {"table": "sales"}},
   "expect": {
-    "fidelity": "lossy",
-    "artifact": "generated/sales.csv",
+    "fidelity": "unsupported",
     "outcomes": [
-      {"feature": "selected_table", "outcome": "exact", "location": {"table": "sales"}},
-      {"feature": "workbook_features_outside_selection", "outcome": "omitted"}
+      {"feature": "source_workbook", "outcome": "unsupported", "location": {"sheet": "inputs", "cell": "D2"}}
     ],
-    "diagnostics": [{"code": "MS4102", "severity": "warning", "location": {"table": "sales"}}]
+    "diagnostics": [{"code": "MS4105", "severity": "error", "location": {"sheet": "inputs", "cell": "D2"}}]
   }
 }

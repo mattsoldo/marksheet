@@ -17,7 +17,8 @@ The cases cover:
 - exact core Marksheet-to-XLSX conversion;
 - lossy extension/chart export and macro/chart XLSX import;
 - explicit XLSX resource-limit refusal;
-- selected-table and selected-sheet-range CSV output; and
+- selected-table refusal for a nonportable structured formula, plus
+  selected-sheet-range CSV output; and
 - rejection of a CSV request without an explicit selection; and
 - CSV import with explicit table and exact-range Marksheet targets, including
   rejection of an implicit target.

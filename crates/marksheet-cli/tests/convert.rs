@@ -100,9 +100,9 @@ fn csv_export_requires_one_explicit_selection_and_reports_omissions() {
             "--output",
             selected_output.to_str().expect("UTF-8 path"),
             "--sheet",
-            "summary",
+            "inputs",
             "--range",
-            "A1:B3",
+            "A1:B2",
         ],
     );
     assert!(
@@ -121,7 +121,7 @@ fn csv_export_requires_one_explicit_selection_and_reports_omissions() {
             .any(|outcome| outcome["feature"] == "selected_range")
     );
     let csv = fs::read_to_string(selected_output).expect("selected CSV artifact");
-    assert!(csv.starts_with("Metric,Value\n"), "CSV: {csv}");
+    assert!(csv.starts_with("Item,Amount\n"), "CSV: {csv}");
 }
 
 #[test]

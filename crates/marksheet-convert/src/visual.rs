@@ -9,11 +9,8 @@ use marksheet_model::{
 use crate::{
     Conversion, ConversionEvent, ConversionFailure, ConversionFeature, ConversionLimits,
     ConversionLocation, ConversionReport, ConversionResult, ConvertError, ConvertErrorCode,
-    FormatDescriptor, FormulaDisposition,
-    csv::{
-        CsvExportSelection, range_has_selected_cell, scalar_spelling, selected_value,
-        validate_csv_export_formula,
-    },
+    FormatDescriptor, FormulaDisposition, FormulaEvent,
+    csv::{CsvExportSelection, project_selected_cell, scalar_spelling},
 };
 
 /// A finite rectangle selected for export to an implicit tabular source form.
@@ -128,14 +125,6 @@ fn export_visual_grid_inner(
         .at(selection_location(selection, &sheet.id, range)));
     }
     check_area(width, height, limits)?;
-    if matches!(selection, GridExportSelection::Range { .. })
-        && !range_has_selected_cell(sheet, range)
-    {
-        return Err(invalid_selection(format!(
-            "selected range {range} contains no authored or fill-derived cell"
-        )));
-    }
-
     let location = selection_location(selection, &sheet.id, range);
     let mut report = ConversionReport::new(FormatDescriptor::marksheet_ir(), target.descriptor());
     report.exact_event(
@@ -152,7 +141,9 @@ fn export_visual_grid_inner(
 
     let mut output = Vec::new();
     let mut formula_count = 0_u64;
-    let mut materialized_fill = false;
+    let mut formula_events = Vec::new();
+    let mut materialized_fill_count = 0_u64;
+    let mut hole_count = 0_u64;
     for row in range.start.row..=range.end.row {
         if matches!(target, VisualTarget::MarkdownTable) {
             push_bounded(&mut output, b"|", limits)?;
@@ -162,31 +153,45 @@ fn export_visual_grid_inner(
                 push_bounded(&mut output, " │ ".as_bytes(), limits)?;
             }
             let coordinate = Coordinate { column, row };
-            materialized_fill |= sheet.virtual_cell(coordinate).is_some();
-            if let Some(authored) = sheet.authored_cell(coordinate) {
-                check_decoded_string_limit(&authored.cell.value, limits)?;
+            let projected = project_selected_cell(
+                sheet,
+                range,
+                coordinate,
+                &workbook.settings.formula_profile,
+                limits,
+                &mut formula_count,
+            )?;
+            if projected.value.is_none() {
+                hole_count = hole_count
+                    .checked_add(1)
+                    .ok_or_else(|| resource("selected hole count overflow"))?;
             }
-            if let Some(virtual_cell) = sheet.virtual_cell(coordinate) {
-                check_string_bytes(virtual_cell.formula.as_str(), limits)?;
+            if projected.materialized_fill {
+                materialized_fill_count = materialized_fill_count
+                    .checked_add(1)
+                    .ok_or_else(|| resource("materialized fill count overflow"))?;
             }
-            let value = selected_value(sheet, coordinate, limits)?.unwrap_or(Value::Blank);
+            let value = projected.value.unwrap_or(Value::Blank);
             check_decoded_string_limit(&value, limits)?;
             if let Value::Formula(formula) = &value {
-                formula_count = formula_count
-                    .checked_add(1)
-                    .ok_or_else(|| resource("formula count overflow"))?;
-                if formula_count > limits.max_formulas {
-                    return Err(resource("formula count exceeds the configured limit"));
+                let disposition = projected
+                    .formula_disposition
+                    .expect("formula projections carry a disposition");
+                if disposition == FormulaDisposition::Replaced {
+                    return Err(invalid_workbook(
+                        "selected projection cannot replace a portable formula",
+                    ));
                 }
-                if workbook.settings.formula_profile != "portable-a1@1" {
-                    return Err(unsupported(format!(
-                        "formula-bearing {} export does not support source profile {:?}",
-                        target.label(),
-                        workbook.settings.formula_profile
-                    ))
-                    .at(ConversionLocation::cell(sheet.id.clone(), coordinate)));
-                }
-                validate_csv_export_formula(formula.as_str(), &sheet.id, coordinate, limits)?;
+                formula_events.push(FormulaEvent {
+                    disposition,
+                    source: (!projected.materialized_fill).then_some(
+                        projected
+                            .source_formula
+                            .expect("formula projections retain source spelling"),
+                    ),
+                    destination: Some(formula.as_str().to_owned()),
+                    locations: vec![ConversionLocation::cell(sheet.id.clone(), coordinate)],
+                });
             }
             let spelling = scalar_spelling(&value)?;
             let first_row = row == range.start.row;
@@ -220,32 +225,37 @@ fn export_visual_grid_inner(
         )
         .at(location.clone()),
     );
-    if formula_count != 0 {
-        let disposition = if materialized_fill {
-            FormulaDisposition::Translated
-        } else {
-            FormulaDisposition::Preserved
-        };
-        report.exact_event(
-            ConversionEvent::new(
-                ConversionFeature::Formula,
-                if materialized_fill {
-                    format!(
-                        "{formula_count} portable formulas were preserved, including materialized fill formulas"
-                    )
-                } else {
-                    format!("{formula_count} portable formula spellings were preserved")
-                },
-            )
-            .formula(disposition)
-            .at(location.clone()),
-        );
+    for event in formula_events {
+        report.formula(event);
     }
-    if materialized_fill {
+    if materialized_fill_count != 0 {
         report.approximate(
             ConversionEvent::new(
                 "fill_materialization",
-                "fill-derived formulas were materialized as individual cells",
+                format!(
+                    "{materialized_fill_count} fill-derived formulas were materialized as individual cells"
+                ),
+            )
+            .at(location.clone()),
+        );
+    }
+    if hole_count != 0 {
+        report.approximate(
+            ConversionEvent::new(
+                "hole_materialization",
+                format!("{hole_count} absent selected cells were materialized as authored blanks"),
+            )
+            .at(location.clone()),
+        );
+    }
+    if selection_is_relocated(&sheet.id, range) {
+        report.approximate(
+            ConversionEvent::new(
+                "selection_relocation",
+                format!(
+                    "selected rectangle {range} on sheet {} was relocated to the implicit sheet1 A1 grid",
+                    sheet.id
+                ),
             )
             .at(location.clone()),
         );
@@ -263,6 +273,10 @@ fn export_visual_grid_inner(
         value: output,
         report: report.finish(),
     })
+}
+
+fn selection_is_relocated(sheet: &SheetId, range: Range) -> bool {
+    sheet.as_str() != "sheet1" || range.start != Coordinate::parse("A1").expect("A1 is valid")
 }
 
 fn prepare(
@@ -565,6 +579,33 @@ mod tests {
         }
     }
 
+    fn workbook_at(sheet: &str, anchor: &str, rows: Vec<Vec<Value>>) -> Workbook {
+        Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse(sheet).unwrap(),
+                label: sheet.to_owned(),
+                items: vec![SheetItem::Block(
+                    Block::new(
+                        Coordinate::parse(anchor).unwrap(),
+                        rows.into_iter()
+                            .map(|row| row.into_iter().map(Cell::new).collect())
+                            .collect(),
+                    )
+                    .unwrap(),
+                )],
+                origin: None,
+            }],
+            ..Workbook::default()
+        }
+    }
+
+    fn selection_on(sheet: &str, range: &str) -> GridExportSelection {
+        GridExportSelection::Range {
+            sheet: SheetId::parse(sheet).unwrap(),
+            range: Range::parse(range).unwrap(),
+        }
+    }
+
     #[test]
     fn aligned_grid_quotes_every_source_form_collision() {
         let source = workbook(vec![
@@ -701,6 +742,365 @@ mod tests {
             },
         )
         .unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::ResourceLimit);
+        assert_eq!(error.report.diagnostics()[0].code, "MS4101");
+    }
+
+    #[test]
+    fn visual_projection_relocates_unqualified_and_same_sheet_a1_references() {
+        let source = workbook_at(
+            "data",
+            "B2",
+            vec![
+                vec![
+                    Value::Number(1.0),
+                    Value::Formula(FormulaSource::new("=B2+data!B3:C3").unwrap()),
+                ],
+                vec![Value::Number(2.0), Value::Number(3.0)],
+            ],
+        );
+        let converted = export_aligned_grid(
+            &source,
+            &selection_on("data", "B2:C3"),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            String::from_utf8(converted.value).unwrap(),
+            "1 │ =A1+sheet1!A2:B2\n2 │ 3\n"
+        );
+        assert!(converted.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "portable_formulas"
+                && outcome.formula == Some(FormulaDisposition::Translated)
+                && outcome.locations
+                    == vec![ConversionLocation::cell(
+                        SheetId::parse("data").unwrap(),
+                        Coordinate::parse("C2").unwrap(),
+                    )]
+        }));
+        assert!(
+            converted
+                .report
+                .outcomes()
+                .iter()
+                .any(|outcome| outcome.feature == "selection_relocation")
+        );
+    }
+
+    #[test]
+    fn visual_projection_relocates_absolute_and_reverse_a1_ranges_without_normalizing_them() {
+        let source = workbook_at(
+            "data",
+            "B2",
+            vec![
+                vec![
+                    Value::Formula(FormulaSource::new("=$B$3+B$3+$B3+SUM(C3:B2)").unwrap()),
+                    Value::Number(1.0),
+                ],
+                vec![Value::Number(2.0), Value::Number(3.0)],
+            ],
+        );
+        let converted = export_aligned_grid(
+            &source,
+            &selection_on("data", "B2:C3"),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(converted.value).unwrap(),
+            "=$A$2+A$2+$A2+SUM(B2:A1) │ 1\n2 │ 3\n"
+        );
+    }
+
+    #[test]
+    fn visual_projection_rejects_references_that_cannot_survive_selection() {
+        for formula in ["=A1", "=other!B2", "=named_total", "=items[Value]"] {
+            let source = workbook_at(
+                "data",
+                "B2",
+                vec![vec![
+                    Value::Number(1.0),
+                    Value::Formula(FormulaSource::new(formula).unwrap()),
+                ]],
+            );
+            let error = export_aligned_grid(
+                &source,
+                &selection_on("data", "B2:C2"),
+                ConversionLimits::default(),
+            )
+            .expect_err(formula);
+            assert_eq!(error.code, ConvertErrorCode::InvalidWorkbook, "{formula}");
+            assert_eq!(
+                error.location,
+                Some(ConversionLocation::cell(
+                    SheetId::parse("data").unwrap(),
+                    Coordinate::parse("C2").unwrap(),
+                )),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn visual_projection_rejects_nonportable_formula_profiles_before_parsing_formula_spelling() {
+        let mut source = workbook_at(
+            "data",
+            "A1",
+            vec![vec![
+                Value::Formula(FormulaSource::new("=A1#").unwrap()),
+                Value::Blank,
+            ]],
+        );
+        source.settings.formula_profile = "vendor-a1@1".to_owned();
+
+        let error = export_aligned_grid(
+            &source,
+            &selection_on("data", "A1:B1"),
+            ConversionLimits::default(),
+        )
+        .expect_err("nonportable source profiles are rejected before portable parsing");
+
+        assert_eq!(error.code, ConvertErrorCode::UnsupportedPackage);
+        assert_eq!(error.report.diagnostics()[0].code, "MS4105");
+        assert_eq!(
+            error.location,
+            Some(ConversionLocation::cell(
+                SheetId::parse("data").unwrap(),
+                Coordinate::parse("A1").unwrap(),
+            ))
+        );
+    }
+
+    #[test]
+    fn visual_projection_materializes_fills_at_their_source_coordinate() {
+        let source = Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("B2").unwrap(),
+                            vec![
+                                vec![Cell::new(Value::Blank), Cell::new(Value::Blank)],
+                                vec![Cell::new(Value::Blank), Cell::new(Value::Blank)],
+                            ],
+                        )
+                        .unwrap(),
+                    ),
+                    SheetItem::Fill(Fill {
+                        target: FillTarget::Range(Range::parse("C3").unwrap()),
+                        formula: FormulaSource::new("=B2").unwrap(),
+                        origin: None,
+                    }),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let converted = export_aligned_grid(
+            &source,
+            &selection_on("data", "B2:C3"),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(converted.value).unwrap(), " │ \n │ =A1\n");
+        assert!(converted.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "fill_materialization"
+                && outcome
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.starts_with('1'))
+        }));
+        assert!(converted.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "portable_formulas"
+                && outcome.formula == Some(FormulaDisposition::Translated)
+        }));
+    }
+
+    #[test]
+    fn visual_projection_materializes_holes_and_allows_empty_rectangles() {
+        let source = workbook_at(
+            "data",
+            "A1",
+            vec![vec![Value::Text("outside selection".to_owned())]],
+        );
+        let converted = export_markdown_table(
+            &source,
+            &selection_on("data", "B2:C3"),
+            ConversionLimits::default(),
+        )
+        .expect("a finite visual rectangle can consist solely of holes");
+        assert_eq!(
+            String::from_utf8(converted.value).unwrap(),
+            "|||\n|---|---|\n|||\n"
+        );
+        assert!(converted.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "hole_materialization"
+                && outcome
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.starts_with('4'))
+        }));
+        assert!(!converted.report.is_lossless());
+    }
+
+    #[test]
+    fn visual_projection_keeps_internal_references_to_holes_as_blank_destination_cells() {
+        let source = workbook_at(
+            "data",
+            "B2",
+            vec![vec![
+                Value::Number(1.0),
+                Value::Formula(FormulaSource::new("=B3").unwrap()),
+            ]],
+        );
+        let converted = export_aligned_grid(
+            &source,
+            &selection_on("data", "B2:C3"),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(converted.value).unwrap(),
+            "1 │ =A2\n │ \n"
+        );
+        assert!(converted.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "hole_materialization"
+                && outcome
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.starts_with('2'))
+        }));
+    }
+
+    #[test]
+    fn visual_projection_reports_preserved_and_translated_formula_counts_separately() {
+        let source = workbook_at(
+            "data",
+            "B2",
+            vec![vec![
+                Value::Formula(FormulaSource::new("=1").unwrap()),
+                Value::Formula(FormulaSource::new("=B2").unwrap()),
+            ]],
+        );
+        let converted = export_aligned_grid(
+            &source,
+            &selection_on("data", "B2:C2"),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(converted.value).unwrap(), "=1 │ =A1\n");
+        let formula_outcomes: Vec<_> = converted
+            .report
+            .outcomes()
+            .iter()
+            .filter(|outcome| outcome.feature == "portable_formulas")
+            .collect();
+        assert_eq!(formula_outcomes.len(), 2);
+        assert!(formula_outcomes.iter().any(|outcome| {
+            outcome.formula == Some(FormulaDisposition::Preserved)
+                && outcome.locations
+                    == vec![ConversionLocation::cell(
+                        SheetId::parse("data").unwrap(),
+                        Coordinate::parse("B2").unwrap(),
+                    )]
+        }));
+        assert!(formula_outcomes.iter().any(|outcome| {
+            outcome.formula == Some(FormulaDisposition::Translated)
+                && outcome.locations
+                    == vec![ConversionLocation::cell(
+                        SheetId::parse("data").unwrap(),
+                        Coordinate::parse("C2").unwrap(),
+                    )]
+        }));
+    }
+
+    #[test]
+    fn visual_projection_enforces_the_post_rewrite_formula_string_limit() {
+        let source = workbook_at(
+            "a",
+            "A1",
+            vec![vec![
+                Value::Formula(FormulaSource::new("=a!A1").unwrap()),
+                Value::Blank,
+            ]],
+        );
+        let error = export_aligned_grid(
+            &source,
+            &selection_on("a", "A1:B1"),
+            ConversionLimits {
+                max_string_bytes: 5,
+                ..ConversionLimits::default()
+            },
+        )
+        .expect_err("renaming the selected sheet expands the formula spelling");
+        assert_eq!(error.code, ConvertErrorCode::ResourceLimit);
+    }
+
+    #[test]
+    fn visual_projection_size_preflight_accounts_for_a1_shrinkage() {
+        let source = workbook_at(
+            "a",
+            "Z1000",
+            vec![vec![
+                Value::Formula(FormulaSource::new("=a!Z1000").unwrap()),
+                Value::Blank,
+            ]],
+        );
+        let converted = export_aligned_grid(
+            &source,
+            &selection_on("a", "Z1000:AA1000"),
+            ConversionLimits {
+                max_string_bytes: 10,
+                ..ConversionLimits::default()
+            },
+        )
+        .expect("the exact relocated spelling fits the configured limit");
+
+        assert_eq!(
+            String::from_utf8(converted.value).unwrap(),
+            "=sheet1!A1 │ \n"
+        );
+    }
+
+    #[test]
+    fn visual_projection_enforces_bound_fill_formula_limits_before_relocation() {
+        let source = Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("sheet1").unwrap(),
+                label: "Sheet 1".to_owned(),
+                items: vec![
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            (0..10).map(|_| vec![Cell::new(Value::Blank)]).collect(),
+                        )
+                        .unwrap(),
+                    ),
+                    SheetItem::Fill(Fill {
+                        target: FillTarget::Range(Range::parse("A1:A10").unwrap()),
+                        formula: FormulaSource::new("=A1").unwrap(),
+                        origin: None,
+                    }),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let error = export_aligned_grid(
+            &source,
+            &selection("A10:B10"),
+            ConversionLimits {
+                max_string_bytes: 3,
+                ..ConversionLimits::default()
+            },
+        )
+        .expect_err("bound =A10 exceeds the decoded formula budget before moving to =A1");
+
         assert_eq!(error.code, ConvertErrorCode::ResourceLimit);
         assert_eq!(error.report.diagnostics()[0].code, "MS4101");
     }

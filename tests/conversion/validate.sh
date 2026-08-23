@@ -180,7 +180,12 @@ for entry in manifest["cases"]:
         assert "unsupported" in statuses and "error" in severities and "artifact" not in expect
     if request["destination"] == "csv":
         if expect["fidelity"] == "unsupported":
-            assert selection_kind is None and {outcome["feature"] for outcome in expect["outcomes"]} == {"csv_selection"}
+            features = {outcome["feature"] for outcome in expect["outcomes"]}
+            assert (
+                selection_kind is None and features == {"csv_selection"}
+            ) or (
+                selection_kind in {"table", "range"} and features == {"source_workbook"}
+            )
         else:
             assert selection_kind in {"table", "range"}
     if request["source"]["format"] == "csv" and request["destination"] == "marksheet":

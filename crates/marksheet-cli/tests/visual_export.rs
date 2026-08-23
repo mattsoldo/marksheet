@@ -129,7 +129,7 @@ fn visual_export_rejects_one_column_without_artifact() {
 }
 
 #[test]
-fn visual_export_rejects_a_cycle_created_by_selection_relocation() {
+fn visual_export_rejects_formula_references_outside_the_selected_rectangle() {
     let temporary = TempDirectory::new("visual-relocation-cycle");
     let source = temporary.path().join("cycle.ms");
     fs::write(
@@ -150,9 +150,35 @@ fn visual_export_rejects_a_cycle_created_by_selection_relocation() {
     assert!(
         report["diagnostics"][0]["message"]
             .as_str()
-            .is_some_and(|message| message.contains("MS2303"))
+            .is_some_and(|message| message.contains("outside selected range"))
     );
     assert!(!output.exists());
+}
+
+#[test]
+fn visual_export_relocates_selected_formula_references_before_re_admission() {
+    let temporary = TempDirectory::new("visual-relocation-formula");
+    let source = temporary.path().join("formula.ms");
+    fs::write(
+        &source,
+        "#!marksheet 0.1\n@sheet data \"Data\"\n@block B2 csv\n1,=B2\n@end\n",
+    )
+    .unwrap();
+    let output = temporary.path().join("formula.aligned.ms");
+    let result = convert(
+        &source,
+        "aligned-grid",
+        &output,
+        &["--sheet", "data", "--range", "B2:C2"],
+    );
+    assert!(
+        result.status.success(),
+        "stdout: {}; stderr: {}",
+        text(&result.stdout),
+        text(&result.stderr)
+    );
+    assert_eq!(fs::read_to_string(output).unwrap(), "1 │ =A1\n");
+    assert_eq!(report(&result)["fidelity"], "lossy");
 }
 
 #[test]

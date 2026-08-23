@@ -1,10 +1,13 @@
 #![allow(clippy::too_many_lines)] // The streaming CSV state machine is clearer kept contiguous.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use marksheet_calc::{
     PreparedWorkbook,
-    formula::{FormulaTemplate, ParseLimits, format_formula, parse},
+    formula::{
+        A1Move, Expr, ExprKind, FormulaRewrite, FormulaTemplate, ParseLimits, Reference,
+        format_formula, parse, rewrite_formula,
+    },
     prepare::{PrepareLimits, PreparedSheet},
 };
 use marksheet_model::{
@@ -161,17 +164,22 @@ fn export_csv_inner(
         ),
     }
     let mut output = Vec::new();
+    let mut formula_count = 0_u64;
     for row in range.start.row..=range.end.row {
         for column in range.start.column..=range.end.column {
             if column != range.start.column {
                 push_bounded(&mut output, b",", limits)?;
             }
             let coordinate = Coordinate { column, row };
-            let value = selected_value(sheet, coordinate, limits)?;
-            if let Some(value) = value {
-                if let Value::Formula(formula) = &value {
-                    validate_csv_export_formula(formula.as_str(), &sheet.id, coordinate, limits)?;
-                }
+            let projected = project_selected_cell(
+                sheet,
+                range,
+                coordinate,
+                &workbook.settings.formula_profile,
+                limits,
+                &mut formula_count,
+            )?;
+            if let Some(value) = projected.value {
                 let spelling = scalar_spelling(&value)?;
                 let encoded = quote_csv(
                     &spelling,
@@ -180,8 +188,14 @@ fn export_csv_inner(
                 push_bounded(&mut output, encoded.as_bytes(), limits)?;
                 if let Value::Formula(formula) = value {
                     report.formula(FormulaEvent {
-                        disposition: FormulaDisposition::Preserved,
-                        source: Some(formula.as_str().to_owned()),
+                        disposition: projected
+                            .formula_disposition
+                            .expect("formula projections carry a disposition"),
+                        source: (!projected.materialized_fill).then_some(
+                            projected
+                                .source_formula
+                                .expect("formula projections retain source spelling"),
+                        ),
                         destination: Some(formula.as_str().to_owned()),
                         locations: vec![ConversionLocation::cell(sheet.id.clone(), coordinate)],
                     });
@@ -365,7 +379,90 @@ fn import_csv_inner(
     })
 }
 
-pub(crate) fn selected_value(
+/// One selected source cell after fill materialization and formula relocation.
+///
+/// A selected export is represented as the implicit A1 grid on `sheet1`.
+/// Consequently, callers must use this projection rather than copying a
+/// source value directly: formula identities have to be relocated with the
+/// selected rectangle.
+#[derive(Clone, Debug)]
+pub(crate) struct SelectedCellProjection {
+    pub value: Option<Value>,
+    pub source_formula: Option<String>,
+    pub formula_disposition: Option<FormulaDisposition>,
+    pub materialized_fill: bool,
+}
+
+/// Projects one source coordinate into the selected implicit A1 grid.
+///
+/// Virtual fill formulas are bound at `coordinate` before relocation. Every
+/// formula reference must resolve to an A1 cell or finite range entirely
+/// within `selection` on `sheet`; names, structured references, other sheets,
+/// and outside references cannot survive the one-sheet selected export.
+pub(crate) fn project_selected_cell(
+    sheet: &PreparedSheet,
+    selection: Range,
+    coordinate: Coordinate,
+    formula_profile: &str,
+    limits: ConversionLimits,
+    formula_count: &mut u64,
+) -> Result<SelectedCellProjection, ConvertError> {
+    let materialized_fill = sheet.virtual_cell(coordinate).is_some();
+    let formula_present = materialized_fill
+        || sheet
+            .authored_cell(coordinate)
+            .is_some_and(|authored| matches!(authored.cell.value, Value::Formula(_)));
+    if formula_present {
+        *formula_count = formula_count
+            .checked_add(1)
+            .ok_or_else(|| resource("selected formula count overflow"))?;
+        if *formula_count > limits.max_formulas {
+            return Err(resource(
+                "selected formula count exceeds the configured limit",
+            ));
+        }
+        if formula_profile != "portable-a1@1" {
+            return Err(unsupported(format!(
+                "formula-bearing selected export does not support source profile {formula_profile:?}"
+            ))
+            .at(ConversionLocation::cell(sheet.id.clone(), coordinate)));
+        }
+    }
+    let value = selected_value(sheet, coordinate, limits)?;
+    let Some(value) = value else {
+        return Ok(SelectedCellProjection {
+            value: None,
+            source_formula: None,
+            formula_disposition: None,
+            materialized_fill: false,
+        });
+    };
+    let Value::Formula(formula) = value else {
+        return Ok(SelectedCellProjection {
+            value: Some(value),
+            source_formula: None,
+            formula_disposition: None,
+            materialized_fill: false,
+        });
+    };
+
+    check_string_bytes(formula.as_str(), limits)?;
+
+    let relocated = relocate_selected_formula(&formula, sheet, selection, coordinate, limits)?;
+    let formula_disposition = if materialized_fill || relocated != formula {
+        FormulaDisposition::Translated
+    } else {
+        FormulaDisposition::Preserved
+    };
+    Ok(SelectedCellProjection {
+        value: Some(Value::Formula(relocated)),
+        source_formula: Some(formula.as_str().to_owned()),
+        formula_disposition: Some(formula_disposition),
+        materialized_fill,
+    })
+}
+
+fn selected_value(
     sheet: &PreparedSheet,
     coordinate: Coordinate,
     limits: ConversionLimits,
@@ -629,6 +726,306 @@ pub(crate) fn validate_csv_export_formula(
     })
 }
 
+fn relocate_selected_formula(
+    formula: &FormulaSource,
+    sheet: &PreparedSheet,
+    selection: Range,
+    coordinate: Coordinate,
+    limits: ConversionLimits,
+) -> Result<FormulaSource, ConvertError> {
+    let parsed = parse(formula.as_str(), &formula_parse_limits(limits)).map_err(|error| {
+        invalid_workbook(format!("formula is not valid portable-a1@1: {error}"))
+            .at(ConversionLocation::cell(sheet.id.clone(), coordinate))
+    })?;
+    validate_formula_expression(&parsed.expression).map_err(|error| {
+        invalid_workbook(error.to_string())
+            .at(ConversionLocation::cell(sheet.id.clone(), coordinate))
+    })?;
+    validate_selected_formula_references(&parsed.expression, &sheet.id, selection).map_err(
+        |message| {
+            invalid_workbook(message).at(ConversionLocation::cell(sheet.id.clone(), coordinate))
+        },
+    )?;
+    preflight_relocated_formula_size(formula, &parsed.expression, &sheet.id, selection, limits)
+        .map_err(|message| {
+            resource(message).at(ConversionLocation::cell(sheet.id.clone(), coordinate))
+        })?;
+
+    let destination = Coordinate::parse("A1").expect("A1 is a valid public coordinate");
+    let rewrites = [
+        FormulaRewrite::MoveA1 {
+            movement: A1Move {
+                moved_sheet: sheet.id.clone(),
+                source: selection,
+                destination,
+                formula_sheet: sheet.id.clone(),
+                formula_origin: Some(coordinate),
+            },
+        },
+        FormulaRewrite::RenameSheet {
+            from: sheet.id.clone(),
+            to: SheetId::parse("sheet1").expect("sheet1 is a valid sheet identifier"),
+        },
+    ];
+    let relocated = rewrite_formula(formula, &rewrites).map_err(|error| {
+        invalid_workbook(format!("formula relocation failed: {error}"))
+            .at(ConversionLocation::cell(sheet.id.clone(), coordinate))
+    })?;
+    check_string_bytes(relocated.source.as_str(), limits)?;
+    validate_csv_export_formula(relocated.source.as_str(), &sheet.id, coordinate, limits)?;
+    Ok(relocated.source)
+}
+
+/// `rewrite_formula` owns a source-preserving patch engine with its own
+/// default parser cap. Measure the exact byte result of its selected-grid
+/// patches before handing it the source, so the rewriter cannot allocate an
+/// unbounded qualifier expansion and a smaller caller limit does not reject a
+/// formula whose moved A1 tokens compensate for that expansion.
+fn preflight_relocated_formula_size(
+    formula: &FormulaSource,
+    expression: &Expr,
+    selected_sheet: &SheetId,
+    selection: Range,
+    limits: ConversionLimits,
+) -> Result<(), String> {
+    // `rewrite_formula` parses both its input and output with these exact
+    // defaults. Check the input first so a looser caller-supplied conversion
+    // limit cannot defer a default-parser resource failure until after the
+    // patch engine begins its work.
+    parse(formula.as_str(), &ParseLimits::default()).map_err(|error| {
+        format!("selected formula exceeds the relocation rewrite parser limit: {error}")
+    })?;
+
+    let tokens = marksheet_calc::formula::lex(formula.as_str()).map_err(|error| {
+        format!("selected formula cannot be tokenized for relocation sizing: {error}")
+    })?;
+    let mut patches = BTreeMap::new();
+    collect_relocation_patch_sizes(expression, selected_sheet, selection, &tokens, &mut patches)?;
+    let relocated_bytes = patches.into_iter().try_fold(
+        formula.as_str().len(),
+        |length, (span, replacement_bytes)| {
+            let source_bytes = usize::try_from(span.len())
+                .map_err(|_| "selected formula patch span exceeds platform size".to_owned())?;
+            length
+                .checked_sub(source_bytes)
+                .and_then(|length| length.checked_add(replacement_bytes))
+                .ok_or_else(|| "relocated formula size overflows".to_owned())
+        },
+    )?;
+    let rewrite_limit = ParseLimits::default().max_source_bytes;
+    let maximum = limits.max_string_bytes.min(rewrite_limit);
+    if relocated_bytes > maximum {
+        return Err(format!(
+            "relocated formula is {relocated_bytes} bytes; selected export limit is {maximum} bytes"
+        ));
+    }
+    Ok(())
+}
+
+fn collect_relocation_patch_sizes(
+    expression: &Expr,
+    selected_sheet: &SheetId,
+    selection: Range,
+    tokens: &[marksheet_calc::formula::Token],
+    patches: &mut BTreeMap<marksheet_model::ByteSpan, usize>,
+) -> Result<(), String> {
+    match &expression.kind {
+        ExprKind::Literal { .. } => Ok(()),
+        ExprKind::Unary { operand, .. } => {
+            collect_relocation_patch_sizes(operand, selected_sheet, selection, tokens, patches)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_relocation_patch_sizes(left, selected_sheet, selection, tokens, patches)?;
+            collect_relocation_patch_sizes(right, selected_sheet, selection, tokens, patches)
+        }
+        ExprKind::Call { call } => {
+            for argument in &call.arguments {
+                collect_relocation_patch_sizes(
+                    argument,
+                    selected_sheet,
+                    selection,
+                    tokens,
+                    patches,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::Reference { reference } => match reference {
+            Reference::Cell { sheet, address } => collect_reference_patch_sizes(
+                expression.span,
+                sheet.as_ref(),
+                std::slice::from_ref(address),
+                selected_sheet,
+                selection,
+                tokens,
+                patches,
+            ),
+            Reference::Range(range) => {
+                let cells = [range.start.clone(), range.end.clone()];
+                collect_reference_patch_sizes(
+                    expression.span,
+                    range.sheet.as_ref(),
+                    &cells,
+                    selected_sheet,
+                    selection,
+                    tokens,
+                    patches,
+                )
+            }
+            Reference::Name { .. } | Reference::Structured(_) => Ok(()),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // Mirrors the rewrite engine's one-reference patch step.
+fn collect_reference_patch_sizes(
+    reference_span: marksheet_model::ByteSpan,
+    sheet: Option<&SheetId>,
+    addresses: &[marksheet_calc::formula::A1Reference],
+    selected_sheet: &SheetId,
+    selection: Range,
+    tokens: &[marksheet_calc::formula::Token],
+    patches: &mut BTreeMap<marksheet_model::ByteSpan, usize>,
+) -> Result<(), String> {
+    if sheet == Some(selected_sheet) {
+        let qualifier = tokens
+            .iter()
+            .find(|token| token.span.start == reference_span.start)
+            .filter(|token| matches!(token.kind, marksheet_calc::formula::TokenKind::Word(_)))
+            .ok_or_else(|| "selected formula qualifier token is missing".to_owned())?;
+        insert_relocation_patch_size(patches, qualifier.span, "sheet1".len())?;
+    }
+
+    let cells: Vec<_> = tokens
+        .iter()
+        .filter(|token| {
+            reference_span.start <= token.span.start
+                && token.span.end <= reference_span.end
+                && matches!(token.kind, marksheet_calc::formula::TokenKind::Cell(_))
+        })
+        .collect();
+    if cells.len() != addresses.len() {
+        return Err(format!(
+            "selected formula has {} A1 token(s) for {} parsed endpoint(s)",
+            cells.len(),
+            addresses.len()
+        ));
+    }
+    for (token, address) in cells.into_iter().zip(addresses) {
+        let relocated = relocated_coordinate(address.coordinate, selection)?;
+        let replacement_bytes = relocated.column_name().len()
+            + relocated.row.to_string().len()
+            + usize::from(address.column_absolute)
+            + usize::from(address.row_absolute);
+        insert_relocation_patch_size(patches, token.span, replacement_bytes)?;
+    }
+    Ok(())
+}
+
+fn insert_relocation_patch_size(
+    patches: &mut BTreeMap<marksheet_model::ByteSpan, usize>,
+    span: marksheet_model::ByteSpan,
+    replacement_bytes: usize,
+) -> Result<(), String> {
+    if let Some(previous) = patches.insert(span, replacement_bytes) {
+        if previous != replacement_bytes {
+            return Err("selected formula has conflicting relocation patches".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn relocated_coordinate(coordinate: Coordinate, selection: Range) -> Result<Coordinate, String> {
+    let column = coordinate
+        .column
+        .checked_sub(selection.start.column)
+        .and_then(|offset| offset.checked_add(1))
+        .ok_or_else(|| "selected formula coordinate cannot be relocated".to_owned())?;
+    let row = coordinate
+        .row
+        .checked_sub(selection.start.row)
+        .and_then(|offset| offset.checked_add(1))
+        .ok_or_else(|| "selected formula coordinate cannot be relocated".to_owned())?;
+    Coordinate::new(column, row)
+        .map_err(|error| format!("selected formula coordinate cannot be relocated: {error}"))
+}
+
+fn validate_selected_formula_references(
+    expression: &Expr,
+    selected_sheet: &SheetId,
+    selection: Range,
+) -> Result<(), String> {
+    match &expression.kind {
+        ExprKind::Literal { .. } => Ok(()),
+        ExprKind::Unary { operand, .. } => {
+            validate_selected_formula_references(operand, selected_sheet, selection)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            validate_selected_formula_references(left, selected_sheet, selection)?;
+            validate_selected_formula_references(right, selected_sheet, selection)
+        }
+        ExprKind::Call { call } => {
+            for argument in &call.arguments {
+                validate_selected_formula_references(argument, selected_sheet, selection)?;
+            }
+            Ok(())
+        }
+        ExprKind::Reference { reference } => {
+            validate_selected_formula_reference(reference, selected_sheet, selection)
+        }
+    }
+}
+
+fn validate_selected_formula_reference(
+    reference: &Reference,
+    selected_sheet: &SheetId,
+    selection: Range,
+) -> Result<(), String> {
+    match reference {
+        Reference::Cell { sheet, address } => {
+            validate_selected_formula_sheet(sheet.as_ref(), selected_sheet)?;
+            validate_selected_formula_coordinate(address.coordinate, selection)
+        }
+        Reference::Range(range) => {
+            validate_selected_formula_sheet(range.sheet.as_ref(), selected_sheet)?;
+            validate_selected_formula_coordinate(range.start.coordinate, selection)?;
+            validate_selected_formula_coordinate(range.end.coordinate, selection)
+        }
+        Reference::Name { name } => Err(format!(
+            "selected export cannot relocate workbook name reference {name}"
+        )),
+        Reference::Structured(_) => {
+            Err("selected export cannot relocate structured table references".to_owned())
+        }
+    }
+}
+
+fn validate_selected_formula_sheet(
+    referenced_sheet: Option<&SheetId>,
+    selected_sheet: &SheetId,
+) -> Result<(), String> {
+    if let Some(referenced_sheet) = referenced_sheet {
+        if referenced_sheet != selected_sheet {
+            return Err(format!(
+                "selected export cannot relocate a reference to sheet {referenced_sheet}; only {selected_sheet} is selected"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_selected_formula_coordinate(
+    coordinate: Coordinate,
+    selection: Range,
+) -> Result<(), String> {
+    if selection.contains(coordinate) {
+        return Ok(());
+    }
+    Err(format!(
+        "selected export cannot relocate A1 reference {coordinate} outside selected range {selection}"
+    ))
+}
+
 fn formula_parse_limits(limits: ConversionLimits) -> ParseLimits {
     ParseLimits {
         max_source_bytes: limits.max_string_bytes,
@@ -637,6 +1034,15 @@ fn formula_parse_limits(limits: ConversionLimits) -> ParseLimits {
         max_nodes: limits.max_string_bytes.min(100_000),
         max_function_arguments: limits.max_string_bytes.min(10_000),
     }
+}
+
+fn check_string_bytes(value: &str, limits: ConversionLimits) -> Result<(), ConvertError> {
+    if value.len() > limits.max_string_bytes {
+        return Err(resource(
+            "decoded cell string exceeds the configured string limit",
+        ));
+    }
+    Ok(())
 }
 
 fn finish_field(
@@ -742,6 +1148,10 @@ fn invalid_workbook(message: impl Into<String>) -> ConvertError {
     ConvertError::new(ConvertErrorCode::InvalidWorkbook, message)
 }
 
+fn unsupported(message: impl Into<String>) -> ConvertError {
+    ConvertError::new(ConvertErrorCode::UnsupportedPackage, message)
+}
+
 fn resource(message: impl Into<String>) -> ConvertError {
     ConvertError::new(ConvertErrorCode::ResourceLimit, message)
 }
@@ -761,6 +1171,26 @@ mod tests {
             sheet: sheet_id(),
             label: "Data".to_owned(),
             range: Range::parse(range).unwrap(),
+        }
+    }
+
+    fn export_workbook(anchor: &str, rows: Vec<Vec<Value>>) -> Workbook {
+        Workbook {
+            sheets: vec![Sheet {
+                id: sheet_id(),
+                label: "Data".to_owned(),
+                items: vec![SheetItem::Block(
+                    Block::new(
+                        Coordinate::parse(anchor).unwrap(),
+                        rows.into_iter()
+                            .map(|row| row.into_iter().map(Cell::new).collect())
+                            .collect(),
+                    )
+                    .unwrap(),
+                )],
+                origin: None,
+            }],
+            ..Workbook::default()
         }
     }
 
@@ -1048,5 +1478,191 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn csv_export_relocates_selected_a1_formulas_to_its_implicit_grid() {
+        let workbook = export_workbook(
+            "B2",
+            vec![
+                vec![
+                    Value::Number(1.0),
+                    Value::Formula(FormulaSource::new("=B2+data!B3:C3").unwrap()),
+                ],
+                vec![Value::Number(2.0), Value::Number(3.0)],
+            ],
+        );
+        let converted = export_csv(
+            &workbook,
+            &CsvExportSelection::Range {
+                sheet: sheet_id(),
+                range: Range::parse("B2:C3").unwrap(),
+            },
+            ConversionLimits::default(),
+        )
+        .unwrap();
+
+        assert_eq!(converted.value, b"1,=A1+sheet1!A2:B2\n2,3\n");
+        assert!(converted.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "portable_formulas"
+                && outcome.formula == Some(FormulaDisposition::Translated)
+                && outcome.locations
+                    == vec![ConversionLocation::cell(
+                        sheet_id(),
+                        Coordinate::parse("C2").unwrap(),
+                    )]
+        }));
+    }
+
+    #[test]
+    fn csv_export_rejects_formula_references_outside_the_selected_grid() {
+        for formula in ["=A1", "=other!B2", "=named_total", "=items[Value]"] {
+            let workbook = export_workbook(
+                "B2",
+                vec![vec![
+                    Value::Number(1.0),
+                    Value::Formula(FormulaSource::new(formula).unwrap()),
+                ]],
+            );
+            let error = export_csv(
+                &workbook,
+                &CsvExportSelection::Range {
+                    sheet: sheet_id(),
+                    range: Range::parse("B2:C2").unwrap(),
+                },
+                ConversionLimits::default(),
+            )
+            .expect_err(formula);
+            assert_eq!(error.code, ConvertErrorCode::InvalidWorkbook, "{formula}");
+            assert_eq!(
+                error.location,
+                Some(ConversionLocation::cell(
+                    sheet_id(),
+                    Coordinate::parse("C2").unwrap(),
+                )),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn csv_export_rejects_nonportable_formula_profiles_before_parsing_formula_spelling() {
+        let mut workbook = export_workbook(
+            "A1",
+            vec![vec![
+                Value::Formula(FormulaSource::new("=A1#").unwrap()),
+                Value::Blank,
+            ]],
+        );
+        workbook.settings.formula_profile = "vendor-a1@1".to_owned();
+
+        let error = export_csv(
+            &workbook,
+            &CsvExportSelection::Range {
+                sheet: sheet_id(),
+                range: Range::parse("A1:B1").unwrap(),
+            },
+            ConversionLimits::default(),
+        )
+        .expect_err("nonportable source profiles are rejected before portable parsing");
+
+        assert_eq!(error.code, ConvertErrorCode::UnsupportedPackage);
+        assert!(error.message.contains("vendor-a1@1"));
+        assert_eq!(
+            error.location,
+            Some(ConversionLocation::cell(
+                sheet_id(),
+                Coordinate::parse("A1").unwrap(),
+            ))
+        );
+    }
+
+    #[test]
+    fn csv_projection_materializes_fills_at_their_source_coordinate_before_relocation() {
+        let workbook = Workbook {
+            sheets: vec![Sheet {
+                id: sheet_id(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("B2").unwrap(),
+                            vec![
+                                vec![Cell::new(Value::Blank), Cell::new(Value::Blank)],
+                                vec![Cell::new(Value::Blank), Cell::new(Value::Blank)],
+                            ],
+                        )
+                        .unwrap(),
+                    ),
+                    SheetItem::Fill(marksheet_model::Fill {
+                        target: marksheet_model::FillTarget::Range(Range::parse("C3").unwrap()),
+                        formula: FormulaSource::new("=B2").unwrap(),
+                        origin: None,
+                    }),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+
+        let converted = export_csv(
+            &workbook,
+            &CsvExportSelection::Range {
+                sheet: sheet_id(),
+                range: Range::parse("B2:C3").unwrap(),
+            },
+            ConversionLimits::default(),
+        )
+        .unwrap();
+
+        assert_eq!(converted.value, b",\n,=A1\n");
+        assert!(converted.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "portable_formulas"
+                && outcome.formula == Some(FormulaDisposition::Translated)
+                && outcome.locations
+                    == vec![ConversionLocation::cell(
+                        sheet_id(),
+                        Coordinate::parse("C3").unwrap(),
+                    )]
+        }));
+    }
+
+    #[test]
+    fn csv_projection_counts_materialized_fill_formulas_against_the_export_budget() {
+        let workbook = Workbook {
+            sheets: vec![Sheet {
+                id: sheet_id(),
+                label: "Data".to_owned(),
+                items: vec![
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("B2").unwrap(),
+                            vec![vec![Cell::new(Value::Blank), Cell::new(Value::Blank)]],
+                        )
+                        .unwrap(),
+                    ),
+                    SheetItem::Fill(marksheet_model::Fill {
+                        target: marksheet_model::FillTarget::Range(Range::parse("B2:C2").unwrap()),
+                        formula: FormulaSource::new("=B2").unwrap(),
+                        origin: None,
+                    }),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        };
+        let error = export_csv(
+            &workbook,
+            &CsvExportSelection::Range {
+                sheet: sheet_id(),
+                range: Range::parse("B2:C2").unwrap(),
+            },
+            ConversionLimits {
+                max_formulas: 1,
+                ..ConversionLimits::default()
+            },
+        )
+        .expect_err("both virtual cells count as projected formulas");
+        assert_eq!(error.code, ConvertErrorCode::ResourceLimit);
     }
 }

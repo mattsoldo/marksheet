@@ -759,8 +759,13 @@ default that flattens an arbitrary multi-feature workbook into one CSV.
 
 The converter also exposes `GridExportSelection`, `export_aligned_grid`, and
 `export_markdown_table`. They share the bounded rectangle projection used by
-CSV export, materialize finite fills, preserve portable formulas, and emit
-source-form-specific `marksheet-conversion@1` descriptors. The command targets
+CSV export, materialize finite fills at their source coordinates, relocate
+portable A1 formulas with the selected rectangle, and emit source-form-specific
+`marksheet-conversion@1` descriptors. A selected export rejects any formula
+reference that is not a cell or finite A1 range wholly inside the selected
+rectangle on its selected sheet; same-sheet qualifiers are renamed to the
+implicit `sheet1`, while cross-sheet, name, and structured references cannot
+be represented honestly. The command targets
 are exactly `aligned-grid` and `markdown-table`. An implicit source defaults to
 its complete A1 block; an extended source requires `--table` or `--sheet` plus
 `--range`. Both targets default to `.ms`; when that would equal an `.ms` input,

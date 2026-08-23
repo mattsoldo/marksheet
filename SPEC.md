@@ -1649,6 +1649,16 @@ workbook structure or presentation. It MAY report the latter as one grouped
 the source semantic model is already equivalent to the destination's implicit
 single `sheet1` / `"Sheet 1"` A1 block.
 
+For a selected CSV or visual-table export, every retained formula reference
+MUST be a cell or finite A1 range wholly inside the selected rectangle on the
+selected sheet. An explicit qualifier for that same sheet is permitted; a
+cross-sheet reference, workbook name, or structured table reference MUST
+refuse the export rather than become dangling target content. A fill-derived
+formula is first materialized at its source coordinate. The selected rectangle
+and all retained formulas are then relocated to the implicit A1 grid, and an
+explicit selected-sheet qualifier becomes `sheet1`. The report records a
+formula whose spelling changes through this relocation as translated.
+
 Aligned-grid export uses the canonical transport rules in section 5.2.
 Markdown-table export uses compact borders and an unaligned `---` delimiter
 row. It MUST refuse a value with a physical LF or CR, significant edge ASCII

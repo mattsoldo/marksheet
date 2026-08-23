@@ -102,17 +102,22 @@ fn run_marksheet_export_case(
             assert_report(&conversion.report, request, expect, report_schema, root);
         }
         "csv" if request.contains_key("selection") => {
-            let conversion = export_csv(
+            match export_csv(
                 &workbook,
                 &csv_export_selection(request["selection"].as_object().expect("CSV selection")),
                 ConversionLimits::default(),
-            )
-            .expect("CSV export with explicit selection");
-            assert!(
-                conversion.value.ends_with(b"\n"),
-                "CSV has terminal line feed"
-            );
-            assert_report(&conversion.report, request, expect, report_schema, root);
+            ) {
+                Ok(conversion) => {
+                    assert!(
+                        conversion.value.ends_with(b"\n"),
+                        "CSV has terminal line feed"
+                    );
+                    assert_report(&conversion.report, request, expect, report_schema, root);
+                }
+                Err(failure) => {
+                    assert_report(&failure.report, request, expect, report_schema, root);
+                }
+            }
         }
         "csv" => assert_missing_csv_selection(request, expect, report_schema, root),
         destination => panic!("unsupported Marksheet destination {destination:?}"),
