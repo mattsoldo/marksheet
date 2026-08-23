@@ -1,0 +1,19 @@
+{
+  "name": "@marksheet/markdown-it-visual-grid",
+  "version": "0.1.0",
+  "description": "Opt-in markdown-it rendering for Marksheet visual grids",
+  "type": "module",
+  "main": "index.js",
+  "exports": "./index.js",
+  "license": "MIT",
+  "files": ["index.js", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "peerDependencies": {
+    "markdown-it": ">=14 <15"
+  },
+  "devDependencies": {
+    "markdown-it": "14.3.0"
+  }
+}

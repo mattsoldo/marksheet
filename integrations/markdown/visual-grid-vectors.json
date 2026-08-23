@@ -49,6 +49,12 @@
       "diagnostics": []
     },
     {
+      "id": "rfc-quoted-non-json-bar-retains-csv",
+      "source": "\"A \\q │ B\"\n",
+      "form": "bare_csv",
+      "diagnostics": []
+    },
+    {
       "id": "unqualified-bar-is-data",
       "source": "a│b\nc│d\n",
       "form": "bare_csv",

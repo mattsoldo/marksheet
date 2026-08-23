@@ -324,6 +324,13 @@ jobs:
         working-directory: integrations/editors/vscode
         run: npm test
 
+      - name: Test markdown-it visual-grid extension
+        working-directory: integrations/markdown/markdown-it-visual-grid
+        run: |
+          npm ci
+          npm test
+          npm audit --audit-level=moderate
+
       - name: Check Zed extension for its Wasm target
         run: cargo check --manifest-path integrations/editors/zed/Cargo.toml --target wasm32-wasip2 --locked
 
