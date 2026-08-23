@@ -2,9 +2,10 @@
 //!
 //! The map is intentionally derived from the CST rather than the lowered
 //! workbook.  That keeps useful locations available when semantic validation
-//! fails. Sheet and cell keyed lookups only return semantically admitted sheet
-//! scopes, so a missing location is meaningful: callers must not manufacture a
-//! replacement span for a malformed or recovered construct.
+//! fails. Sheet, table, and cell keyed lookups only return declarations from
+//! semantically admitted sheet scopes, so a missing location is meaningful:
+//! callers must not manufacture a replacement span for a malformed or
+//! recovered construct.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -207,8 +208,8 @@ struct CellKey {
 /// Source locations derived directly from a parsed CST.
 ///
 /// Recovered or invalid documents may have only a partial map. In particular,
-/// sheet and cell keyed lookups exclude a rejected `@sheet` declaration and
-/// its section, while the ordered location collections still expose every
+/// sheet, table, and cell keyed lookups exclude a rejected `@sheet` declaration
+/// and its section, while the ordered location collections still expose every
 /// syntactically recognized occurrence for diagnostics and repair tooling. For
 /// markerless tables, [`Self::aligned_grid`] and
 /// [`Self::markdown_table`] identify the implicit payload while
@@ -347,7 +348,8 @@ impl SourceMap {
         self.styles_by_id.get(id).copied()
     }
 
-    /// Looks up an unambiguous table declaration by identifier.
+    /// Looks up an unambiguous table declaration in an admitted sheet scope by
+    /// identifier.
     #[must_use]
     pub fn table(&self, id: &TableId) -> Option<&CsvBlockLocation> {
         self.tables_by_id.get(id)
@@ -552,6 +554,10 @@ impl<'a> Builder<'a> {
         };
         self.map.csv_blocks.push(location.clone());
 
+        let Some(sheet) = self.current_sheet.clone() else {
+            return;
+        };
+
         if let Some(table) = table_id
             .and_then(|span| self.text_byte_span(span))
             .and_then(|value| TableId::parse(value).ok())
@@ -564,9 +570,6 @@ impl<'a> Builder<'a> {
             );
         }
 
-        let Some(sheet) = self.current_sheet.clone() else {
-            return;
-        };
         let Some(anchor) = anchor
             .and_then(|span| self.text_byte_span(span))
             .and_then(|value| Coordinate::parse(value).ok())
@@ -978,5 +981,90 @@ where
     if map.insert(key.clone(), value).is_some() {
         map.remove(&key);
         ambiguous.insert(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse;
+
+    fn span_bytes(source: &[u8], span: ByteSpan) -> &[u8] {
+        &source[usize::try_from(span.start).unwrap()..usize::try_from(span.end).unwrap()]
+    }
+
+    #[test]
+    fn rejected_sheet_table_does_not_ambiguate_later_admitted_table() {
+        let source = b"#!marksheet 0.1\n@sheet rejected Rejected\n@table costs A1 csv\nRejected\n@end\n@sheet valid \"Valid\"\n@table costs B2 csv\nAccepted\n@end\n";
+        let document = parse(source);
+        let table_id = TableId::parse("costs").unwrap();
+
+        assert!(document.has_non_formula_errors());
+        assert_eq!(document.source_map.csv_blocks().len(), 2);
+        let location = document
+            .source_map
+            .table(&table_id)
+            .expect("the admitted table must retain an unambiguous location");
+        assert_eq!(span_bytes(source, location.anchor.unwrap()), b"B2");
+
+        let workbook = document.workbook.as_ref().expect("recovered workbook");
+        let [marksheet_model::SheetItem::Table(table)] = workbook.sheets[0].items.as_slice() else {
+            panic!("the admitted sheet must contain the semantic table");
+        };
+        assert_eq!(table.id, table_id);
+    }
+
+    #[test]
+    fn admitted_duplicate_tables_remain_ambiguous() {
+        let source = b"#!marksheet 0.1\n@sheet first \"First\"\n@table costs A1 csv\nFirst\n@end\n@sheet second \"Second\"\n@table costs A1 csv\nSecond\n@end\n";
+        let document = parse(source);
+
+        assert_eq!(document.source_map.csv_blocks().len(), 2);
+        assert!(
+            document
+                .source_map
+                .table(&TableId::parse("costs").unwrap())
+                .is_none(),
+            "two declarations in admitted sheet scopes remain ambiguous"
+        );
+    }
+
+    #[test]
+    fn malformed_table_header_in_admitted_scope_keeps_existing_ambiguity() {
+        let source = b"#!marksheet 0.1\n@sheet first \"First\"\n@table costs A1\nHeader\n@end\n@sheet second \"Second\"\n@table costs B2 csv\nHeader\n@end\n";
+        let document = parse(source);
+
+        assert_eq!(document.source_map.csv_blocks().len(), 2);
+        let location = &document.source_map.csv_blocks()[0];
+        assert_eq!(location.kind, CsvKind::Table);
+        assert_eq!(span_bytes(source, location.body), b"Header\n");
+        assert_eq!(span_bytes(source, location.terminator.unwrap()), b"@end\n");
+        assert!(
+            document
+                .source_map
+                .table(&TableId::parse("costs").unwrap())
+                .is_none(),
+            "the recovered header and later admitted declaration remain ambiguous"
+        );
+    }
+
+    #[test]
+    fn admitted_table_keeps_its_keyed_location_and_cells() {
+        let source =
+            b"#!marksheet 0.1\n@sheet valid \"Valid\"\n@table costs C3 csv\nHeader\nValue\n@end\n";
+        let document = parse(source);
+        let table_id = TableId::parse("costs").unwrap();
+        let sheet_id = SheetId::parse("valid").unwrap();
+
+        assert!(!document.has_errors(), "{:?}", document.diagnostics);
+        let location = document.source_map.table(&table_id).unwrap();
+        assert_eq!(span_bytes(source, location.table_id.unwrap()), b"costs");
+        assert_eq!(span_bytes(source, location.anchor.unwrap()), b"C3");
+        assert!(
+            document
+                .source_map
+                .cell(&sheet_id, Coordinate::parse("C4").unwrap())
+                .is_some()
+        );
     }
 }
