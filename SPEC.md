@@ -1962,6 +1962,60 @@ serial day and use `00:00:00`, rather than rejecting or serializing an invalid
 the immediately preceding binary64 serial remains before the fictitious day and
 uses ordinary conversion.
 
+An XLSX `t="d"` cell value is an ISO 8601 date, time, or datetime (ISO 29500-1
+§18.17.4); the schema types `<v>` as a string, so this is a prose restriction
+rather than a schema type. A date-only value MUST use the authored date profile
+of §11.2, so a sign-prefixed, unpadded, or otherwise non-conforming spelling is
+a rejected package rather than a silently normalized date. A datetime's UTC
+offset is optional — Office's documented profile writes none — and Strict
+producers routinely omit it. An importer MUST accept the offsetless datetime
+spelling and complete it with the UTC offset a numeric date serial already
+assumes. Because DateTime equality compares the stored offset as well as the
+instant, that completion is not an exact transfer: the importer MUST report one
+approximated scalar-cell outcome at that cell. A stated offset assumes nothing
+and MUST report no such outcome.
+
+The end-of-day spelling `24:00:00`, with an absent or all-zero fractional part,
+names the midnight that starts the following day and MUST carry to it, as a
+serial fraction that rounds to a whole day does. Any other minute, second, or a
+nonzero fraction is not that spelling and remains rejected.
+
+Once the offsetless and end-of-day spellings have been completed, the remaining
+boundaries are the authored scalar datetime profile of §11.2: an importer MUST
+NOT admit a completed `t="d"` value that authored Marksheet source would
+reject, including a leap-second spelling, more than nine fractional-second
+digits, an out-of-range offset, and any date/time separator or UTC designator
+other than `T` and `Z`. Marksheet's offset range (§11.2) is wider than
+`xsd:dateTime`'s ±14:00; a representable out-of-schema offset is admitted
+exactly rather than rejected.
+
+A bare ISO 8601 time, and a datetime written to minute accuracy such as
+`2013-05-24T18:00`, have no Marksheet scalar: the core model has no time value
+and MUST NOT invent the missing date or seconds. An importer MUST reject that
+content as unsupported (`unsupported_package`) rather than as a malformed
+package (`invalid_package`), because the package itself is conformant. Unlike
+an unrepresentable error category, a time cannot be degraded without inventing
+a date or changing the value's type, so it is rejected rather than retained. A
+spelling the model cannot hold for calendar-range reasons — a year outside
+`0000`–`9999`, including one an end-of-day carry produces — remains a rejected
+package rather than unsupported content, because Marksheet's authored profile,
+not the package, fixes that range.
+
+Import completes a missing offset, but an XLSX re-export writes the completed
+offsetful RFC 3339 spelling. That spelling is outside Office's documented
+`t="d"` profile, so a Strict round trip can produce a datetime cell Office
+does not read.
+
+An XLSX `t="b"` cell value is a Boolean; as with `t="d"`, `<v>` is
+string-typed, so this is a prose restriction. An importer MUST accept exactly
+`0`, `1`, `true`, and `false` — the `xsd:boolean` lexical space every Boolean
+attribute in the package already uses, though Office itself writes only `0`
+and `1` — and
+MUST treat each as an exact scalar that reports no loss outcome. Every other
+spelling, including `TRUE`, remains a rejected package. Nothing collapses the
+whitespace in a string-typed `<v>`, so `<v> 1 </v>` remains a rejected package
+too.
+
 An XLSX sheet-scoped defined name has no direct Draft 0.1 representation. When
 its target is otherwise a supported fully absolute cell, fully absolute finite
 range, or table column, an XLSX importer MUST promote it to a uniquely assigned

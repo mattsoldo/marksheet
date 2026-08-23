@@ -4526,21 +4526,18 @@ fn cell_value(
                 .ok_or_else(|| invalid(part, "shared string index is out of bounds"))
         }
         Some("str") => Ok(normalized_text(raw)),
-        Some("b") => match raw {
-            "0" => Ok(Value::Boolean(false)),
-            "1" => Ok(Value::Boolean(true)),
-            _ => Err(invalid(part, "Boolean cell value must be 0 or 1")),
-        },
+        // `<v>` is string-typed; ECMA-376 restricts this content to a Boolean
+        // in prose, so a cell shares the `xsd:boolean` lexical space every
+        // Boolean attribute in the package already uses.
+        Some("b") => parse_bool(raw, part).map(Value::Boolean).map_err(|_| {
+            ConvertError::new(
+                ConvertErrorCode::InvalidPackage,
+                "Boolean cell value is not an xsd:boolean",
+            )
+            .at(xlsx_location(part, Some(&coordinate.to_string())))
+        }),
         Some("e") => import_xlsx_error_token(raw, sheet, coordinate, part, report),
-        Some("d") => {
-            if raw.len() == 10 {
-                return parse_iso_date(raw, part).map(Value::Date);
-            }
-            let datetime =
-                time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
-                    .map_err(|_| invalid(part, "ISO datetime cell is not valid RFC 3339"))?;
-            Ok(Value::DateTime(datetime))
-        }
+        Some("d") => import_iso_date_cell(raw, sheet, coordinate, part, report),
         None | Some("n") => {
             if raw.is_empty() {
                 return Ok(Value::Blank);
@@ -4642,26 +4639,182 @@ fn import_xlsx_error_token(
     .at(xlsx_location(part, Some(&coordinate.to_string()))))
 }
 
-fn parse_iso_date(raw: &str, part: &str) -> Result<Date, ConvertError> {
-    let mut fields = raw.split('-');
-    let year = fields
-        .next()
-        .and_then(|value| value.parse::<i32>().ok())
-        .ok_or_else(|| invalid(part, "ISO date year is invalid"))?;
-    let month = fields
-        .next()
-        .and_then(|value| value.parse::<u8>().ok())
-        .and_then(|value| Month::try_from(value).ok())
-        .ok_or_else(|| invalid(part, "ISO date month is invalid"))?;
-    let day = fields
-        .next()
-        .and_then(|value| value.parse::<u8>().ok())
-        .ok_or_else(|| invalid(part, "ISO date day is invalid"))?;
-    if fields.next().is_some() {
-        return Err(invalid(part, "ISO date has trailing fields"));
+/// Imports one ISO 29500 `t="d"` cell value.
+///
+/// ISO 29500-1 §18.17.4 permits an ISO 8601 date, time, or datetime here. The
+/// schema types `<v>` as `ST_Xstring`, so that is a prose restriction rather
+/// than a schema type, and the value is validated against Marksheet's own
+/// scalar profile instead of a schema datatype.
+///
+/// A date-only value uses the authored date profile. A datetime's UTC offset is
+/// optional — Office's documented profile writes none — and Strict producers
+/// routinely omit it; because a Marksheet `DateTime` carries its offset as part
+/// of the value, an offsetless source is completed with `Z`, the UTC convention
+/// the numeric serial path already applies to a format-dated number, and that
+/// assumption is reported at the cell. A bare time has no Marksheet scalar at
+/// all, so it is unsupported content rather than a malformed package.
+///
+/// Once the offsetless and end-of-day spellings have been completed, the
+/// remaining boundaries are the model's own scalar profile, so import never
+/// admits a completed value that authored Marksheet source would reject.
+fn import_iso_date_cell(
+    raw: &str,
+    sheet: &SheetId,
+    coordinate: Coordinate,
+    part: &str,
+    report: &mut ConversionReport,
+) -> Result<Value, ConvertError> {
+    let cell = || xlsx_location(part, Some(&coordinate.to_string()));
+    let malformed =
+        |message: &str| ConvertError::new(ConvertErrorCode::InvalidPackage, message).at(cell());
+    if is_iso_time_content(raw) {
+        return Err(ConvertError::new(
+            ConvertErrorCode::UnsupportedPackage,
+            format!("unsupported ISO 8601 time content {raw:?} in a date cell"),
+        )
+        .at(cell()));
     }
-    Date::from_calendar_date(year, month, day)
-        .map_err(|_| invalid(part, "ISO date is outside the supported calendar"))
+    if raw.len() == 10 {
+        // The model owns the authored date profile: a four-digit proleptic
+        // Gregorian year, zero-padded fields, and no sign prefix.
+        let Ok(Value::Date(date)) = Value::parse_strict(raw) else {
+            return Err(malformed("ISO date cell is not a valid ISO 8601 date"));
+        };
+        return Ok(Value::Date(date));
+    }
+    let (civil, offset) = split_iso_datetime_offset(raw);
+    let carried = iso_end_of_day_midnight(civil);
+    let spelling = format!(
+        "{}{}",
+        carried.as_deref().unwrap_or(civil),
+        offset.unwrap_or("Z")
+    );
+    let Ok(Value::DateTime(datetime)) = Value::parse_strict(&spelling) else {
+        return Err(malformed(
+            "ISO datetime cell is not a valid ISO 8601 datetime",
+        ));
+    };
+    let datetime = if carried.is_some() {
+        datetime
+            .checked_add(Duration::days(1))
+            .ok_or_else(|| malformed("ISO datetime cell is outside the supported calendar"))?
+    } else {
+        datetime
+    };
+    if offset.is_none() {
+        report.approximate(
+            ConversionEvent::new(
+                ConversionFeature::Cell,
+                "ISO datetime cell without a UTC offset was imported at an assumed UTC offset",
+            )
+            .at(ConversionLocation::cell(sheet.clone(), coordinate)),
+        );
+    }
+    Ok(Value::DateTime(datetime))
+}
+
+/// Recognizes the ISO 8601 time content §18.17.4 also permits in a `t="d"`
+/// cell: a bare clock time, and a datetime written to minute accuracy.
+/// Marksheet's core has no time scalar and cannot invent the missing date or
+/// seconds, so this content is unsupported rather than malformed — the package
+/// is conformant and only the value is unrepresentable. The recognizer stays
+/// deliberately narrow so a genuinely garbled value is still reported as a
+/// malformed package.
+fn is_iso_time_content(raw: &str) -> bool {
+    let (civil, offset) = split_iso_datetime_offset(raw);
+    // The split over-recognizes an offset-shaped tail; a garbled offset makes
+    // the whole value malformed rather than unsupported time content.
+    if offset.is_some_and(|offset| offset != "Z" && !is_profile_bounded_offset(offset)) {
+        return false;
+    }
+    if is_iso_clock_time(civil) {
+        return true;
+    }
+    civil.split_once('T').is_some_and(|(date, time)| {
+        matches!(Value::parse_strict(date), Ok(Value::Date(_)))
+            && time.len() == 5
+            && is_iso_clock_time(time)
+    })
+}
+
+/// A `±HH:MM` offset tail inside the scalar profile's bounds, the widest any
+/// conformant reading allows.
+fn is_profile_bounded_offset(offset: &str) -> bool {
+    let bytes = offset.as_bytes();
+    two_digit_field_below(bytes, 1, 24) && two_digit_field_below(bytes, 4, 60)
+}
+
+/// `HH:MM`, `HH:MM:SS`, or `HH:MM:SS.<digits>` inside the ISO 8601 civil
+/// ranges.
+fn is_iso_clock_time(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if !two_digit_field_below(bytes, 0, 24)
+        || bytes.get(2) != Some(&b':')
+        || !two_digit_field_below(bytes, 3, 60)
+    {
+        return false;
+    }
+    if bytes.len() == 5 {
+        return true;
+    }
+    if bytes.get(5) != Some(&b':') || !two_digit_field_below(bytes, 6, 60) {
+        return false;
+    }
+    match bytes[8..].split_first() {
+        None => true,
+        Some((b'.', digits)) => !digits.is_empty() && digits.iter().all(u8::is_ascii_digit),
+        Some(_) => false,
+    }
+}
+
+/// A zero-padded two-digit field at `index` whose value is below `limit`.
+fn two_digit_field_below(bytes: &[u8], index: usize, limit: u8) -> bool {
+    bytes.get(index..index + 2).is_some_and(|field| {
+        field.iter().all(u8::is_ascii_digit) && (field[0] - b'0') * 10 + (field[1] - b'0') < limit
+    })
+}
+
+/// Splits an ISO 8601 datetime spelling into its civil part and the offset it
+/// states, if any. Only the two offset forms the scalar profile accepts are
+/// recognized; any other trailing text stays in the civil part, where the
+/// scalar parser rejects it instead of it being mistaken for an offset. The
+/// split deliberately over-recognizes an offset-shaped tail and relies on that
+/// downstream validation rather than deciding validity itself.
+fn split_iso_datetime_offset(raw: &str) -> (&str, Option<&str>) {
+    if let Some(civil) = raw.strip_suffix('Z') {
+        return (civil, Some("Z"));
+    }
+    let Some(index) = raw.len().checked_sub(6) else {
+        return (raw, None);
+    };
+    let Some(tail) = raw.get(index..) else {
+        return (raw, None);
+    };
+    let bytes = tail.as_bytes();
+    if matches!(bytes[0], b'+' | b'-')
+        && bytes[3] == b':'
+        && bytes[1..3].iter().all(u8::is_ascii_digit)
+        && bytes[4..6].iter().all(u8::is_ascii_digit)
+    {
+        return (&raw[..index], Some(tail));
+    }
+    (raw, None)
+}
+
+/// Rewrites the ISO 8601 end-of-day spelling `24:00:00`, with an absent or
+/// all-zero fractional part, as the midnight that starts the following day —
+/// the instant the spelling is defined to name. Marksheet has no hour 24, and
+/// the numeric serial path already carries a fraction that rounds to a whole
+/// day rather than constructing one. Any other minute, second, or a nonzero
+/// fraction is not this spelling and is left for the scalar parser to reject.
+fn iso_end_of_day_midnight(civil: &str) -> Option<String> {
+    let (date, time) = civil.split_once('T')?;
+    let fraction = time.strip_prefix("24:00:00")?;
+    let zero_fraction = match fraction.strip_prefix('.') {
+        None => fraction.is_empty(),
+        Some(digits) => !digits.is_empty() && digits.bytes().all(|digit| digit == b'0'),
+    };
+    zero_fraction.then(|| format!("{date}T00:00:00{fraction}"))
 }
 
 fn parse_portable_formula(
@@ -8854,6 +9007,7 @@ mod tests {
     };
     use marksheet_model::{Block, Cell, Fill, FormulaSource, Sheet, Table};
     use std::io::{Cursor, Read, Write};
+    use time::{OffsetDateTime, UtcOffset};
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
     fn rewrite_package(
@@ -19012,6 +19166,428 @@ mod tests {
             item,
             SheetItem::Block(block) if block.cells[0][0].value == expected
         )));
+    }
+
+    fn typed_cell_package(kind: &str, raw: &str) -> Vec<u8> {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml")
+            .replace("<c r=\"A1\"", &format!("<c r=\"A1\" t=\"{kind}\""))
+            .replace("<v>1</v>", &format!("<v>{raw}</v>"));
+        rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", &worksheet)],
+            &[],
+        )
+    }
+
+    fn first_imported_cell(workbook: &Workbook) -> Value {
+        workbook.sheets[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SheetItem::Block(block) => Some(block.cells[0][0].value.clone()),
+                _ => None,
+            })
+            .expect("imported workbook must expose its first block cell")
+    }
+
+    fn scalar_cell_approximations(report: &ConversionReport) -> Vec<&str> {
+        report
+            .outcomes()
+            .iter()
+            .filter(|outcome| {
+                outcome.feature == "scalar_cells"
+                    && outcome.outcome == crate::FeatureOutcome::Approximated
+            })
+            .map(|outcome| outcome.detail.as_deref().unwrap_or_default())
+            .collect()
+    }
+
+    const ASSUMED_UTC_DETAIL: &str =
+        "ISO datetime cell without a UTC offset was imported at an assumed UTC offset";
+
+    #[test]
+    fn offsetless_iso_datetime_cells_are_imported_at_an_assumed_utc_offset() {
+        // ISO 29500 Strict producers write `xsd:dateTime` without an offset.
+        for (raw, expected) in [
+            ("2013-05-24T18:00:00", Time::from_hms(18, 0, 0).unwrap()),
+            (
+                "2013-05-24T18:00:00.125",
+                Time::from_hms_milli(18, 0, 0, 125).unwrap(),
+            ),
+            (
+                "2013-05-24T18:00:00.123456789",
+                Time::from_hms_nano(18, 0, 0, 123_456_789).unwrap(),
+            ),
+        ] {
+            let imported = import_xlsx(&typed_cell_package("d", raw), ConversionLimits::default())
+                .unwrap_or_else(|failure| panic!("{raw} must import: {failure:?}"));
+            assert_eq!(
+                first_imported_cell(&imported.value),
+                Value::DateTime(
+                    PrimitiveDateTime::new(
+                        Date::from_calendar_date(2013, Month::May, 24).unwrap(),
+                        expected,
+                    )
+                    .assume_utc(),
+                ),
+                "{raw}"
+            );
+            // Marksheet DateTime semantics make the stored offset part of the
+            // value, so inventing `Z` is an approximation, not an exact
+            // transfer.
+            assert_eq!(
+                scalar_cell_approximations(&imported.report),
+                vec![ASSUMED_UTC_DETAIL],
+                "{raw}"
+            );
+            assert!(
+                imported.report.outcomes().iter().any(|outcome| {
+                    outcome.detail.as_deref() == Some(ASSUMED_UTC_DETAIL)
+                        && outcome.locations
+                            == vec![ConversionLocation::cell(
+                                SheetId::parse("data").unwrap(),
+                                Coordinate::parse("A1").unwrap(),
+                            )]
+                }),
+                "{:?}",
+                imported.report.outcomes()
+            );
+        }
+    }
+
+    #[test]
+    fn offsetful_iso_datetime_cells_stay_exact() {
+        for (raw, offset) in [
+            ("2013-05-24T18:00:00Z", UtcOffset::UTC),
+            (
+                "2013-05-24T18:00:00-04:00",
+                UtcOffset::from_hms(-4, 0, 0).unwrap(),
+            ),
+            (
+                "2013-05-24T18:00:00+05:30",
+                UtcOffset::from_hms(5, 30, 0).unwrap(),
+            ),
+        ] {
+            let imported = import_xlsx(&typed_cell_package("d", raw), ConversionLimits::default())
+                .unwrap_or_else(|failure| panic!("{raw} must import: {failure:?}"));
+            assert_eq!(
+                first_imported_cell(&imported.value),
+                Value::DateTime(OffsetDateTime::new_in_offset(
+                    Date::from_calendar_date(2013, Month::May, 24).unwrap(),
+                    Time::from_hms(18, 0, 0).unwrap(),
+                    offset,
+                )),
+                "{raw}"
+            );
+            assert!(
+                scalar_cell_approximations(&imported.report).is_empty(),
+                "{raw}: {:?}",
+                imported.report.outcomes()
+            );
+        }
+    }
+
+    #[test]
+    fn iso_datetime_cells_carry_the_end_of_day_spelling() {
+        // `xsd:dateTime` defines `24:00:00` as the midnight starting the next
+        // day; Marksheet has no hour 24, so the value carries instead.
+        let imported = import_xlsx(
+            &typed_cell_package("d", "2013-05-24T24:00:00-04:00"),
+            ConversionLimits::default(),
+        )
+        .expect("end-of-day spelling is schema-valid xsd:dateTime");
+        assert_eq!(
+            first_imported_cell(&imported.value),
+            Value::DateTime(OffsetDateTime::new_in_offset(
+                Date::from_calendar_date(2013, Month::May, 25).unwrap(),
+                Time::MIDNIGHT,
+                UtcOffset::from_hms(-4, 0, 0).unwrap(),
+            ))
+        );
+        assert!(
+            scalar_cell_approximations(&imported.report).is_empty(),
+            "{:?}",
+            imported.report.outcomes()
+        );
+
+        let offsetless = import_xlsx(
+            &typed_cell_package("d", "2013-12-31T24:00:00"),
+            ConversionLimits::default(),
+        )
+        .expect("offsetless end-of-day spelling carries across the year");
+        assert_eq!(
+            first_imported_cell(&offsetless.value),
+            Value::DateTime(
+                PrimitiveDateTime::new(
+                    Date::from_calendar_date(2014, Month::January, 1).unwrap(),
+                    Time::MIDNIGHT,
+                )
+                .assume_utc(),
+            )
+        );
+        assert_eq!(
+            scalar_cell_approximations(&offsetless.report),
+            vec![ASSUMED_UTC_DETAIL]
+        );
+
+        // An all-zero fraction is still the end-of-day spelling.
+        let zero_fraction = import_xlsx(
+            &typed_cell_package("d", "2013-05-24T24:00:00.000Z"),
+            ConversionLimits::default(),
+        )
+        .expect("an all-zero fraction is part of the end-of-day spelling");
+        assert_eq!(
+            first_imported_cell(&zero_fraction.value),
+            Value::DateTime(
+                PrimitiveDateTime::new(
+                    Date::from_calendar_date(2013, Month::May, 25).unwrap(),
+                    Time::MIDNIGHT,
+                )
+                .assume_utc(),
+            )
+        );
+
+        // A bare decimal point is not an all-zero fraction, and a nonzero one
+        // is not the end-of-day spelling at all.
+        for raw in ["2013-05-24T24:00:00.", "2013-05-24T24:00:00.001Z"] {
+            assert_cell_rejection("d", raw, ConvertErrorCode::InvalidPackage);
+        }
+
+        // The carry itself can leave the supported calendar, which is a range
+        // failure rather than a spelling failure.
+        let overflow = import_xlsx(
+            &typed_cell_package("d", "9999-12-31T24:00:00Z"),
+            ConversionLimits::default(),
+        )
+        .expect_err("the carry leaves the supported calendar");
+        assert_eq!(overflow.error.code, ConvertErrorCode::InvalidPackage);
+        assert_eq!(
+            overflow.error.message,
+            "ISO datetime cell is outside the supported calendar"
+        );
+    }
+
+    #[test]
+    fn iso_datetime_cells_reject_spellings_the_scalar_model_rejects() {
+        for raw in [
+            // Offsetless, but not a real civil datetime.
+            "2013-05-24T25:00:00",
+            "2013-05-24T18:60:00",
+            "2013-02-29T18:00:00",
+            "2013-05-24T18:00:00.",
+            // Boundaries the scalar profile fixed for authored source.
+            "2013-05-31T23:59:60Z",
+            "2013-05-31T23:59:60",
+            "2013-05-24T18:00:00.1234567890Z",
+            "2013-05-24T18:00:00.1234567890",
+            "2013-05-24T18:00:00+24:00",
+            "2013-05-24T18:00:00+00:60",
+            // Spellings outside the `xsd:dateTime` lexical space that the
+            // host RFC 3339 parser used to accept.
+            "2013-05-24t18:00:00z",
+            "2013-05-24 18:00:00Z",
+            "2013-05-24X18:00:00Z",
+            "2013-05-24T18:00:00 ",
+            " 2013-05-24T18:00:00",
+            "-0001-05-24T18:00:00Z",
+            "2013-05-24T24:00:01",
+            "2013-05-24T24:30:00Z",
+            "",
+            "   ",
+        ] {
+            assert_cell_rejection("d", raw, ConvertErrorCode::InvalidPackage);
+        }
+    }
+
+    #[test]
+    fn offsetless_iso_datetime_cells_reexport_with_the_assumed_offset() {
+        let imported = import_xlsx(
+            &typed_cell_package("d", "2013-05-24T18:00:00"),
+            ConversionLimits::default(),
+        )
+        .expect("offsetless xsd:dateTime is ordinary ISO 29500 Strict content");
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        let sheet = package_text(&reexported.value, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains("t=\"d\"><v>2013-05-24T18:00:00Z</v>"),
+            "{sheet}"
+        );
+    }
+
+    fn assert_cell_rejection(kind: &str, raw: &str, code: ConvertErrorCode) {
+        let failure = import_xlsx(&typed_cell_package(kind, raw), ConversionLimits::default())
+            .expect_err(raw);
+        assert_eq!(failure.error.code, code, "{raw}");
+        // A per-cell rejection names the cell, like the sibling error-token
+        // arm, instead of only the worksheet part.
+        assert_eq!(
+            failure.error.location,
+            Some(xlsx_location("xl/worksheets/sheet1.xml", Some("A1"))),
+            "{raw}"
+        );
+    }
+
+    #[test]
+    fn date_only_iso_cells_use_the_authored_date_profile() {
+        for (raw, year, month, day) in [
+            ("2013-05-24", 2013, Month::May, 24),
+            ("0000-02-29", 0, Month::February, 29),
+            ("9999-12-31", 9999, Month::December, 31),
+        ] {
+            let imported = import_xlsx(&typed_cell_package("d", raw), ConversionLimits::default())
+                .unwrap_or_else(|failure| panic!("{raw} must import: {failure:?}"));
+            assert_eq!(
+                first_imported_cell(&imported.value),
+                Value::Date(Date::from_calendar_date(year, month, day).unwrap()),
+                "{raw}"
+            );
+            assert!(
+                scalar_cell_approximations(&imported.report).is_empty(),
+                "{raw}: {:?}",
+                imported.report.outcomes()
+            );
+        }
+
+        // A hand-rolled field split used to admit these: `+013-05-24` imported
+        // as year 13, and unpadded or sign-prefixed fields silently normalized.
+        // The authored profile rejects every one of them.
+        for raw in [
+            "+013-05-24",
+            "2013-5-024",
+            "2013-05-+4",
+            "2013-02-29",
+            "2013-13-01",
+            "20130-5-24",
+            "2013/05/24",
+        ] {
+            assert!(
+                !matches!(Value::parse_strict(raw), Ok(Value::Date(_))),
+                "{raw} must not be an authored date"
+            );
+            assert_cell_rejection("d", raw, ConvertErrorCode::InvalidPackage);
+        }
+    }
+
+    #[test]
+    fn iso_time_content_is_unsupported_rather_than_malformed() {
+        // ISO 29500-1 §18.17.4 also permits a time here, and openpyxl with
+        // iso_dates=True writes one for a `datetime.time` value. Marksheet has
+        // no time scalar, so the value is unsupported: the package itself is
+        // conformant and must not be reported as malformed.
+        for raw in [
+            "18:00:00",
+            "18:00:00.5",
+            "18:00:00.500000",
+            "18:00",
+            "18:00:00Z",
+            "18:00:00+05:30",
+            "2013-05-24T18:00",
+            "2013-05-24T18:00Z",
+        ] {
+            assert_cell_rejection("d", raw, ConvertErrorCode::UnsupportedPackage);
+        }
+
+        // Control: a garbled value is still a malformed package.
+        for raw in [
+            "not-a-time",
+            "25:00:00",
+            "18:00:60",
+            "18:00:00.",
+            "18:0:00",
+            "18:00:00+99:99",
+            "18:00:00-00:99",
+            "2013-05-24T18:00+99:99",
+        ] {
+            assert_cell_rejection("d", raw, ConvertErrorCode::InvalidPackage);
+        }
+    }
+
+    #[test]
+    fn iso_datetime_offset_split_defers_validity_to_the_scalar_parser() {
+        // The split only separates an offset-shaped tail; it deliberately
+        // over-recognizes and leaves validity to `Value::parse_strict`, so a
+        // refactor must not start trusting the split's verdict.
+        assert_eq!(
+            split_iso_datetime_offset("2013-05-24T18:00:00Z"),
+            ("2013-05-24T18:00:00", Some("Z"))
+        );
+        assert_eq!(
+            split_iso_datetime_offset("2013-05-24T18:00:00-04:00"),
+            ("2013-05-24T18:00:00", Some("-04:00"))
+        );
+        // Offset-shaped but out of range: split, then rejected downstream.
+        assert_eq!(
+            split_iso_datetime_offset("2013-05-24T18:00:00+99:99"),
+            ("2013-05-24T18:00:00", Some("+99:99"))
+        );
+        assert!(!matches!(
+            Value::parse_strict("2013-05-24T18:00:00+99:99"),
+            Ok(Value::DateTime(_))
+        ));
+        // Not offset shaped: the tail stays civil and fails downstream.
+        assert_eq!(
+            split_iso_datetime_offset("2013-05-24T18:00:00-0400"),
+            ("2013-05-24T18:00:00-0400", None)
+        );
+        assert_eq!(
+            split_iso_datetime_offset("2013-05-24T18:00:00"),
+            ("2013-05-24T18:00:00", None)
+        );
+        // Too short to carry an offset, and a multi-byte tail must not panic.
+        assert_eq!(split_iso_datetime_offset(""), ("", None));
+        assert_eq!(split_iso_datetime_offset("18:00"), ("18:00", None));
+        assert_eq!(
+            split_iso_datetime_offset("2013-05-24T18:00:00±0é4:00"),
+            ("2013-05-24T18:00:00±0é4:00", None)
+        );
+    }
+
+    #[test]
+    fn boolean_cells_accept_the_xsd_boolean_lexical_space() {
+        for (raw, expected) in [("0", false), ("1", true), ("true", true), ("false", false)] {
+            let imported = import_xlsx(&typed_cell_package("b", raw), ConversionLimits::default())
+                .unwrap_or_else(|failure| panic!("{raw} must import: {failure:?}"));
+            assert_eq!(
+                first_imported_cell(&imported.value),
+                Value::Boolean(expected),
+                "{raw}"
+            );
+            // Schema-valid, unambiguous content: an exact transfer, so the
+            // cell contributes no outcome of its own. The workbook-level exact
+            // scalar event is unconditional, so it would prove nothing here.
+            assert!(
+                scalar_cell_approximations(&imported.report).is_empty(),
+                "{raw}: {:?}",
+                imported.report.outcomes()
+            );
+            assert!(
+                !imported.report.outcomes().iter().any(|outcome| {
+                    outcome.locations
+                        == vec![ConversionLocation::cell(
+                            SheetId::parse("data").unwrap(),
+                            Coordinate::parse("A1").unwrap(),
+                        )]
+                }),
+                "{raw}: {:?}",
+                imported.report.outcomes()
+            );
+        }
+    }
+
+    #[test]
+    fn boolean_cells_reject_spellings_outside_xsd_boolean() {
+        // `xsd:boolean` is lower case only, and the attribute reader has
+        // always taken that stance.
+        for raw in [
+            "TRUE", "False", "True", "FALSE", "", " ", " 1", "1 ", "2", "-1", "yes", "on",
+        ] {
+            assert!(
+                parse_bool(raw, "xl/worksheets/sheet1.xml").is_err(),
+                "{raw}"
+            );
+            assert_cell_rejection("b", raw, ConvertErrorCode::InvalidPackage);
+        }
     }
 
     #[test]

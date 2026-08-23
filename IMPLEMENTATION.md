@@ -984,6 +984,53 @@ midnight, avoiding an invalid hour 24. That normal carry does not expand the
 fictitious-date policy: the binary64 immediately before serial 60 remains
 1900-02-28 23:59:59.999999999 and receives ordinary conversion.
 
+An XLSX `t="d"` value is an ISO 8601 date, time, or datetime (ISO 29500-1
+§18.17.4); the schema types `<v>` as `ST_Xstring`, so the reader validates
+against Marksheet's own scalar profile rather than a schema datatype.
+Recognition is delegated to `Value::parse_strict`, as the CSV reader already
+does, so XLSX import cannot admit a completed value that authored source
+rejects. A
+date-only value therefore uses the authored date profile: the hand-rolled field
+split it replaced admitted `+013-05-24` as year 13, and normalized unpadded and
+sign-prefixed fields instead of rejecting them.
+
+A datetime's offset is optional — Office's documented profile writes none — and
+ISO 29500 Strict writers routinely omit it. The reader completes an offsetless
+spelling with `Z`, the same UTC assumption `excel_serial` already makes for a
+format-dated number, and records one approximated `scalar_cells` outcome at the
+cell, because a Marksheet datetime stores its offset as part of the value. A
+stated offset assumes nothing and records nothing; the numeric serial path
+already records the same shape of per-cell approximation at the same cell for
+its format-driven reinterpretation. The `24:00:00` end-of-day spelling, with an
+absent or all-zero fraction, carries into the next day's midnight, the same
+carry the serial path applies to a fraction that rounds to a whole day; a carry
+that leaves the supported calendar is reported as a range failure rather than a
+spelling failure.
+
+Once those two spellings are completed, the remaining boundaries are the scalar
+profile itself. The host RFC 3339 parser is more permissive in four ways that
+are now package rejections: a `:60` leap second at a month boundary, a tenth
+fractional-second digit that it silently truncates, a lower-case `t` or `z`,
+and an arbitrary date/time separator byte. Its offset bounds already match the
+profile, which is itself wider than `xsd:dateTime`'s ±14:00, so a
+representable out-of-schema offset is admitted exactly. Re-export still
+writes the offsetful RFC 3339 spelling; aligning the exporter with Office's
+offsetless `t="d"` profile is tracked separately.
+
+A bare time, and a datetime at minute accuracy such as `2013-05-24T18:00`, are
+recognized separately and rejected as `UnsupportedPackage` rather than
+`InvalidPackage`: openpyxl with `iso_dates=True` writes `<v>18:00:00</v>` for a
+`datetime.time` value, and the core model simply has no time scalar to hold it.
+That recognizer stays narrow so a garbled value is still reported as a
+malformed package. A bare `24:00:00` is left malformed: no producer emits it,
+and unlike the datetime spelling there is no date to carry into. Every cell-level rejection on this path carries the cell
+reference, as the sibling error-token arm does.
+
+A `t="b"` value is a Boolean restricted in prose — `<v>` is string-typed
+there too — so the reader routes it through the same `parse_bool` helper as every Boolean attribute in the package: `0`, `1`,
+`true`, and `false` are exact scalars, and nothing else is accepted. Office
+itself writes only `0` and `1`.
+
 Sheet-scoped XLSX defined names are recovered through scope-aware promotion,
 because Marksheet's core has only workbook-scoped names. Workbook names claim
 their stable IDs first. Every local name then receives a distinct generated ID
