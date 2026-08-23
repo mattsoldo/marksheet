@@ -101,6 +101,7 @@ struct CellBuilder {
     shared_formula_index: Option<u32>,
     shared_formula_range: Option<Range>,
     array_formula_range: Option<Range>,
+    data_table_formula_range: Option<Range>,
     text_state: CellTextState,
 }
 
@@ -2326,6 +2327,12 @@ fn parse_worksheet(
                                 cell.formula_kind.as_deref(),
                                 part,
                             )?;
+                            cell.data_table_formula_range = data_table_formula_range(
+                                &reader,
+                                &element,
+                                cell.formula_kind.as_deref(),
+                                part,
+                            )?;
                             cell.text_state = CellTextState::Formula;
                         }
                     }
@@ -2445,6 +2452,12 @@ fn parse_worksheet(
                                 part,
                             )?;
                             cell.array_formula_range = array_formula_range(
+                                &reader,
+                                &element,
+                                cell.formula_kind.as_deref(),
+                                part,
+                            )?;
+                            cell.data_table_formula_range = data_table_formula_range(
                                 &reader,
                                 &element,
                                 cell.formula_kind.as_deref(),
@@ -2618,6 +2631,77 @@ fn parse_worksheet(
                             // formula and collapsing it to Excel's cached value.
                             shared_formula_cells.push(builder);
                         } else {
+                            if builder.formula_kind.as_deref() == Some("dataTable") {
+                                // A what-if data table substitutes its r1/r2 inputs across an
+                                // OOXML-owned result grid. That is not a portable formula body,
+                                // even when a producer puts formula-looking text in `<f>`, so it
+                                // must never create a live Marksheet dependency.
+                                let location = strict_data_table_master_range(&builder, coordinate)
+                                    .map_or_else(
+                                        || {
+                                            ConversionLocation::cell(
+                                                context.sheet_id.clone(),
+                                                coordinate,
+                                            )
+                                        },
+                                        |range| {
+                                            ConversionLocation::range(
+                                                context.sheet_id.clone(),
+                                                range,
+                                            )
+                                        },
+                                    );
+                                report.approximate(
+                                    ConversionEvent::new(
+                                        ConversionFeature::Formula,
+                                        "Excel data-table formula was discarded because Marksheet has no what-if data-table semantics",
+                                    )
+                                    .formula(FormulaDisposition::Replaced)
+                                    .at(location),
+                                );
+                                let value = if builder.has_value {
+                                    // An explicitly present direct `<v>`, including an empty
+                                    // one, is a frozen scalar result. Its ordinary scalar
+                                    // coercion still applies, including date-number handling.
+                                    cell_value(
+                                        builder.kind.as_deref(),
+                                        &builder.value,
+                                        true,
+                                        "",
+                                        false,
+                                        None,
+                                        &builder.inline_text,
+                                        context
+                                            .styles
+                                            .get(builder.style)
+                                            .unwrap_or(&StyleProperties::default()),
+                                        context.shared_strings,
+                                        context.sheet_id,
+                                        context.formula_names,
+                                        context.date_1904,
+                                        coordinate,
+                                        part,
+                                        context.limits,
+                                        report,
+                                    )?
+                                } else {
+                                    // A data table has no normal formula body to recover. A
+                                    // missing direct cache is therefore an explicit unsupported
+                                    // formula result, never an invented blank snapshot.
+                                    Value::Error(CellError::Name)
+                                };
+                                insert_cell(
+                                    &mut worksheet,
+                                    coordinate,
+                                    value,
+                                    builder.style,
+                                    context.styles,
+                                    part,
+                                    context.limits,
+                                )?;
+                                cell_content_depth = 0;
+                                continue;
+                            }
                             let strict_array_range =
                                 strict_array_master_range(&builder, coordinate);
                             if let Some(range) =
@@ -2749,6 +2833,17 @@ fn array_formula_range(
     formula_range(reader, element, formula_kind, "array", part)
 }
 
+/// Captures a data table's declared result grid for loss-reporting only. The
+/// grid does not authorize array, fill, or dependency semantics in Marksheet.
+fn data_table_formula_range(
+    reader: &Reader<&[u8]>,
+    element: &BytesStart<'_>,
+    formula_kind: Option<&str>,
+    part: &str,
+) -> Result<Option<Range>, ConvertError> {
+    formula_range(reader, element, formula_kind, "dataTable", part)
+}
+
 fn formula_range(
     reader: &Reader<&[u8]>,
     element: &BytesStart<'_>,
@@ -2808,6 +2903,17 @@ fn strict_array_master_range(builder: &CellBuilder, coordinate: Coordinate) -> O
         return None;
     }
     let range = builder.array_formula_range?;
+    (range.start == coordinate).then_some(range)
+}
+
+/// A data-table `ref` is useful only to say which what-if result grid was
+/// discarded. It never creates a live group or permits a non-master record to
+/// claim the master's range.
+fn strict_data_table_master_range(builder: &CellBuilder, coordinate: Coordinate) -> Option<Range> {
+    if builder.formula_kind.as_deref() != Some("dataTable") {
+        return None;
+    }
+    let range = builder.data_table_formula_range?;
     (range.start == coordinate).then_some(range)
 }
 
@@ -4276,11 +4382,22 @@ fn record_unsupported_worksheet_element(
 ) -> Result<(), ConvertError> {
     let qualified_name = element.name();
     let name = local_name(qualified_name.as_ref());
+    let formula_kind = if name == b"f" {
+        attribute(reader, element, b"t", part)?
+    } else {
+        None
+    };
     let allowed_attributes: &[&[u8]] = match name {
         b"dimension" => &[b"ref"],
         b"row" => &[b"r", b"ht", b"customHeight"],
         b"col" => &[b"min", b"max", b"width", b"customWidth"],
         b"c" => &[b"r", b"t", b"s"],
+        // These attributes describe data-table evaluation state, not a
+        // portable formula. They are recognized so one focused formula-loss
+        // outcome replaces a misleading generic attribute omission.
+        b"f" if formula_kind.as_deref() == Some("dataTable") => &[
+            b"t", b"ref", b"dt2D", b"dtr", b"r1", b"r2", b"del1", b"del2", b"ca",
+        ],
         b"f" => &[b"t"],
         b"t" => &[b"space"],
         b"tableParts" => &[b"count"],
@@ -7277,6 +7394,166 @@ mod tests {
     }
 
     #[test]
+    fn data_table_formula_records_are_frozen_scalar_snapshots() {
+        let styles = vec![
+            StyleProperties::default(),
+            StyleProperties {
+                number: Some(NumberFormat::Date),
+                ..StyleProperties::default()
+            },
+        ];
+        let sheet_id = SheetId::parse("data").unwrap();
+        let context = WorksheetParseContext {
+            shared_strings: &[],
+            styles: &styles,
+            default_format_is_significant: false,
+            sheet_id: &sheet_id,
+            formula_names: no_formula_names(),
+            date_1904: false,
+            limits: ConversionLimits::default(),
+        };
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        let worksheet = parse_worksheet(
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f t=\"dataTable\" ref=\"B1:C2\" dt2D=\"1\" r1=\"A1\" r2=\"A1\" ca=\"1\"/><v>41</v></c><c r=\"C1\"><v>42</v></c><c r=\"D1\"><f t=\"dataTable\" ref=\"D1:E1\" dtr=\"1\" r1=\"A1\" del1=\"0\"/><v></v></c><c r=\"F1\"><f t=\"dataTable\" ref=\"F1:F2\" dtr=\"0\" r1=\"A1\">SUM(A1:A1)</f><v>9</v></c><c r=\"G1\"><f t=\"dataTable\" ref=\"G1:G2\" dtr=\"0\" r1=\"A1\">XLOOKUP(A1,A1,A1)</f><v>10</v></c><c r=\"H1\" s=\"1\"><f t=\"dataTable\" ref=\"H1:H2\" dtr=\"0\" r1=\"A1\"/><v>60</v></c></row><row r=\"2\"><c r=\"B2\"><v>43</v></c><c r=\"C2\"><v>44</v></c><c r=\"F2\"><v>11</v></c><c r=\"G2\"><v>12</v></c></row></sheetData></worksheet>",
+            "xl/worksheets/sheet1.xml",
+            &context,
+            &mut report,
+        )
+        .unwrap();
+
+        assert_eq!(worksheet_value(&worksheet, "B1"), &Value::Number(41.0));
+        assert_eq!(worksheet_value(&worksheet, "C2"), &Value::Number(44.0));
+        assert_eq!(worksheet_value(&worksheet, "D1"), &Value::Blank);
+        assert_eq!(worksheet_value(&worksheet, "F1"), &Value::Number(9.0));
+        assert_eq!(worksheet_value(&worksheet, "G1"), &Value::Number(10.0));
+        assert_eq!(worksheet_value(&worksheet, "H1"), &Value::Number(60.0));
+        assert!(
+            worksheet
+                .cells
+                .values()
+                .all(|cell| !matches!(cell.value, Value::Formula(_)))
+        );
+        assert!(
+            !worksheet
+                .omitted_features
+                .contains("unsupported_worksheet_attributes")
+        );
+
+        let report = report.finish();
+        for range in ["B1:C2", "D1:E1", "F1:F2", "G1:G2", "H1:H2"] {
+            let location = ConversionLocation::range(
+                sheet_id.clone(),
+                Range::parse(range).expect("test data-table range is valid"),
+            );
+            let outcomes = formula_outcomes_at(&report, &location);
+            assert_eq!(outcomes.len(), 1, "{range}: {outcomes:?}");
+            assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+            assert!(
+                outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("data-table"))
+            );
+        }
+        let serial_location = ConversionLocation::cell(sheet_id, Coordinate::parse("H1").unwrap());
+        assert!(report.outcomes().iter().any(|outcome| {
+            outcome.feature == "scalar_cells"
+                && outcome.locations == [serial_location.clone()]
+                && outcome.detail.as_deref()
+                    == Some(
+                        "1900 date-system serial for Excel's fictitious 1900-02-29 was preserved numerically",
+                    )
+        }));
+    }
+
+    #[test]
+    fn data_table_formula_requires_a_direct_cache_and_a_strict_master_ref() {
+        let styles = vec![StyleProperties::default()];
+        let sheet_id = SheetId::parse("data").unwrap();
+        let context = WorksheetParseContext {
+            shared_strings: &[],
+            styles: &styles,
+            default_format_is_significant: false,
+            sheet_id: &sheet_id,
+            formula_names: no_formula_names(),
+            date_1904: false,
+            limits: ConversionLimits::default(),
+        };
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        let worksheet = parse_worksheet(
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"dataTable\" ref=\"A1:B2\" dtr=\"0\" r1=\"C1\"/></c><c r=\"C1\"><f t=\"dataTable\" ref=\"A1:B2\" dtr=\"0\" r1=\"A1\">SUM(A1:A1)</f><v>7</v></c><c r=\"D1\"><f t=\"dataTable\" ref=\"D$$1\" dtr=\"0\" r1=\"A1\"/><v>8</v></c><c r=\"E1\"><f t=\"dataTable\" ref=\"E1:E2\" dtr=\"0\" r1=\"A1\"/><unknown><v>9</v></unknown></c></row></sheetData></worksheet>",
+            "xl/worksheets/sheet1.xml",
+            &context,
+            &mut report,
+        )
+        .unwrap();
+
+        assert_eq!(
+            worksheet_value(&worksheet, "A1"),
+            &Value::Error(CellError::Name)
+        );
+        assert_eq!(worksheet_value(&worksheet, "C1"), &Value::Number(7.0));
+        assert_eq!(worksheet_value(&worksheet, "D1"), &Value::Number(8.0));
+        assert_eq!(
+            worksheet_value(&worksheet, "E1"),
+            &Value::Error(CellError::Name)
+        );
+
+        let report = report.finish();
+        for location in [
+            ConversionLocation::range(sheet_id.clone(), Range::parse("A1:B2").unwrap()),
+            ConversionLocation::cell(sheet_id.clone(), Coordinate::parse("C1").unwrap()),
+            ConversionLocation::cell(sheet_id.clone(), Coordinate::parse("D1").unwrap()),
+            ConversionLocation::range(sheet_id, Range::parse("E1:E2").unwrap()),
+        ] {
+            let outcomes = formula_outcomes_at(&report, &location);
+            assert_eq!(outcomes.len(), 1, "{location:?}: {outcomes:?}");
+            assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+            assert!(
+                !outcomes[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("cached scalar"))
+            );
+        }
+    }
+
+    #[test]
+    fn data_table_cache_reexports_as_an_ordinary_scalar() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml");
+        let changed = worksheet.replace(
+            "<c r=\"A1\"><v>1</v></c>",
+            "<c r=\"A1\"><f t=\"dataTable\" ref=\"A1:B2\" dtr=\"0\" r1=\"A1\">SUM(A1:A1)</f><v>1</v></c>",
+        );
+        assert_ne!(changed, worksheet);
+        let bytes = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/sheet1.xml", &changed)],
+            &[],
+        );
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+        assert!(imported.value.sheets[0].items.iter().any(|item| matches!(
+            item,
+            SheetItem::Block(block)
+                if block.anchor == Coordinate::parse("A1").unwrap()
+                    && block.cells[0][0].value == Value::Number(1.0)
+        )));
+        let data_table = ConversionLocation::range(
+            SheetId::parse("data").unwrap(),
+            Range::parse("A1:B2").unwrap(),
+        );
+        assert_eq!(formula_outcomes_at(&imported.report, &data_table).len(), 1);
+
+        let reexported = export_xlsx(&imported.value, ConversionLimits::default()).unwrap();
+        let worksheet = package_text(&reexported.value, "xl/worksheets/sheet1.xml");
+        assert!(worksheet.contains("<c r=\"A1\"><v>1</v></c>"));
+        assert!(!worksheet.contains("dataTable"));
+    }
+
+    #[test]
     fn shared_formula_followers_use_cached_values_with_lossy_evidence() {
         let styles = vec![StyleProperties::default()];
         let sheet_id = SheetId::parse("data").unwrap();
@@ -7603,7 +7880,7 @@ mod tests {
     }
 
     #[test]
-    fn calculated_column_fill_supersedes_a_body_snapshot_with_truthful_loss_evidence() {
+    fn calculated_column_fill_keeps_data_table_loss_and_retracts_its_scalar_evidence() {
         let table_id = TableId::parse("sales").unwrap();
         let date_style = StyleId::parse("excel_date").unwrap();
         let source = Workbook {
@@ -7667,9 +7944,15 @@ mod tests {
                 1,
             )
             .replacen("<f>[@Amount]*2</f>", "<v>8</v>", 1)
-            .replacen("<f>[@Amount]*2</f>", "<v>60</v>", 1);
+            .replacen(
+                "<f>[@Amount]*2</f>",
+                "<f t=\"dataTable\" ref=\"B5\" dtr=\"0\" r1=\"A2\"/><v>60</v>",
+                1,
+            );
         assert_ne!(changed_worksheet, worksheet);
-        assert!(changed_worksheet.contains("<c r=\"B5\" s=\"1\"><v>60</v></c>"));
+        assert!(changed_worksheet.contains(
+            "<c r=\"B5\" s=\"1\"><f t=\"dataTable\" ref=\"B5\" dtr=\"0\" r1=\"A2\"/><v>60</v></c>"
+        ));
         let bytes = rewrite_package(
             &exported.value,
             &[("xl/worksheets/sheet1.xml", &changed_worksheet)],
@@ -7724,6 +8007,18 @@ mod tests {
                 && (outcome.locations == [body_location.clone()]
                     || outcome.locations == [plain_scalar_location.clone()])
         }));
+
+        let data_table_location =
+            ConversionLocation::range(SheetId::parse("data").unwrap(), Range::parse("B5").unwrap());
+        let outcomes = formula_outcomes_at(&imported.report, &data_table_location);
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes[0].formula, Some(FormulaDisposition::Replaced));
+        assert!(
+            outcomes[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("data-table"))
+        );
 
         let array_location = ConversionLocation::range(
             SheetId::parse("data").unwrap(),

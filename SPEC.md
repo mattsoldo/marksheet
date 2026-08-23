@@ -1696,16 +1696,35 @@ array range, even when the master body is portable. An absent cache, a nested
 non-direct `<v>`, a missing, malformed, out-of-grid, or non-master `ref` does
 not authorize this recovery and retains ordinary formula handling.
 
+An OOXML `t="dataTable"` formula is an Excel what-if result grid, not a normal
+formula body: its `r1`/`r2` inputs are repeatedly substituted across the
+declared result range. The importer MUST NOT make its lexical `<f>` text live,
+including when that text happens to parse as `portable-a1@1`. An explicitly
+present direct `<v>` on such a record, including an empty `<v></v>`, MAY be
+materialized as a typed scalar snapshot using the normal scalar and
+date/format-coercion rules. An absent or nested non-direct `<v>` instead
+becomes the normal `#NAME?` formula replacement. A finite in-grid `ref` whose
+start is the formula cell identifies a strict data-table master and is used
+only to locate one lossy `portable_formulas` replacement at that range;
+missing, malformed, out-of-grid, or non-master `ref` values locate that
+replacement at the formula cell. The importer MUST NOT infer a data-table
+group, spill, `@fill`, dependency, or input-cell semantics from `ref`, `r1`,
+`r2`, `dt2D`, `dtr`, `del1`, `del2`, or `ca`. Stored scalar follower cells
+remain ordinary scalar cells. Re-export writes retained scalar values normally
+and does not recreate `t="dataTable"` semantics.
+
 Every authorized snapshot uses the normal XLSX scalar and date/format coercion
 rules. An explicitly present empty `<v></v>` still authorizes a snapshot and is
 typed by those normal scalar rules (an untyped numeric cache is Blank); an
 absent `<v>` does not authorize a snapshot and retains the importer's ordinary
-formula-rejection behavior. This XLSX import recovery does not make malformed
-Marksheet formula source valid: authored Marksheet formulas remain subject to
-section 13.2. A portable XLSX table calculated-column declaration MAY lower its
-body to an `@fill`; if doing so supersedes a body-cell snapshot, the importer
-MUST retain lossy `portable_formulas` replacement evidence at that cell
-or array range describing the supersession.
+formula-rejection behavior, except that a data table has no ordinary formula
+body and uses its `#NAME?` replacement. This XLSX import recovery does not make
+malformed Marksheet formula source valid: authored Marksheet formulas remain
+subject to section 13.2. A portable XLSX table calculated-column declaration
+MAY lower its body to an `@fill`; if doing so supersedes a body-cell snapshot,
+the importer retracts stale scalar coercion evidence. Its data-table
+`portable_formulas` replacement remains, because it records discarded source
+semantics rather than a scalar value the fill may have replaced.
 
 For a finite numeric cell in Excel's 1900 date system whose normalized number
 format is `date` or `datetime`, a serial in `[60, 61)` denotes Excel's

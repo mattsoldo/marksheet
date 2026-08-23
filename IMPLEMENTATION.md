@@ -762,6 +762,20 @@ array range, including when the body is otherwise portable. Missing, malformed,
 out-of-grid, or non-master `ref` values, nested non-direct `<v>` values, and an
 absent cache use the conservative ordinary formula path.
 
+An OOXML `t="dataTable"` record is a what-if result grid rather than a portable
+formula body. The importer never makes its `<f>` text live, even if that text
+looks portable: `r1`/`r2` are repeatedly substituted across Excel's result
+grid, a calculation mode Marksheet does not model. An explicitly present direct
+`<v>` (including `<v></v>`) is retained as a typed scalar snapshot through the
+ordinary scalar/date coercion path; an absent or nested non-direct `<v>` becomes
+`#NAME?`. A finite in-grid `ref` whose start is the formula cell is a strict
+data-table master solely for locating one lossy `portable_formulas` replacement
+at its range; malformed or non-master references report at that cell. The
+reader does not infer a data-table group, fill, dependency, or input semantics
+from `ref`, `r1`, `r2`, `dt2D`, `dtr`, `del1`, `del2`, or `ca`; stored follower
+values remain normal scalar cells. Re-export writes retained values normally,
+never reconstructing `t="dataTable"`.
+
 All authorized snapshots retain normal scalar and date/number-format coercion,
 and distinguish an empty present `<v></v>` (which follows the normal scalar
 coercion rules) from an absent cache (the formula's normal replacement error).
@@ -770,7 +784,9 @@ validation; they produce scalars in the imported IR. A portable table
 calculated-column may still materialize as an `@fill` that owns every body cell;
 when that supersedes a body snapshot, the reader retracts the stale
 snapshot/coercion events and records a lossy formula replacement at that cell
-or array range instead.
+or array range instead. A data-table formula-loss outcome stays in the report:
+it documents discarded what-if semantics, not a scalar cache that the fill may
+supersede.
 
 The 1900-system interval `[60, 61)` is the one calendar-coercion exception:
 Excel assigns it to the fictitious 1900-02-29, which Marksheet must not invent.
