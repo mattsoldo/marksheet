@@ -34,7 +34,7 @@ use crate::{
 };
 
 use super::{
-    package::Package,
+    package::{Package, RelationshipKind},
     xml::{
         attribute, invalid, is_xml_character, local_name, required_attribute, resource,
         xlsx_location,
@@ -256,11 +256,13 @@ fn import_xlsx_inner(
         .collect();
     let styles_part = workbook_relationships
         .iter()
-        .find(|relationship| relationship.kind.ends_with("/styles"))
+        .find(|relationship| relationship.recognized_kind() == Some(RelationshipKind::Styles))
         .map(|relationship| relationship.target.as_str());
     let shared_part = workbook_relationships
         .iter()
-        .find(|relationship| relationship.kind.ends_with("/sharedStrings"))
+        .find(|relationship| {
+            relationship.recognized_kind() == Some(RelationshipKind::SharedStrings)
+        })
         .map(|relationship| relationship.target.as_str());
     let mut report =
         ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
@@ -352,7 +354,9 @@ fn import_xlsx_inner(
         .filter(|(sheet, _)| {
             relationship_map
                 .get(sheet.relationship.as_str())
-                .is_some_and(|relationship| relationship.kind.ends_with("/worksheet"))
+                .is_some_and(|relationship| {
+                    relationship.recognized_kind() == Some(RelationshipKind::Worksheet)
+                })
         })
         .map(|(sheet, id)| (sheet.label.to_lowercase(), id.clone()))
         .collect();
@@ -401,7 +405,7 @@ fn import_xlsx_inner(
     let mut total_tables = 0_usize;
     let worksheet_parts: BTreeSet<String> = workbook_relationships
         .iter()
-        .filter(|relationship| relationship.kind.ends_with("/worksheet"))
+        .filter(|relationship| relationship.recognized_kind() == Some(RelationshipKind::Worksheet))
         .map(|relationship| relationship.target.clone())
         .collect();
     // Formula bodies are streamed before their worksheet tables are
@@ -420,7 +424,7 @@ fn import_xlsx_inner(
         let relationship = relationship_map
             .get(source_sheet.relationship.as_str())
             .ok_or_else(|| invalid(&workbook_part, "sheet relationship is unresolved"))?;
-        if !relationship.kind.ends_with("/worksheet") {
+        if relationship.recognized_kind() != Some(RelationshipKind::Worksheet) {
             continue;
         }
         let sheet_part = relationship.target.as_str();
@@ -447,7 +451,7 @@ fn import_xlsx_inner(
                     invalid(sheet_part, "table relationship is unresolved")
                         .at(xlsx_location(sheet_part, Some(&relationship_id)))
                 })?;
-            if !relationship.kind.ends_with("/table") {
+            if relationship.recognized_kind() != Some(RelationshipKind::Table) {
                 return Err(
                     invalid(sheet_part, "tablePart relationship does not target a table")
                         .at(xlsx_location(sheet_part, Some(&relationship_id))),
@@ -509,7 +513,7 @@ fn import_xlsx_inner(
         // A workbook may hold chart sheets and dialog sheets alongside its
         // worksheets. They carry no cells, so there is nothing for Marksheet to
         // represent; the sheet is omitted and the rest of the workbook imports.
-        if !relationship.kind.ends_with("/worksheet") {
+        if relationship.recognized_kind() != Some(RelationshipKind::Worksheet) {
             report.omit(
                 ConversionEvent::new(
                     ConversionFeature::Sheet,
@@ -591,7 +595,7 @@ fn import_xlsx_inner(
             let relationship = sheet_relationship_map
                 .get(relationship_id.as_str())
                 .ok_or_else(|| invalid(sheet_part, "table relationship is unresolved"))?;
-            if !relationship.kind.ends_with("/table") {
+            if relationship.recognized_kind() != Some(RelationshipKind::Table) {
                 return Err(invalid(
                     sheet_part,
                     "tablePart relationship does not target a table",
@@ -6981,19 +6985,21 @@ fn record_unconsumed_package_content(
         let relationship = &record.relationship;
         let source_is_workbook = record.source.eq_ignore_ascii_case(workbook_part);
         let source_is_worksheet = worksheet_parts.contains(&record.source);
-        let consumed = if relationship.kind.ends_with("/officeDocument") {
-            record.source.is_empty() && relationship.target == workbook_part
-        } else if relationship.kind.ends_with("/worksheet")
-            || relationship.kind.ends_with("/styles")
-            || relationship.kind.ends_with("/sharedStrings")
-        {
-            source_is_workbook && consumed_parts.contains(&relationship.target)
-        } else if relationship.kind.ends_with("/table") {
-            source_is_worksheet
-                && consumed_parts.contains(&record.source)
-                && consumed_parts.contains(&relationship.target)
-        } else {
-            false
+        let consumed = match relationship.recognized_kind() {
+            Some(RelationshipKind::OfficeDocument) => {
+                record.source.is_empty() && relationship.target == workbook_part
+            }
+            Some(
+                RelationshipKind::Worksheet
+                | RelationshipKind::Styles
+                | RelationshipKind::SharedStrings,
+            ) => source_is_workbook && consumed_parts.contains(&relationship.target),
+            Some(RelationshipKind::Table) => {
+                source_is_worksheet
+                    && consumed_parts.contains(&record.source)
+                    && consumed_parts.contains(&relationship.target)
+            }
+            None => false,
         };
         if !consumed {
             report.omit(
@@ -7085,6 +7091,35 @@ mod tests {
         content
     }
 
+    fn rewrite_relationship_type_base(bytes: &[u8], replacement: &str) -> Vec<u8> {
+        const TRANSITIONAL: &str =
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::DEFAULT.compression_method(CompressionMethod::Stored);
+        let mut rewritten = 0_usize;
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let name = entry.name().to_owned();
+            let mut content = Vec::new();
+            entry.read_to_end(&mut content).unwrap();
+            if name == "_rels/.rels"
+                || std::path::Path::new(&name)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("rels"))
+            {
+                let text = String::from_utf8(content).unwrap();
+                rewritten += text.matches(TRANSITIONAL).count();
+                content = text.replace(TRANSITIONAL, replacement).into_bytes();
+            }
+            writer.start_file(name, options).unwrap();
+            writer.write_all(&content).unwrap();
+        }
+        assert!(rewritten > 0, "package contained no relationship type URIs");
+        writer.finish().unwrap().into_inner()
+    }
+
     fn set_cell_style(mut worksheet: String, coordinate: &str, style: usize) -> String {
         let cell_start = worksheet
             .find(&format!("<c r=\"{coordinate}\""))
@@ -7159,6 +7194,130 @@ mod tests {
                 )
             })
         }));
+    }
+
+    #[test]
+    fn transitional_and_strict_relationship_types_import_the_same_table_workbook() {
+        const TRANSITIONAL: &str =
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+        const STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/";
+        let exported = export_xlsx(
+            &calculated_column_named_workbook(),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+
+        for base in [TRANSITIONAL, STRICT] {
+            let bytes = rewrite_relationship_type_base(&exported.value, base);
+            let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+            assert!(
+                imported.value.sheets[0]
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, SheetItem::Table(_))),
+                "relationship type base {base} did not import the table"
+            );
+            assert!(imported.report.outcomes().iter().all(|outcome| {
+                outcome.feature != "ooxml_relationship"
+                    || outcome.outcome != crate::FeatureOutcome::Omitted
+            }));
+        }
+    }
+
+    #[test]
+    fn suffix_spoofed_worksheet_relationship_is_omitted_not_consumed() {
+        let mut source = basic_workbook();
+        source.sheets.push(Sheet {
+            id: SheetId::parse("second").unwrap(),
+            label: "Second".to_owned(),
+            items: vec![],
+            origin: None,
+        });
+        let exported = export_xlsx(&source, ConversionLimits::default()).unwrap();
+        let canonical = package_text(&exported.value, "xl/_rels/workbook.xml.rels");
+        let spoofed = canonical.replacen(
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
+            "https://invalid.example/worksheet",
+            1,
+        );
+        assert_ne!(spoofed, canonical);
+        let bytes = rewrite_package(
+            &exported.value,
+            &[("xl/_rels/workbook.xml.rels", &spoofed)],
+            &[],
+        );
+
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+        assert_eq!(imported.value.sheets.len(), 1);
+        assert_eq!(imported.value.sheets[0].label, "Second");
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "ooxml_relationship"
+                && outcome.outcome == crate::FeatureOutcome::Omitted
+                && outcome
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("xl/worksheets/sheet1.xml"))
+        }));
+    }
+
+    #[test]
+    fn suffix_spoofed_styles_relationship_is_reported_not_consumed() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let canonical = package_text(&exported.value, "xl/_rels/workbook.xml.rels");
+        let spoofed = canonical.replace(
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
+            "https://invalid.example/styles",
+        );
+        assert_ne!(spoofed, canonical);
+        let bytes = rewrite_package(
+            &exported.value,
+            &[("xl/_rels/workbook.xml.rels", &spoofed)],
+            &[],
+        );
+
+        let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "ooxml_relationship"
+                && outcome.outcome == crate::FeatureOutcome::Omitted
+                && outcome
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("xl/styles.xml"))
+        }));
+        assert!(imported.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "ooxml_part"
+                && outcome.locations.iter().any(|location| {
+                    matches!(location, ConversionLocation::Source { source } if source == "xl/styles.xml")
+                })
+        }));
+    }
+
+    #[test]
+    fn suffix_spoofed_table_relationship_is_rejected_before_consumption() {
+        let exported = export_xlsx(
+            &calculated_column_named_workbook(),
+            ConversionLimits::default(),
+        )
+        .unwrap();
+        let canonical = package_text(&exported.value, "xl/worksheets/_rels/sheet1.xml.rels");
+        let spoofed = canonical.replace(
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table",
+            "https://invalid.example/table",
+        );
+        assert_ne!(spoofed, canonical);
+        let bytes = rewrite_package(
+            &exported.value,
+            &[("xl/worksheets/_rels/sheet1.xml.rels", &spoofed)],
+            &[],
+        );
+
+        let error = import_xlsx(&bytes, ConversionLimits::default()).unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::InvalidPackage);
+        assert!(
+            error
+                .message
+                .contains("tablePart relationship does not target a table")
+        );
     }
 
     #[test]

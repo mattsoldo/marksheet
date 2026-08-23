@@ -6,12 +6,14 @@ use std::{
     path::Component,
 };
 
-use quick_xml::{Reader, events::Event};
+use quick_xml::{NsReader, Reader, XmlVersion, events::Event, name::ResolveResult};
 use zip::{CompressionMethod, ZipArchive};
 
 use crate::{ConversionLimits, ConvertError, ConvertErrorCode};
 
-use super::xml::{attribute, invalid, local_name, required_attribute, resource, validate_xml};
+use super::xml::{invalid, local_name, required_attribute, resource, validate_xml};
+
+const OPC_RELATIONSHIPS_NS: &[u8] = b"http://schemas.openxmlformats.org/package/2006/relationships";
 
 #[derive(Clone, Debug)]
 pub(super) struct Package {
@@ -168,9 +170,9 @@ impl Package {
         };
         let content_types = ContentTypes::parse(package.part("[Content_Types].xml")?, limits)?;
         let root = package.required_relationships("_rels/.rels", "", limits)?;
-        let mut office_documents = root
-            .iter()
-            .filter(|relationship| relationship.kind.ends_with("/officeDocument"));
+        let mut office_documents = root.iter().filter(|relationship| {
+            relationship.recognized_kind() == Some(RelationshipKind::OfficeDocument)
+        });
         let office = office_documents
             .next()
             .ok_or_else(|| invalid("_rels/.rels", "root officeDocument relationship is missing"))?;
@@ -361,25 +363,39 @@ impl Package {
         tolerate_malformed: bool,
     ) -> Result<Vec<Relationship>, ConvertError> {
         let bytes = self.xml_part(rels_part, limits)?;
-        let mut reader = Reader::from_reader(bytes);
+        let mut reader = NsReader::from_reader(bytes);
         let mut relationships = Vec::new();
         loop {
             match reader.read_event() {
-                Ok(Event::Start(element) | Event::Empty(element))
-                    if local_name(element.name().as_ref()) == b"Relationship" =>
-                {
+                Ok(Event::Start(element) | Event::Empty(element)) => {
+                    let (namespace, element_local) =
+                        reader.resolver().resolve_element(element.name());
+                    if element_local.as_ref() != b"Relationship" {
+                        continue;
+                    }
+                    if !matches!(
+                        namespace,
+                        ResolveResult::Bound(namespace) if namespace.0 == OPC_RELATIONSHIPS_NS
+                    ) {
+                        return Err(invalid(
+                            rels_part,
+                            "Relationship element is not in the OPC relationships namespace",
+                        ));
+                    }
                     if relationships.len() >= limits.max_relationships {
                         return Err(resource(rels_part, "relationship count exceeds the limit"));
                     }
-                    let external = attribute(&reader, &element, b"TargetMode", rels_part)?
-                        .is_some_and(|mode| mode.eq_ignore_ascii_case("external"));
+                    let external =
+                        relationship_attribute(&reader, &element, b"TargetMode", rels_part)?
+                            .is_some_and(|mode| mode.eq_ignore_ascii_case("external"));
                     // OPC requires Id and Target, but writers emit relationships
                     // missing them -- Google Sheets ships a pivot-cache
                     // relationship carrying only Type and TargetMode. When the
                     // owning part is one this converter never opens, the entry
                     // is skipped instead of failing the package; a malformed
                     // relationship on a part we do read is still an error.
-                    let Some(id) = attribute(&reader, &element, b"Id", rels_part)? else {
+                    let Some(id) = relationship_attribute(&reader, &element, b"Id", rels_part)?
+                    else {
                         if tolerate_malformed {
                             continue;
                         }
@@ -394,7 +410,9 @@ impl Package {
                     {
                         return Err(invalid(rels_part, "duplicate relationship identifier"));
                     }
-                    let Some(target) = attribute(&reader, &element, b"Target", rels_part)? else {
+                    let Some(target) =
+                        relationship_attribute(&reader, &element, b"Target", rels_part)?
+                    else {
                         if tolerate_malformed {
                             continue;
                         }
@@ -403,7 +421,10 @@ impl Package {
                             "element Relationship is missing attribute Target",
                         ));
                     };
-                    let kind = required_attribute(&reader, &element, b"Type", rels_part)?;
+                    let kind = relationship_attribute(&reader, &element, b"Type", rels_part)?
+                        .ok_or_else(|| {
+                            invalid(rels_part, "element Relationship is missing attribute Type")
+                        })?;
                     // External targets are arbitrary URIs, not package-relative paths: they
                     // cannot be resolved against source_part or checked for existence in the
                     // package. Per-feature handling downstream omits whatever consumed them
@@ -448,6 +469,28 @@ impl Package {
         }
         Ok(relationships)
     }
+}
+
+/// Reads one of the OPC `Relationship` element's unqualified attributes.
+/// Default namespaces never apply to attributes, and a foreign-prefixed
+/// attribute with the same local name must not override the package metadata.
+fn relationship_attribute(
+    reader: &NsReader<&[u8]>,
+    element: &quick_xml::events::BytesStart<'_>,
+    name: &[u8],
+    part: &str,
+) -> Result<Option<String>, ConvertError> {
+    for candidate in element.attributes().with_checks(true) {
+        let candidate =
+            candidate.map_err(|error| invalid(part, &format!("invalid XML attribute: {error}")))?;
+        if candidate.key.as_ref() == name {
+            return candidate
+                .decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())
+                .map(|value| Some(value.into_owned()))
+                .map_err(|error| invalid(part, &format!("invalid XML attribute value: {error}")));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -561,23 +604,26 @@ impl ContentTypes {
         relationship: &Relationship,
         rels_part: &str,
     ) -> Result<(), ConvertError> {
-        let expected: &[&str] = if relationship.kind.ends_with("/officeDocument") {
-            &[
+        let expected: &[&str] = match relationship.recognized_kind() {
+            Some(RelationshipKind::OfficeDocument) => &[
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
                 "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml",
                 "application/vnd.ms-excel.template.macroEnabled.main+xml",
-            ]
-        } else if relationship.kind.ends_with("/worksheet") {
-            &["application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"]
-        } else if relationship.kind.ends_with("/styles") {
-            &["application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"]
-        } else if relationship.kind.ends_with("/sharedStrings") {
-            &["application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"]
-        } else if relationship.kind.ends_with("/table") {
-            &["application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"]
-        } else {
-            return Ok(());
+            ],
+            Some(RelationshipKind::Worksheet) => {
+                &["application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"]
+            }
+            Some(RelationshipKind::Styles) => {
+                &["application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"]
+            }
+            Some(RelationshipKind::SharedStrings) => {
+                &["application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"]
+            }
+            Some(RelationshipKind::Table) => {
+                &["application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"]
+            }
+            None => return Ok(()),
         };
         let actual = self.content_type(&relationship.target).ok_or_else(|| {
             invalid(
@@ -600,6 +646,52 @@ pub(super) struct Relationship {
     pub id: String,
     pub kind: String,
     pub target: String,
+}
+
+impl Relationship {
+    pub(super) fn recognized_kind(&self) -> Option<RelationshipKind> {
+        relationship_kind(&self.kind)
+    }
+}
+
+/// Relationship roles the XLSX importer follows across the OPC package.
+///
+/// OOXML defines distinct full URIs for transitional and Strict documents.
+/// Classifying the complete URI is an integrity boundary: a foreign URI that
+/// merely reuses a familiar final path segment must remain opaque.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RelationshipKind {
+    OfficeDocument,
+    Worksheet,
+    Styles,
+    SharedStrings,
+    Table,
+}
+
+fn relationship_kind(kind: &str) -> Option<RelationshipKind> {
+    match kind {
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+        | "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" => {
+            Some(RelationshipKind::OfficeDocument)
+        }
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
+        | "http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet" => {
+            Some(RelationshipKind::Worksheet)
+        }
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
+        | "http://purl.oclc.org/ooxml/officeDocument/relationships/styles" => {
+            Some(RelationshipKind::Styles)
+        }
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings"
+        | "http://purl.oclc.org/ooxml/officeDocument/relationships/sharedStrings" => {
+            Some(RelationshipKind::SharedStrings)
+        }
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table"
+        | "http://purl.oclc.org/ooxml/officeDocument/relationships/table" => {
+            Some(RelationshipKind::Table)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -636,11 +728,7 @@ fn is_consumed_part(name: &str) -> bool {
 }
 
 fn is_required_relationship_target(kind: &str) -> bool {
-    kind.ends_with("/officeDocument")
-        || kind.ends_with("/worksheet")
-        || kind.ends_with("/styles")
-        || kind.ends_with("/sharedStrings")
-        || kind.ends_with("/table")
+    relationship_kind(kind).is_some()
 }
 
 fn starts_with_utf16_bom(content: &[u8]) -> bool {
@@ -771,12 +859,15 @@ mod tests {
     #[test]
     fn discovers_a_root_level_workbook_and_its_relationship_part() {
         let content_types = "<Types><Override PartName=\"/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/></Types>";
-        let root_relationships = "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"workbook.xml\"/></Relationships>";
+        let root_relationships = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"workbook.xml\"/></Relationships>";
         let bytes = package(&[
             ("[Content_Types].xml", content_types),
             ("_rels/.rels", root_relationships),
             ("workbook.xml", "<workbook/>"),
-            ("_rels/Workbook.xml.rels", "<Relationships/>"),
+            (
+                "_rels/Workbook.xml.rels",
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>",
+            ),
         ]);
 
         let package = Package::open(&bytes, ConversionLimits::default()).unwrap();
@@ -796,9 +887,176 @@ mod tests {
     }
 
     #[test]
+    fn relationship_kind_classifier_accepts_only_exact_transitional_and_strict_uris() {
+        for (suffix, expected) in [
+            ("officeDocument", RelationshipKind::OfficeDocument),
+            ("worksheet", RelationshipKind::Worksheet),
+            ("styles", RelationshipKind::Styles),
+            ("sharedStrings", RelationshipKind::SharedStrings),
+            ("table", RelationshipKind::Table),
+        ] {
+            for base in [
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/",
+                "http://purl.oclc.org/ooxml/officeDocument/relationships/",
+            ] {
+                assert_eq!(
+                    relationship_kind(&format!("{base}{suffix}")),
+                    Some(expected)
+                );
+            }
+            assert_eq!(
+                relationship_kind(&format!("https://invalid.example/{suffix}")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn root_office_document_selection_requires_an_exact_relationship_uri() {
+        const TRANSITIONAL: &str =
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+        const STRICT: &str =
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument";
+
+        for recognized in [TRANSITIONAL, STRICT] {
+            let relationships = ROOT_RELS.replace(TRANSITIONAL, recognized);
+            let bytes = package(&[
+                ("[Content_Types].xml", CONTENT_TYPES),
+                ("_rels/.rels", &relationships),
+                ("xl/workbook.xml", "<workbook/>"),
+            ]);
+            assert_eq!(
+                Package::open(&bytes, ConversionLimits::default())
+                    .unwrap()
+                    .workbook_part(),
+                "xl/workbook.xml"
+            );
+        }
+
+        let spoofed = ROOT_RELS.replace(TRANSITIONAL, "https://invalid.example/officeDocument");
+        let bytes = package(&[
+            ("[Content_Types].xml", CONTENT_TYPES),
+            ("_rels/.rels", &spoofed),
+            ("xl/workbook.xml", "<workbook/>"),
+        ]);
+        let error = Package::open(&bytes, ConversionLimits::default()).unwrap_err();
+        assert_eq!(error.code, ConvertErrorCode::InvalidPackage);
+        assert!(
+            error
+                .message
+                .contains("officeDocument relationship is missing")
+        );
+    }
+
+    #[test]
+    fn foreign_namespaces_cannot_smuggle_recognized_relationship_metadata() {
+        const OFFICE_DOCUMENT: &str =
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+        let cases = [
+            format!(
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\" xmlns:evil=\"https://invalid.example/xml\"><evil:Relationship Id=\"rId1\" Type=\"{OFFICE_DOCUMENT}\" Target=\"xl/workbook.xml\"/></Relationships>"
+            ),
+            format!(
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\" xmlns:evil=\"https://invalid.example/xml\"><Relationship Id=\"rId1\" evil:Type=\"{OFFICE_DOCUMENT}\" Type=\"https://invalid.example/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+            ),
+            format!(
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\" xmlns:evil=\"https://invalid.example/xml\"><Relationship evil:Id=\"rId1\" Type=\"{OFFICE_DOCUMENT}\" Target=\"xl/workbook.xml\"/></Relationships>"
+            ),
+            format!(
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\" xmlns:evil=\"https://invalid.example/xml\"><Relationship Id=\"rId1\" Type=\"{OFFICE_DOCUMENT}\" evil:Target=\"xl/workbook.xml\"/></Relationships>"
+            ),
+        ];
+
+        for relationships in cases {
+            let bytes = package(&[
+                ("[Content_Types].xml", CONTENT_TYPES),
+                ("_rels/.rels", &relationships),
+                ("xl/workbook.xml", "<workbook/>"),
+            ]);
+            let error = Package::open(&bytes, ConversionLimits::default()).unwrap_err();
+            assert_eq!(
+                error.code,
+                ConvertErrorCode::InvalidPackage,
+                "{relationships}"
+            );
+        }
+    }
+
+    #[test]
+    fn required_target_detection_requires_an_exact_relationship_uri() {
+        const CONTENT_TYPES_WITH_WORKSHEET: &str = "<Types><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/missing.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>";
+        let relationship = |kind: &str| {
+            format!(
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{kind}\" Target=\"worksheets/missing.xml\"/></Relationships>"
+            )
+        };
+
+        let spoofed = relationship("https://invalid.example/worksheet");
+        let bytes = package(&[
+            ("[Content_Types].xml", CONTENT_TYPES_WITH_WORKSHEET),
+            ("_rels/.rels", ROOT_RELS),
+            ("xl/workbook.xml", "<workbook/>"),
+            ("xl/_rels/workbook.xml.rels", &spoofed),
+        ]);
+        Package::open(&bytes, ConversionLimits::default()).unwrap();
+
+        for recognized in [
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet",
+        ] {
+            let relationships = relationship(recognized);
+            let bytes = package(&[
+                ("[Content_Types].xml", CONTENT_TYPES_WITH_WORKSHEET),
+                ("_rels/.rels", ROOT_RELS),
+                ("xl/workbook.xml", "<workbook/>"),
+                ("xl/_rels/workbook.xml.rels", &relationships),
+            ]);
+            let error = Package::open(&bytes, ConversionLimits::default()).unwrap_err();
+            assert_eq!(error.code, ConvertErrorCode::InvalidPackage);
+            assert!(error.message.contains("target part is missing"));
+        }
+    }
+
+    #[test]
+    fn content_type_validation_requires_an_exact_relationship_uri() {
+        const CONTENT_TYPES_WITH_FOREIGN_STYLES: &str = "<Types><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/xml\"/></Types>";
+        let relationship = |kind: &str| {
+            format!(
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rStyles\" Type=\"{kind}\" Target=\"styles.xml\"/></Relationships>"
+            )
+        };
+        let spoofed = relationship("https://invalid.example/styles");
+        let bytes = package(&[
+            ("[Content_Types].xml", CONTENT_TYPES_WITH_FOREIGN_STYLES),
+            ("_rels/.rels", ROOT_RELS),
+            ("xl/workbook.xml", "<workbook/>"),
+            ("xl/_rels/workbook.xml.rels", &spoofed),
+            ("xl/styles.xml", "<styleSheet/>"),
+        ]);
+        Package::open(&bytes, ConversionLimits::default()).unwrap();
+
+        for recognized in [
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/styles",
+        ] {
+            let relationships = relationship(recognized);
+            let bytes = package(&[
+                ("[Content_Types].xml", CONTENT_TYPES_WITH_FOREIGN_STYLES),
+                ("_rels/.rels", ROOT_RELS),
+                ("xl/workbook.xml", "<workbook/>"),
+                ("xl/_rels/workbook.xml.rels", &relationships),
+                ("xl/styles.xml", "<styleSheet/>"),
+            ]);
+            let error = Package::open(&bytes, ConversionLimits::default()).unwrap_err();
+            assert_eq!(error.code, ConvertErrorCode::InvalidPackage);
+            assert!(error.message.contains("content type does not match"));
+        }
+    }
+
+    #[test]
     fn missing_consumed_kind_target_on_an_unconsumed_part_remains_tolerated() {
         let content_types = "<Types><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/custom/missing.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>";
-        let custom_relationships = "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"missing.xml\"/></Relationships>";
+        let custom_relationships = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"missing.xml\"/></Relationships>";
         let bytes = package(&[
             ("[Content_Types].xml", content_types),
             ("_rels/.rels", ROOT_RELS),
@@ -837,7 +1095,7 @@ mod tests {
 
     #[test]
     fn rejects_external_officedocument_relationship() {
-        let external = "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"https://example.com/workbook.xml\" TargetMode=\"External\"/></Relationships>";
+        let external = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"https://example.com/workbook.xml\" TargetMode=\"External\"/></Relationships>";
         let bytes = package(&[
             ("[Content_Types].xml", CONTENT_TYPES),
             ("_rels/.rels", external),
@@ -851,7 +1109,7 @@ mod tests {
     fn accepts_external_relationships_outside_the_officedocument_kind() {
         // An ordinary external hyperlink shouldn't take down the whole package -- it's up to
         // per-feature handling downstream to decide whether it can represent it.
-        let with_hyperlink = "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.com/\" TargetMode=\"External\"/></Relationships>";
+        let with_hyperlink = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.com/\" TargetMode=\"External\"/></Relationships>";
         let bytes = package(&[
             ("[Content_Types].xml", CONTENT_TYPES),
             ("_rels/.rels", with_hyperlink),
@@ -956,7 +1214,7 @@ mod tests {
 
     #[test]
     fn relationship_budget_is_package_global() {
-        let workbook_rels = "<Relationships><Relationship Id=\"rMetadata\" Type=\"http://example.test/metadata\" Target=\"metadata.xml\"/></Relationships>";
+        let workbook_rels = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rMetadata\" Type=\"http://example.test/metadata\" Target=\"metadata.xml\"/></Relationships>";
         let bytes = package(&[
             ("[Content_Types].xml", CONTENT_TYPES),
             ("_rels/.rels", ROOT_RELS),
