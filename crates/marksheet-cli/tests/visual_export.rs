@@ -1,0 +1,177 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_TEMP_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn bare_csv_exports_losslessly_to_both_visual_forms_without_selectors() {
+    let temporary = TempDirectory::new("implicit-visual-export");
+    let source = temporary.path().join("people.csv");
+    fs::write(&source, "Name,Note\nAda,A | B\n").unwrap();
+
+    let aligned = temporary.path().join("people.aligned.ms");
+    let aligned_result = convert(&source, "aligned-grid", &aligned, &["--strict"]);
+    assert!(
+        aligned_result.status.success(),
+        "stdout: {}; stderr: {}",
+        text(&aligned_result.stdout),
+        text(&aligned_result.stderr)
+    );
+    let aligned_report = report(&aligned_result);
+    assert_eq!(aligned_report["fidelity"], "lossless");
+    assert_eq!(aligned_report["destination"]["version"], "aligned-grid@0.1");
+    assert_eq!(
+        fs::read_to_string(&aligned).unwrap(),
+        "Name │ Note\nAda │ A | B\n"
+    );
+
+    let markdown = temporary.path().join("people.markdown.ms");
+    let markdown_result = convert(&source, "markdown-table", &markdown, &["--strict"]);
+    assert!(
+        markdown_result.status.success(),
+        "stdout: {}; stderr: {}",
+        text(&markdown_result.stdout),
+        text(&markdown_result.stderr)
+    );
+    let markdown_report = report(&markdown_result);
+    assert_eq!(markdown_report["fidelity"], "lossless");
+    assert_eq!(
+        markdown_report["destination"]["version"],
+        "markdown-table@0.1"
+    );
+    assert_eq!(
+        fs::read_to_string(&markdown).unwrap(),
+        "|Name|Note|\n|---|---|\n|Ada|A \\| B|\n"
+    );
+}
+
+#[test]
+fn visual_exports_use_collision_free_ms_defaults() {
+    let temporary = TempDirectory::new("visual-defaults");
+    let source = temporary.path().join("grid.ms");
+    let original = "A │ B\n1 │ 2\n";
+    fs::write(&source, original).unwrap();
+
+    let aligned = marksheet()
+        .args(["convert", "--to", "aligned-grid"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(aligned.status.success(), "{}", text(&aligned.stderr));
+    assert!(temporary.path().join("grid.aligned.ms").exists());
+
+    let markdown = marksheet()
+        .args(["convert", "--to", "markdown-table"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(markdown.status.success(), "{}", text(&markdown.stderr));
+    assert!(temporary.path().join("grid.markdown.ms").exists());
+    assert_eq!(fs::read_to_string(source).unwrap(), original);
+}
+
+#[test]
+fn extended_visual_export_requires_selection_and_strict_refuses_omissions() {
+    let temporary = TempDirectory::new("visual-selection");
+    let source = temporary.path().join("book.ms");
+    fs::write(
+        &source,
+        "#!marksheet 0.1\n@sheet data \"Data\"\n@block B2 csv\nA,B\n1,2\n@end\n",
+    )
+    .unwrap();
+    let missing_output = temporary.path().join("missing.ms");
+    let missing = convert(&source, "aligned-grid", &missing_output, &[]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(report(&missing)["diagnostics"][0]["code"], "MS4106");
+    assert!(!missing_output.exists());
+
+    let strict_output = temporary.path().join("strict.ms");
+    let strict = convert(
+        &source,
+        "markdown-table",
+        &strict_output,
+        &["--sheet", "data", "--range", "B2:C3", "--strict"],
+    );
+    assert_eq!(strict.status.code(), Some(1));
+    assert_eq!(report(&strict)["fidelity"], "lossy");
+    assert!(!strict_output.exists());
+
+    let selected_output = temporary.path().join("selected.md");
+    let selected = convert(
+        &source,
+        "markdown-table",
+        &selected_output,
+        &["--sheet", "data", "--range", "B2:C3"],
+    );
+    assert!(selected.status.success(), "{}", text(&selected.stderr));
+    assert_eq!(
+        fs::read_to_string(selected_output).unwrap(),
+        "|A|B|\n|---|---|\n|1|2|\n"
+    );
+}
+
+#[test]
+fn visual_export_rejects_one_column_without_artifact() {
+    let temporary = TempDirectory::new("visual-one-column");
+    let source = temporary.path().join("one.csv");
+    fs::write(&source, "A\n1\n").unwrap();
+    for target in ["aligned-grid", "markdown-table"] {
+        let output = temporary.path().join(format!("{target}.ms"));
+        let result = convert(&source, target, &output, &[]);
+        assert_eq!(result.status.code(), Some(1));
+        assert_eq!(report(&result)["diagnostics"][0]["code"], "MS4105");
+        assert!(!output.exists());
+    }
+}
+
+fn convert(source: &Path, target: &str, output: &Path, options: &[&str]) -> std::process::Output {
+    marksheet()
+        .args(["convert", "--to", target, "--output"])
+        .arg(output)
+        .args(options)
+        .arg(source)
+        .output()
+        .expect("CLI executes")
+}
+
+fn marksheet() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_marksheet"))
+}
+
+fn report(output: &std::process::Output) -> serde_json::Value {
+    serde_json::from_slice(&output.stdout).expect("conversion report JSON")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+struct TempDirectory {
+    path: PathBuf,
+}
+
+impl TempDirectory {
+    fn new(name: &str) -> Self {
+        let sequence = NEXT_TEMP_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "marksheet-cli-{name}-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).expect("create temporary directory");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}

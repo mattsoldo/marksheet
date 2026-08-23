@@ -110,7 +110,7 @@ enum Command {
         /// Candidate Marksheet workbook.
         new: PathBuf,
     },
-    /// Convert between Marksheet, XLSX, and explicitly selected CSV.
+    /// Convert between Marksheet, visual tables, XLSX, and selected CSV.
     ///
     /// The destination artifact is written atomically. A
     /// `marksheet-conversion@1` report is emitted as JSON on standard output.
@@ -121,16 +121,16 @@ enum Command {
         /// Destination artifact (defaults to a sibling with the target extension).
         #[arg(long)]
         output: Option<PathBuf>,
-        /// Source sheet for CSV export, or target sheet identifier for CSV import.
+        /// Source sheet for tabular export, or target sheet identifier for CSV import.
         #[arg(long)]
         sheet: Option<marksheet_model::SheetId>,
         /// Target sheet label for CSV import.
         #[arg(long)]
         label: Option<String>,
-        /// Explicit source or target rectangle for CSV conversion.
+        /// Explicit source or target rectangle for tabular conversion.
         #[arg(long)]
         range: Option<marksheet_model::Range>,
-        /// Source table for CSV export, or target table identifier for CSV import.
+        /// Source table for tabular export, or target table identifier for CSV import.
         #[arg(long)]
         table: Option<marksheet_model::TableId>,
         /// Target table anchor for CSV import.
@@ -176,6 +176,8 @@ enum ConversionTarget {
     Marksheet,
     Xlsx,
     Csv,
+    AlignedGrid,
+    MarkdownTable,
 }
 
 fn main() -> ExitCode {
