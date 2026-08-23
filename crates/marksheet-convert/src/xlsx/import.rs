@@ -6367,11 +6367,13 @@ fn update_font_component(
             );
         }
         b"sz" => {
-            font.font_size = Some(
-                required_attribute(reader, element, b"val", part)?
-                    .parse::<f64>()
-                    .map_err(|_| invalid(part, "font size is invalid"))?,
-            );
+            let size = required_attribute(reader, element, b"val", part)?
+                .parse::<f64>()
+                .map_err(|_| invalid(part, "font size is invalid"))?;
+            if !size.is_finite() || size <= 0.0 {
+                return Err(invalid(part, "font size must be finite and positive"));
+            }
+            font.font_size = Some(size);
         }
         b"color" => {
             if let Some(rgb) = attribute(reader, element, b"rgb", part)? {
@@ -11467,6 +11469,64 @@ mod tests {
 
         let bad_base = "<styleSheet><fonts count=\"1\"><font/></fonts><fills count=\"1\"><fill/></fills><cellStyleXfs count=\"1\"><xf/></cellStyleXfs><cellXfs count=\"1\"><xf fontId=\"0\" fillId=\"0\" xfId=\"1\"/></cellXfs></styleSheet>";
         assert!(parse_styles(bad_base.as_bytes(), "xl/styles.xml", limits).is_err());
+    }
+
+    #[test]
+    fn font_size_component_requires_positive_finite_values() {
+        for value in ["0", "-1", "NaN", "inf", "-inf", "Infinity"] {
+            let xml = format!("<sz val=\"{value}\"/>");
+            let mut reader = Reader::from_reader(xml.as_bytes());
+            let Event::Empty(element) = reader.read_event().unwrap() else {
+                panic!("font size fixture is not an empty element");
+            };
+            let mut font = StyleProperties::default();
+            let error =
+                update_font_component(&reader, &element, "xl/styles.xml", &mut font).unwrap_err();
+            assert_eq!(error.code, ConvertErrorCode::InvalidPackage, "{value}");
+            assert_eq!(error.message, "font size must be finite and positive");
+        }
+
+        let xml = "<sz val=\"11.5\"/>";
+        let mut reader = Reader::from_reader(xml.as_bytes());
+        let Event::Empty(element) = reader.read_event().unwrap() else {
+            panic!("font size fixture is not an empty element");
+        };
+        let mut font = StyleProperties::default();
+        update_font_component(&reader, &element, "xl/styles.xml", &mut font).unwrap();
+        assert_eq!(font.font_size, Some(11.5));
+    }
+
+    #[test]
+    fn style_parser_rejects_non_positive_or_non_finite_font_sizes() {
+        for value in ["0", "-1", "NaN", "inf", "-inf", "Infinity"] {
+            let styles = format!(
+                "<styleSheet><fonts count=\"1\"><font><sz val=\"{value}\"/></font></fonts><fills count=\"1\"><fill/></fills><cellStyleXfs count=\"1\"><xf/></cellStyleXfs><cellXfs count=\"1\"><xf fontId=\"0\" fillId=\"0\" xfId=\"0\"/></cellXfs></styleSheet>"
+            );
+            let error = parse_styles(
+                styles.as_bytes(),
+                "xl/styles.xml",
+                ConversionLimits::default(),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, ConvertErrorCode::InvalidPackage, "{value}");
+        }
+    }
+
+    #[test]
+    fn xlsx_import_rejects_invalid_font_sizes() {
+        let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
+        let canonical = package_text(&exported.value, "xl/styles.xml");
+        for value in ["0", "-1", "NaN", "inf", "-inf", "Infinity"] {
+            let styles = canonical.replacen(
+                "<font></font>",
+                &format!("<font><sz val=\"{value}\"/></font>"),
+                1,
+            );
+            assert_ne!(styles, canonical, "font fixture was not applied: {value}");
+            let bytes = rewrite_package(&exported.value, &[("xl/styles.xml", &styles)], &[]);
+            let error = import_xlsx(&bytes, ConversionLimits::default()).unwrap_err();
+            assert_eq!(error.code, ConvertErrorCode::InvalidPackage, "{value}");
+        }
     }
 
     #[test]
