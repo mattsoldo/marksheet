@@ -769,6 +769,21 @@ that cell, that independent approximation remains alongside the AST-translation
 outcome rather than being retracted with a superseded exact translation.
 A zero count with `totalsRowShown="0"` is report-neutral.
 
+Formula parsing precedes final table materialization, so the XLSX reader makes
+a second, late current-row-context pass after table and name identifiers are
+final. It retains a `[@Header]` node only for a retained table data-row formula
+or a table-column fill, with a matching optional table qualifier and exact
+header; all other placements (ordinary blocks, table headers, wrong tables, and
+missing headers) replace only that node with `#REF!`. The XLSX importer emits
+only table-column calculated fills today. If it ever emits a coordinate fill,
+it must first derive an owning retained table-data context rather than applying
+this importer-specific rule globally. This keeps `IFERROR` and lazy branches
+live while preventing a workbook that parses but immediately fails Marksheet
+current-row validation. A changed calculated column also retracts its
+now-superseded exact body-cell formula outcomes while preserving independent
+array/shared/data-table loss evidence, and reports the replacement at the
+table-column source location.
+
 An empty table `autoFilter` may name either the source range including totals
 or the reduced header-and-data range: both shapes occur in conforming and
 widely generated packages, and neither carries retained filter semantics.

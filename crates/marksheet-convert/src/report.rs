@@ -370,6 +370,26 @@ impl ConversionReport {
         });
         self.recompute_fidelity();
     }
+    /// Withdraws only exact outcomes for a feature and location set.
+    ///
+    /// Exact events cannot have emitted a lossy diagnostic and cannot affect
+    /// fidelity, so this narrow operation leaves independent approximations in
+    /// place without the clone/re-add work required by [`Self::retract`]. It is
+    /// useful when a later import phase supersedes a first-pass exact claim but
+    /// must retain a formula storage-mode loss recorded at the same cell.
+    pub(crate) fn retract_exact(
+        &mut self,
+        feature: ConversionFeature,
+        covers: impl Fn(&ConversionLocation) -> bool,
+    ) {
+        let feature = String::from(feature);
+        self.outcomes.retain(|event| {
+            event.feature != feature
+                || event.outcome != FeatureOutcome::Exact
+                || event.locations.is_empty()
+                || !event.locations.iter().all(&covers)
+        });
+    }
     /// Rederives fidelity from the surviving outcomes. Fidelity is evidence,
     /// never independent state, so retracting the only lossy outcome has to
     /// restore `Lossless` rather than leave the report claiming a loss it can
@@ -1063,6 +1083,42 @@ mod tests {
             "{:?}",
             report.outcomes()
         );
+    }
+
+    #[test]
+    fn exact_retraction_keeps_formula_mode_loss_at_the_same_cell() {
+        let sheet = SheetId::parse("summary").unwrap();
+        let target = ConversionLocation::cell(sheet.clone(), Coordinate::parse("A3").unwrap());
+        let neighbor = ConversionLocation::cell(sheet, Coordinate::parse("A4").unwrap());
+        let mut report =
+            ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
+        report.exact_event(
+            ConversionEvent::new(ConversionFeature::Formula, "initial translation")
+                .at(target.clone()),
+        );
+        report.approximate(
+            ConversionEvent::new(ConversionFeature::Formula, "array mode flattened")
+                .at(target.clone())
+                .formula(FormulaDisposition::Replaced),
+        );
+        report.exact_event(
+            ConversionEvent::new(ConversionFeature::Formula, "neighbor translation")
+                .at(neighbor.clone()),
+        );
+
+        report.retract_exact(ConversionFeature::Formula, |location| *location == target);
+
+        assert_eq!(report.fidelity(), Fidelity::Lossy);
+        assert_eq!(report.diagnostics().len(), 1);
+        assert_eq!(
+            report.diagnostics()[0].locations.as_slice(),
+            std::slice::from_ref(&target)
+        );
+        assert_eq!(report.outcomes().len(), 2, "{:?}", report.outcomes());
+        assert_eq!(report.outcomes()[0].outcome, FeatureOutcome::Approximated);
+        assert_eq!(report.outcomes()[0].locations, [target]);
+        assert_eq!(report.outcomes()[1].outcome, FeatureOutcome::Exact);
+        assert_eq!(report.outcomes()[1].locations, [neighbor]);
     }
 
     #[test]

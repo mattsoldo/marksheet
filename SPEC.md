@@ -1730,6 +1730,22 @@ reference. The surrounding expression MUST remain live so error handling and
 unreached branches retain their Excel semantics. This translation MUST NOT
 erase independent loss evidence for a shared, array, or data-table formula
 mode flattened during the same cell's import.
+
+More generally, parsing a portable XLSX formula body does not by itself make a
+current-row selector valid in the destination workbook. After retained table
+topology and final identifiers are known, an importer MUST retain a
+`[@Header]` or `table[@Header]` selector only in a retained table data-row
+formula or a calculated-column fill for that same table, and only when `Header`
+is an exact retained header. The XLSX importer materializes calculated columns
+only as table-column fills; if that mapping ever gains coordinate fills, it
+MUST derive their owning table-data context before retaining a current-row
+selector. A selector in a block, table header, wrong table, or missing header
+MUST have only that AST node translated to typed `#REF!`; its surrounding
+portable expression remains live and an XLSX cache remains nonauthoritative.
+The report MUST mark this as a lossy `portable_formulas` translation, retract
+any superseded exact formula claim, and preserve independent formula-mode loss
+evidence.
+
 An explicit `totalsRowShown=false` with a zero count is inert and MUST NOT by
 itself make conversion lossy.
 
