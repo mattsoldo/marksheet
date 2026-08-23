@@ -2,8 +2,9 @@
 
 `marksheet-convert` provides deterministic, bounded conversions between the
 semantic `marksheet-model::Workbook` IR, RFC 4180 CSV, and the supported core
-of OOXML `.xlsx`. The library accepts and returns byte buffers; applications
-remain responsible for file selection and atomic writes.
+of OOXML `.xlsx`, plus canonical aligned-grid and Markdown-table Marksheet
+source. The library accepts and returns byte buffers; applications remain
+responsible for file selection and atomic writes.
 
 ## Public API
 
@@ -11,10 +12,20 @@ remain responsible for file selection and atomic writes.
 - `import_xlsx(&[u8], ConversionLimits) -> ConversionResult<Workbook>`
 - `export_csv(&Workbook, &CsvExportSelection, ConversionLimits) -> ConversionResult<Vec<u8>>`
 - `import_csv(&[u8], &CsvImportSelection, ConversionLimits) -> ConversionResult<Workbook>`
+- `export_aligned_grid(&Workbook, &GridExportSelection, ConversionLimits) -> ConversionResult<Vec<u8>>`
+- `export_markdown_table(&Workbook, &GridExportSelection, ConversionLimits) -> ConversionResult<Vec<u8>>`
 
 CSV requests require an explicit range or table for export and an explicit
 target sheet ID, label, and anchor for import. The API cannot silently infer a
 used range or destination sheet.
+
+Visual exports also require a finite range or table and at least two columns.
+They relocate the selected upper-left cell to A1, materialize finite fills,
+enforce formula and output limits, and report omitted workbook structure.
+Aligned-grid output uses JSON whole-cell transport where needed. Markdown-table
+output uses compact borders and refuses line breaks, carriage returns,
+significant edge spaces/tabs, or a header that would collide with aligned-grid
+source detection.
 
 Every successful result includes a `marksheet-conversion@1` report. Fidelity is
 derived from its ordered feature outcomes: any approximation or omission is

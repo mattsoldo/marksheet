@@ -151,6 +151,7 @@ Early evidence should measure reduced friction rather than raw download counts:
 - existing CSV files validate without conversion;
 - users can understand aligned grids in an unenhanced text viewer;
 - Markdown table copy/paste preserves workbook meaning;
+- bare CSV and implicit grids convert directly to either visual source form;
 - ordinary edits do not unexpectedly promote or reformat a document;
 - editor diagnostics match CLI diagnostics byte-for-byte;
 - independent implementations pass the same source-form and delimiter vectors;

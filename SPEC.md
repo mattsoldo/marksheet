@@ -1630,6 +1630,32 @@ when fidelity is `unsupported`. Reports are ordered by source location, then
 feature ID, then outcome, so equal inputs and options produce byte-equivalent
 JSON reports.
 
+The format descriptors for the two implicit visual destinations are
+`{"format":"marksheet","version":"aligned-grid@0.1"}` and
+`{"format":"marksheet","version":"markdown-table@0.1"}`. A converter from
+semantic Marksheet IR to either destination MUST select one finite rectangle:
+exactly one named table, or one sheet plus an explicit range. A CLI MAY infer
+the complete implicit A1 block when the admitted source is bare CSV,
+aligned-grid, or Markdown-table; it MUST NOT infer a used range from an
+extended workbook.
+
+Both visual targets require at least two columns so their content signatures
+remain unambiguous. The selected upper-left cell becomes A1, absent cells
+inside the rectangle become authored blanks, and fill-derived cells become
+individual formulas. A report MUST disclose selection relocation, fill
+materialization, holes, source content outside the selection, and omitted
+workbook structure or presentation. It MAY report the latter as one grouped
+`workbook_features_outside_selection` outcome. Fidelity is lossless only when
+the source semantic model is already equivalent to the destination's implicit
+single `sheet1` / `"Sheet 1"` A1 block.
+
+Aligned-grid export uses the canonical transport rules in section 5.2.
+Markdown-table export uses compact borders and an unaligned `---` delimiter
+row. It MUST refuse a value with a physical LF or CR, significant edge ASCII
+space or tab, or a header spelling that would expose a whitespace-qualified
+U+2502 and select aligned-grid instead. Every generated visual artifact MUST
+be admitted again as its requested source form before it is written.
+
 The initial XLSX profile supports workbook sheet order and labels, scalar
 cells, portable-profile formulas that map exactly, rectangular tables and
 headers, named ranges, Draft 0.1 core styles, and row/column geometry. It
@@ -1653,7 +1679,8 @@ request without one explicit table or sheet-range selection. `MS4104` reports
 a CSV import request without an explicit Marksheet target sheet identifier and
 label. `MS4105` reports another rejected conversion source or unsupported
 required conversion capability, including a malformed package or invalid
-semantic workbook. These codes are stable at the
+semantic workbook. `MS4106` reports a missing, ambiguous, or malformed
+selection for a visual tabular export. These codes are stable at the
 `marksheet-conversion@1` boundary.
 
 Bare CSV has the faithful workbook default defined in section 5.1 and is opened

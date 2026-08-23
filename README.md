@@ -140,9 +140,9 @@ the following interoperable layers:
   worker and displays an exact synchronized source view alongside a bounded
   grid.
 - `marksheet-convert`, a bounded semantic-IR converter for deterministic XLSX
-  import/export and explicitly selected CSV ranges or tables. Every conversion
-  returns a versioned report that distinguishes exact, approximated, omitted,
-  and unsupported features.
+  import/export, selected CSV ranges or tables, and canonical aligned-grid or
+  Markdown-table output. Every conversion returns a versioned report that
+  distinguishes exact, approximated, omitted, and unsupported features.
 - `marksheet-extensions`, a trusted static registry with exact `id@major`
   matching and the declarative `assertions@1` demonstration extension.
 - `conformance/python`, a standard-library-only independent parser and checked
@@ -186,6 +186,8 @@ cargo run -p marksheet-cli -- convert examples/budget.ms \
   --to xlsx --output budget.xlsx
 cargo run -p marksheet-cli -- convert examples/budget.ms \
   --to csv --sheet summary --range A1:B4 --output summary.csv
+cargo run -p marksheet-cli -- convert examples/budget.ms \
+  --to aligned-grid --sheet summary --range A1:B4 --output summary.ms
 ```
 
 The canonical coding-agent guidance is
@@ -235,7 +237,8 @@ spelling. Human output is concise; `--format json` emits the versioned
 `marksheet-diff@1` envelope. Equivalent workbooks exit `0`, semantic
 differences exit `1`, and operational failures exit `2`.
 
-`marksheet convert <source> --to <marksheet|xlsx|csv>` writes its destination
+`marksheet convert <source> --to
+<marksheet|xlsx|csv|aligned-grid|markdown-table>` writes its destination
 atomically and emits a `marksheet-conversion@1` JSON report on standard output.
 XLSX conversion records unsupported Office features instead of silently
 discarding them. CSV export from an extended workbook requires exactly one
@@ -243,8 +246,12 @@ discarding them. CSV export from an extended workbook requires exactly one
 parsing, not import. Selector-free conversion of bare CSV `--to marksheet`
 promotes its payload exactly into the extended profile. Supplying a complete
 sheet/label plus range or table/anchor instead invokes the separate explicit
-CSV import-and-reshape operation. An unsupported conversion does not write a
-partial artifact.
+CSV import-and-reshape operation. Bare CSV, aligned-grid, and Markdown-table
+sources can convert to either visual form without a selector; their complete
+implicit A1 block is used. Extended sources must select a table or sheet-range.
+Both visual targets conventionally write `.ms`, with collision-free
+`.aligned.ms` or `.markdown.ms` defaults for an `.ms` input. An unsupported
+conversion does not write a partial artifact.
 
 The `marksheet-edit` crate exposes typed transactions for authored-cell edits,
 table-row appends, sheet and name renames, complete block movement, and focused
