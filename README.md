@@ -109,6 +109,9 @@ extension, select the source form.
   strategy.
 - [Build prompt](BUILD_PROMPT.md) — a master prompt for a coding agent to build
   the reference implementation in tested vertical slices.
+- [Editor integrations](integrations/editors/README.md) — the shared LSP,
+  validation, preview, and opt-in association policy for VS Code, Zed, and
+  Neovim.
 - [Example workbook](examples/budget.ms) — a small workbook exercising the
   draft core.
 - [Attribution](ATTRIBUTION.md) — how the license handles copies, forks, and
@@ -210,6 +213,13 @@ cargo build --release -p marksheet-cli
 and references. `marksheet fmt --check <workbook.ms>` verifies canonical
 formatting; `marksheet fmt <workbook.ms>` explicitly rewrites a valid workbook.
 `marksheet check --format json` emits machine-readable diagnostics.
+
+`marksheet lsp` is a stdio JSON-RPC language server for editor integrations. It
+uses full-document synchronization and publishes the same diagnostics as
+`check`; it does not yet provide hover, completion, navigation, formatting, or
+code actions. The transport bounds each JSON message at 16 MiB and the complete
+header section at 8 KiB. Editors normally launch it for you rather than run it
+manually.
 
 The same commands accept bare CSV under any filename. Bare CSV targets use the
 implicit sheet identifier `sheet1`, and formatting keeps the document bare.

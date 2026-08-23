@@ -452,6 +452,7 @@ Initial commands:
 
 ```text
 marksheet check workbook.ms
+marksheet lsp
 marksheet fmt --check workbook.ms
 marksheet fmt workbook.ms
 marksheet inspect workbook.ms
@@ -477,6 +478,35 @@ marksheet convert workbook.xlsx --to marksheet
 
 Diagnostics should support human text, JSON, and the standard language-server
 diagnostic shape.
+
+`marksheet lsp` is the editor-facing JSON-RPC process. It reads and writes
+LSP-framed messages on standard input/output; editors launch it as a child
+process rather than connecting to a network port. The server uses the same
+in-memory `diagnostics_for_source` gateway as `marksheet check`, so it does not
+have a second parser or a different formula-validation path.
+
+The initial transport deliberately implements a small, predictable subset:
+
+- `initialize` returns `textDocumentSync: 1`, meaning full-document
+  synchronization. `didOpen` and every `didChange` replace the complete source
+  text; range-based incremental changes are not advertised or interpreted.
+- `didOpen` and `didChange` publish parser, structure, extension, formula, and
+  reference diagnostics. `didClose` clears diagnostics for that URI.
+- `shutdown` must be acknowledged before `exit`; an exit without shutdown is a
+  failed server session. `initialized` and `$/cancelRequest` are accepted as
+  notifications. Unsupported requests receive a JSON-RPC method-not-supported
+  error.
+- Diagnostic source spans are UTF-8 byte spans internally and are translated
+  to LSP's UTF-16 line/character positions at the transport boundary.
+- A JSON message is limited to 16 MiB and the complete header section to 8 KiB.
+  Malformed JSON is reported as a JSON-RPC parse error and does not terminate a
+  valid session; malformed framing or I/O terminates the process with an error.
+
+Hover, completion, definition/references, formatting, code actions, semantic
+tokens, workspace-wide indexing, and incremental synchronization are not part
+of this initial server. Editors should expose the normal CLI commands for
+explicit validation and preview until those capabilities have a stable shared
+protocol.
 
 ### 10.1 Coding-harness integration kit
 
@@ -588,6 +618,31 @@ materialize required dependencies independently of the viewport.
 Parsing, canonical formatting, large conversions, and recalculation should run
 outside the UI thread. Browser builds should place the Wasm core in a worker and
 communicate through versioned messages with cancellation support.
+
+### 11.3 Editor integrations
+
+The development integrations under `integrations/editors` keep editor UX thin
+and delegate all workbook semantics to the CLI:
+
+- The VS Code extension runs `check --format json` against a private snapshot
+  of the current Marksheet-mode buffer, including unsaved edits. CSV and
+  Markdown are validated only by an explicit command unless the user selects
+  Marksheet mode. Its preview runs `inspect` and `calc` for the first sheet and
+  displays a read-only, bounded webview.
+- The Zed extension starts `marksheet lsp` for live diagnostics. Its tasks run
+  the same `check` command and a fixed `calc` preview of the implicit
+  `sheet1!A1:L30` range, rendered in a terminal because the current Zed
+  extension API does not provide a custom workbook surface.
+- The Neovim plugin starts `marksheet lsp` for a `marksheet` filetype and uses
+  temporary snapshots with `inspect` and `calc` for its `:MarksheetPreview`
+  scratch split.
+
+`.ms` is the only extension claimed automatically. CSV and Markdown have
+broad existing meanings, so each integration requires an explicit Marksheet
+mode/filetype for `.csv` or `.md`; source-form detection still comes from the
+bytes. These previews are read-only views over bounded first-sheet selections,
+not source editors or a replacement for the browser viewer. The packages are
+development/release sources, not yet marketplace or registry publications.
 
 ## 12. Plugin host
 

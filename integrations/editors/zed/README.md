@@ -24,6 +24,13 @@ The language supplies two tasks:
 - **Marksheet: Preview implicit grid** renders calculated `sheet1!A1:L30` in
   the terminal for CSV, aligned-grid, and Markdown-table workbooks.
 
+The LSP currently provides diagnostics only. It uses full-document changes and
+the standard `initialize`/`shutdown`/`exit` lifecycle; hover, completion,
+navigation, formatting, code actions, and incremental synchronization are not
+implemented. The preview task is read-only and only targets the implicit
+`sheet1` form, so use the browser viewer for richer multi-sheet workbook
+inspection.
+
 Zed extensions currently expose languages, language servers, tasks, themes,
 debuggers, and related facilities, but not a custom editor/webview surface.
 Consequently the first Zed preview is terminal-based; the browser viewer

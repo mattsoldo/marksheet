@@ -80,15 +80,32 @@ The reference CLI and libraries are the authority. Every integration should
 delegate to them rather than grow another parser.
 
 - The browser viewer opens `.ms`, `.csv`, and `.md` by contents.
-- Visual Studio Code provides live validation and a calculated webview preview.
-- Zed provides LSP diagnostics and bounded validation/preview tasks.
-- Neovim provides LSP diagnostics and a calculated scratch-buffer preview.
+- Visual Studio Code provides live `check --format json` validation for
+  unsaved Marksheet-mode buffers and a calculated webview preview; CSV and
+  Markdown use explicit commands unless the user opts into Marksheet mode.
+- Zed provides `marksheet lsp` diagnostics and bounded validation/preview
+  tasks.
+- Neovim provides `marksheet lsp` diagnostics and a calculated scratch-buffer
+  preview.
 - The portable agent skill and MCP tool server expose the same operations to
   coding agents.
 
 Editor plugins deliberately associate `.ms` automatically but leave `.csv`
 and `.md` opt-in. Those extensions have broad existing meanings; claiming all
 of them would create adoption friction.
+
+The shared `marksheet lsp` surface is intentionally diagnostic-only for now.
+It uses LSP full-document synchronization, translates source byte spans to
+UTF-16 positions, and publishes the same parser and formula diagnostics as the
+CLI. JSON messages are capped at 16 MiB and protocol headers at 8 KiB. There
+is no hover, completion, navigation, formatting, code-action, workspace-index,
+or incremental-sync support yet. Previews are bounded, calculated, first-sheet
+views and are read-only; they do not replace the source-aware browser editor.
+
+The editor packages are integration sources rather than published marketplace
+extensions. Publication and registry submissions remain separate release work,
+so users should install the CLI and use the local package instructions while
+the format and protocol are still Draft 0.1.
 
 ## Markdown ecosystem strategy
 
