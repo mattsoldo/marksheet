@@ -26,9 +26,13 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-BIN="${1:-./target/debug/marksheet}"
+# Defaults to the release binary: debug builds are dramatically slower on
+# some corpus files (100x+) and can blow through the per-hop timeout below,
+# producing false unstable/timeout results. Pass an explicit debug binary
+# path only if you accept that risk.
+BIN="${1:-./target/release/marksheet}"
 if [ ! -x "$BIN" ]; then
-  echo "no marksheet binary at $BIN -- run: cargo build -p marksheet-cli" >&2
+  echo "no marksheet binary at $BIN -- run: cargo build --release -p marksheet-cli" >&2
   exit 2
 fi
 
