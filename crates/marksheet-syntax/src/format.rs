@@ -88,24 +88,86 @@ fn format_markdown_table(
     table: &MarkdownTable,
     canonicalize_formulas: bool,
 ) {
-    let (Some(header), Some(delimiter)) = (&table.header, &table.delimiter) else {
+    if table.header.is_none() || table.delimiter.is_none() {
         return;
-    };
-    if markdown_header_uses_json_aligned_shield(source, header) {
-        if let Some(protected) =
-            canonical_json_shielded_markdown_header(header, canonicalize_formulas)
-        {
-            output.extend_from_slice(&protected);
-        } else {
-            // Retaining an admitted source spelling is safer than making
-            // canonicalization partial or switching its selected source form.
-            output.extend_from_slice(&source[header.span.range()]);
-        }
-        output.push(b'\n');
-    } else {
-        format_markdown_record(output, header, canonicalize_formulas);
     }
-    output.push(b'|');
+    let bordered = canonical_markdown_table_candidate(table, canonicalize_formulas, true);
+    if markdown_source_selects(&bordered) {
+        output.extend_from_slice(&bordered);
+        return;
+    }
+
+    // A valid RFC 4180 quoted field can shield the first-row aligned marker
+    // even though Markdown does not decode its doubled quotes. A compact,
+    // unbordered candidate preserves that quoted field across physical rows
+    // while retaining canonical cell and formula spelling.
+    let unbordered =
+        canonical_unbordered_markdown_table_candidate(source, table, canonicalize_formulas);
+    if markdown_source_selects(&unbordered) {
+        output.extend_from_slice(&unbordered);
+        return;
+    }
+
+    // Canonicalization must never silently change source form. This fallback
+    // is reachable only for a shielding spelling that cannot be reconstructed
+    // without changing Markdown cell values.
+    push_canonical_line_endings(output, &source[table.body.range()]);
+    if output.last() != Some(&b'\n') {
+        output.push(b'\n');
+    }
+}
+
+fn canonical_markdown_table_candidate(
+    table: &MarkdownTable,
+    canonicalize_formulas: bool,
+    bordered: bool,
+) -> Vec<u8> {
+    let (Some(header), Some(delimiter)) = (&table.header, &table.delimiter) else {
+        return Vec::new();
+    };
+    let mut candidate = Vec::new();
+    format_markdown_record(&mut candidate, header, canonicalize_formulas, bordered);
+    format_markdown_delimiter(&mut candidate, delimiter, bordered);
+    for record in &table.records {
+        format_markdown_record(&mut candidate, record, canonicalize_formulas, bordered);
+    }
+    candidate
+}
+
+fn canonical_unbordered_markdown_table_candidate(
+    source: &[u8],
+    table: &MarkdownTable,
+    canonicalize_formulas: bool,
+) -> Vec<u8> {
+    let (Some(header), Some(delimiter)) = (&table.header, &table.delimiter) else {
+        return Vec::new();
+    };
+    if !markdown_header_uses_json_aligned_shield(source, header) {
+        return canonical_markdown_table_candidate(table, canonicalize_formulas, false);
+    }
+
+    let mut candidate = canonical_json_shielded_markdown_header(header, canonicalize_formulas)
+        .unwrap_or_else(|| source[header.span.range()].to_vec());
+    candidate.push(b'\n');
+    format_markdown_delimiter(&mut candidate, delimiter, false);
+    for record in &table.records {
+        format_markdown_record(&mut candidate, record, canonicalize_formulas, false);
+    }
+    candidate
+}
+
+fn markdown_source_selects(candidate: &[u8]) -> bool {
+    crate::scanner::detect_source_form(candidate) == crate::SourceForm::MarkdownTable
+}
+
+fn format_markdown_delimiter(
+    output: &mut Vec<u8>,
+    delimiter: &crate::cst::MarkdownDelimiterRecord,
+    bordered: bool,
+) {
+    if bordered {
+        output.push(b'|');
+    }
     for (index, field) in delimiter.fields.iter().enumerate() {
         if index != 0 {
             output.push(b'|');
@@ -117,25 +179,31 @@ fn format_markdown_table(
             MarkdownAlignment::Center => b":---:",
         });
     }
-    output.extend_from_slice(b"|\n");
-    for record in &table.records {
-        format_markdown_record(output, record, canonicalize_formulas);
+    if bordered {
+        output.push(b'|');
     }
+    output.push(b'\n');
 }
 
 fn format_markdown_record(
     output: &mut Vec<u8>,
     record: &MarkdownRecord,
     canonicalize_formulas: bool,
+    bordered: bool,
 ) {
-    output.push(b'|');
+    if bordered {
+        output.push(b'|');
+    }
     for (index, field) in record.fields.iter().enumerate() {
         if index != 0 {
             output.push(b'|');
         }
         format_markdown_field(output, &field.decoded, canonicalize_formulas);
     }
-    output.extend_from_slice(b"|\n");
+    if bordered {
+        output.push(b'|');
+    }
+    output.push(b'\n');
 }
 
 fn format_markdown_field(output: &mut Vec<u8>, decoded: &str, canonicalize_formulas: bool) {
@@ -152,6 +220,21 @@ fn markdown_header_uses_json_aligned_shield(source: &[u8], header: &MarkdownReco
     let spelling = &source[header.span.range()];
     serde_json::from_slice::<String>(spelling).is_ok()
         && std::str::from_utf8(spelling).is_ok_and(contains_qualified_aligned_delimiter)
+}
+
+/// Appends source-preserved RFC-shielded Markdown rows with canonical LF line
+/// endings. Valid documents cannot reach this helper with a lone CR.
+fn push_canonical_line_endings(output: &mut Vec<u8>, source: &[u8]) {
+    let mut cursor = 0;
+    while cursor < source.len() {
+        if source[cursor] == b'\r' && source.get(cursor + 1) == Some(&b'\n') {
+            output.push(b'\n');
+            cursor += 2;
+        } else {
+            output.push(source[cursor]);
+            cursor += 1;
+        }
+    }
 }
 
 fn canonical_json_shielded_markdown_header(
@@ -175,7 +258,7 @@ fn canonical_json_shielded_markdown_header(
     let mut candidate = Vec::new();
     for (index, scalar) in scalars.iter().enumerate() {
         if index != 0 {
-            candidate.extend_from_slice(b" | ");
+            candidate.push(b'|');
         }
         let mut cursor = 0;
         while cursor < scalar.len() {

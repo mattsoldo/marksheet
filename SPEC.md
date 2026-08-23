@@ -370,10 +370,15 @@ trailing borders without padding, at least three hyphens in every delimiter
 cell, the authored alignment direction, escaped literal pipes and backslashes,
 LF line endings, and one final newline. Compact borders also keep an
 edge-adjacent U+2502 from acquiring the whitespace qualification of section
-5.2. When compact Markdown header spelling would expose a qualified U+2502
-that was shielded by a valid whole-row JSON string, canonical output MAY retain
-an unbordered whole-row JSON header to preserve the Markdown-table source form
-and decoded cell values. Values
+5.2. When a fully canonical bordered candidate would not select Markdown-table
+source form, canonical output MAY omit the decorative leading and trailing
+borders from every table row, but only when the corresponding fully canonical
+unbordered candidate selects Markdown-table source form. This preserves a
+qualified U+2502 shielded by a valid whole-row JSON string or complete RFC 4180
+quoted field, including an RFC field that spans physical Markdown rows, without
+losing canonical cell or formula spelling. If neither candidate selects
+Markdown-table source form, a canonicalizer MUST preserve the original table
+spelling apart from LF normalization and the required final newline. Values
 containing a physical newline, a carriage return, or significant leading or
 trailing ASCII space or tab are not representable in this source form; an edit
 or promotion that would require one MUST refuse rather than silently change

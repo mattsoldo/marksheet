@@ -147,7 +147,109 @@ fn canonical_markdown_retains_json_shielding_for_an_aligned_signature() {
     assert!(!document.has_errors(), "{:?}", document.diagnostics);
 
     let canonical = canonicalize(&document).unwrap();
-    assert_eq!(canonical, "\"A │ B | C\"\n|---|---|\n".as_bytes());
+    assert_eq!(canonical, "\"A │ B|C\"\n---|---\n".as_bytes());
+    let reparsed = parse(&canonical);
+    assert_eq!(reparsed.source_form(), SourceForm::MarkdownTable);
+    assert!(!reparsed.has_errors(), "{:?}", reparsed.diagnostics);
+    let original = implicit_block(&document);
+    let round_trip = implicit_block(&reparsed);
+    assert_eq!(round_trip.cells[0][0].value, original.cells[0][0].value);
+    assert_eq!(round_trip.cells[0][1].value, original.cells[0][1].value);
+    assert_eq!(canonicalize(&reparsed).unwrap(), canonical);
+}
+
+#[test]
+fn canonical_markdown_retains_rfc_only_shielding_for_an_aligned_signature() {
+    for (source, expected) in [
+        (
+            b"\"A \"\" \xE2\x94\x82 \"\" B | C\"\n--- | ---\n".as_slice(),
+            b"\"A \"\" \xE2\x94\x82 \"\" B|C\"\n---|---\n".as_slice(),
+        ),
+        (
+            b"\"A \\uD800 \xE2\x94\x82 B | C\"\n--- | ---\n".as_slice(),
+            b"\"A \\\\uD800 \xE2\x94\x82 B|C\"\n---|---\n".as_slice(),
+        ),
+    ] {
+        let document = parse(source);
+        assert_eq!(document.source_form(), SourceForm::MarkdownTable);
+        assert!(!document.has_errors(), "{:?}", document.diagnostics);
+
+        let canonical = canonicalize(&document).unwrap();
+        assert_eq!(canonical, expected, "{source:?}");
+
+        let reparsed = parse(&canonical);
+        assert_eq!(reparsed.source_form(), SourceForm::MarkdownTable);
+        assert!(!reparsed.has_errors(), "{:?}", reparsed.diagnostics);
+        let original = implicit_block(&document);
+        let round_trip = implicit_block(&reparsed);
+        assert_eq!(round_trip.cells[0][0].value, original.cells[0][0].value);
+        assert_eq!(round_trip.cells[0][1].value, original.cells[0][1].value);
+        assert_eq!(canonicalize(&reparsed).unwrap(), expected);
+    }
+}
+
+#[test]
+fn canonical_markdown_retains_multiline_rfc_only_shielding() {
+    for source in [
+        b"\"A \xE2\x94\x82 B | C\n--- | ---\nx | y\"\n".as_slice(),
+        b"\"A \xE2\x94\x82 B | C\r\n--- | ---\r\nx | y\"\r\n".as_slice(),
+    ] {
+        let document = parse(source);
+        assert_eq!(document.source_form(), SourceForm::MarkdownTable);
+        assert!(!document.has_errors(), "{:?}", document.diagnostics);
+
+        let canonical = canonicalize(&document).unwrap();
+        assert_eq!(canonical, b"\"A \xE2\x94\x82 B|C\n---|---\nx|y\"\n");
+
+        let reparsed = parse(&canonical);
+        assert_eq!(reparsed.source_form(), SourceForm::MarkdownTable);
+        assert!(!reparsed.has_errors(), "{:?}", reparsed.diagnostics);
+        let original = implicit_block(&document);
+        let round_trip = implicit_block(&reparsed);
+        assert_eq!(round_trip.cells[0][0].value, original.cells[0][0].value);
+        assert_eq!(round_trip.cells[0][1].value, original.cells[0][1].value);
+        assert_eq!(round_trip.cells[1][0].value, original.cells[1][0].value);
+        assert_eq!(round_trip.cells[1][1].value, original.cells[1][1].value);
+        assert_eq!(canonicalize(&reparsed).unwrap(), canonical);
+    }
+}
+
+#[test]
+fn canonical_markdown_rewrites_interior_rfc_shielded_formulas() {
+    let source = b"\"A \"\" \xE2\x94\x82 \"\" B | =sum(A1, A1) | C\"\n--- | --- | ---\n";
+    let document = parse(source);
+    assert_eq!(document.source_form(), SourceForm::MarkdownTable);
+    assert!(!document.has_errors(), "{:?}", document.diagnostics);
+
+    let canonical = canonicalize(&document).unwrap();
+    assert_eq!(
+        canonical,
+        b"\"A \"\" \xE2\x94\x82 \"\" B|=SUM(A1,A1)|C\"\n---|---|---\n"
+    );
+
+    let reparsed = parse(&canonical);
+    assert_eq!(reparsed.source_form(), SourceForm::MarkdownTable);
+    assert!(!reparsed.has_errors(), "{:?}", reparsed.diagnostics);
+    let original = implicit_block(&document);
+    let round_trip = implicit_block(&reparsed);
+    assert_eq!(round_trip.cells[0][0].value, original.cells[0][0].value);
+    assert_eq!(
+        round_trip.cells[0][1].value,
+        Value::from_csv_field("=SUM(A1,A1)")
+    );
+    assert_eq!(round_trip.cells[0][2].value, original.cells[0][2].value);
+    assert_eq!(canonicalize(&reparsed).unwrap(), canonical);
+}
+
+#[test]
+fn quoted_csv_comma_precedence_beats_rfc_shielded_markdown_signature() {
+    let source = b"\"A \xE2\x94\x82 B | C\",D\n--- | ---\n";
+    let document = parse(source);
+    assert_eq!(document.source_form(), SourceForm::MarkdownTable);
+    assert!(!document.has_errors(), "{:?}", document.diagnostics);
+
+    let canonical = canonicalize(&document).unwrap();
+    assert_eq!(canonical, b"\"A \xE2\x94\x82 B|C\",D\n---|---\n");
     let reparsed = parse(&canonical);
     assert_eq!(reparsed.source_form(), SourceForm::MarkdownTable);
     assert!(!reparsed.has_errors(), "{:?}", reparsed.diagnostics);
@@ -168,7 +270,7 @@ fn json_shielded_markdown_header_still_canonicalizes_fields() {
     let canonical = canonicalize(&document).unwrap();
     assert_eq!(
         canonical,
-        "\"A │ \\\"Q\\\" | =SUM(A1,A1) | C\"\n|---|---|---|\n".as_bytes()
+        "\"A │ \\\"Q\\\"|=SUM(A1,A1)|C\"\n---|---|---\n".as_bytes()
     );
     let reparsed = parse(&canonical);
     assert_eq!(reparsed.source_form(), SourceForm::MarkdownTable);
@@ -180,7 +282,7 @@ fn json_shielded_markdown_header_still_canonicalizes_fields() {
     assert_eq!(document.source_form(), SourceForm::MarkdownTable);
     assert!(!document.has_errors(), "{:?}", document.diagnostics);
     let canonical = canonicalize(&document).unwrap();
-    assert_eq!(canonical, "\"A │ B \\\\ | C\"\n|---|---|\n".as_bytes());
+    assert_eq!(canonical, "\"A │ B \\\\|C\"\n---|---\n".as_bytes());
     let reparsed = parse(&canonical);
     assert_eq!(reparsed.source_form(), SourceForm::MarkdownTable);
     assert_eq!(canonicalize(&reparsed).unwrap(), canonical);

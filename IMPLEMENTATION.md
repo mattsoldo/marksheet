@@ -151,6 +151,17 @@ plus the delimiter-row alignment tokens. It decodes only the structural `\|`
 and `\\` escapes; all other Markdown spelling remains literal. Header and body
 rows lower as ordinary cells while the delimiter row remains CST metadata.
 
+Markdown canonicalization serializes the complete table as a compact bordered
+candidate and confirms that the shared source-form selector still chooses
+Markdown-table. If borders would expose a qualified U+2502 that the selector
+previously ignored inside a whole-row JSON or RFC 4180 quoted field, it tries a
+complete compact unbordered candidate instead. The unbordered candidate is
+admitted only when the same selector chooses Markdown-table; this supports RFC
+quoted fields that close on a later physical Markdown row without changing
+canonical cells or formulas. If neither candidate is admissible, formatting
+preserves the authored table spelling while normalizing its line endings rather
+than changing source form.
+
 Outer directive arguments are separated only by literal U+0020 SPACE bytes.
 Lowering must preserve whitespace owned by internal grammars, including formula
 remainders, structured-reference headers, and JSON string escapes. The scanner

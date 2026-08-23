@@ -115,7 +115,7 @@ fn is_extended_document(source: &[u8]) -> bool {
 /// Selects the content-defined source form.  This precedence is observable:
 /// a malformed rich header never falls through to aligned or CSV, and the
 /// markerless aligned signature is considered only after rich selection.
-fn detect_source_form(source: &[u8]) -> SourceForm {
+pub(crate) fn detect_source_form(source: &[u8]) -> SourceForm {
     if is_extended_document(source) {
         SourceForm::Extended
     } else if is_aligned_grid_document(source) {
