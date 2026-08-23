@@ -9,7 +9,7 @@ use marksheet_model::{
 use crate::{
     Conversion, ConversionEvent, ConversionFailure, ConversionFeature, ConversionLimits,
     ConversionLocation, ConversionReport, ConversionResult, ConvertError, ConvertErrorCode,
-    FormatDescriptor,
+    FormatDescriptor, FormulaDisposition,
     csv::{
         CsvExportSelection, range_has_selected_cell, scalar_spelling, selected_value,
         validate_csv_export_formula,
@@ -219,11 +219,23 @@ fn export_visual_grid_inner(
         .at(location.clone()),
     );
     if formula_count != 0 {
+        let disposition = if materialized_fill {
+            FormulaDisposition::Translated
+        } else {
+            FormulaDisposition::Preserved
+        };
         report.exact_event(
             ConversionEvent::new(
                 ConversionFeature::Formula,
-                format!("{formula_count} portable formula spellings were preserved"),
+                if materialized_fill {
+                    format!(
+                        "{formula_count} portable formulas were preserved, including materialized fill formulas"
+                    )
+                } else {
+                    format!("{formula_count} portable formula spellings were preserved")
+                },
             )
+            .formula(disposition)
             .at(location.clone()),
         );
     }
@@ -514,6 +526,10 @@ mod tests {
         let converted =
             export_aligned_grid(&source, &selection("A1:C2"), ConversionLimits::default()).unwrap();
         assert_eq!(converted.report.fidelity(), crate::Fidelity::Lossless);
+        assert!(converted.report.outcomes().iter().any(|outcome| {
+            outcome.feature == "portable_formulas"
+                && outcome.formula == Some(FormulaDisposition::Preserved)
+        }));
         assert_eq!(
             String::from_utf8(converted.value).unwrap(),
             "\"#!marksheet note\" │ \"Last, First\" │ \"=SUM(A2,B2)\"\n\" edge \" │ \"A │ B\" │ \"line\\r\\nnext\"\n"
