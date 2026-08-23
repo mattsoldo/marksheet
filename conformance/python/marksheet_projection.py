@@ -2138,7 +2138,7 @@ class MarksheetProjection:
             decoded.append(byte)
             index += 1
         if quoted:
-            csv_diagnostic("MS1102", index)
+            csv_diagnostic("MS1102", field_start)
         # The physical newline immediately before @end closes a record.  Do not
         # manufacture an extra all-blank record after it.
         if field_start < len(data) or decoded or row:

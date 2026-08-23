@@ -37,6 +37,11 @@
       "source": "tests/conformance/invalid/bad_property.ms"
     },
     {
+      "id": "tests/conformance/invalid/bare_csv_unterminated_quote",
+      "projection": "bare_csv_unterminated_quote.json",
+      "source": "tests/conformance/invalid/bare_csv_unterminated_quote.ms"
+    },
+    {
       "id": "tests/conformance/invalid/currency_code_policy",
       "projection": "currency_code_policy.json",
       "source": "tests/conformance/invalid/currency_code_policy.ms"

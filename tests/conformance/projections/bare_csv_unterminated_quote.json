@@ -1,0 +1,115 @@
+{
+  "completeness": {
+    "calculation_complete": true,
+    "rendering_complete": true
+  },
+  "diagnostics": [
+    {
+      "code": "MS1102",
+      "severity": "error",
+      "span": [
+        1,
+        2
+      ]
+    }
+  ],
+  "schema": "marksheet.conformance-projection@1",
+  "source": {
+    "byte_length": 3,
+    "physical_lines": [
+      {
+        "content_span": [
+          0,
+          0
+        ],
+        "ending": "lf",
+        "span": [
+          0,
+          1
+        ]
+      },
+      {
+        "content_span": [
+          1,
+          2
+        ],
+        "ending": "lf",
+        "span": [
+          1,
+          3
+        ]
+      }
+    ],
+    "sha256": "07602512e862335746748f6e884bde683b5dd039c34464771567733a75a5d9c1"
+  },
+  "workbook": {
+    "book": null,
+    "capabilities": [],
+    "extensions": [],
+    "names": [],
+    "settings": {
+      "formula_profile": "portable-a1@1",
+      "locale": "en-US",
+      "timezone": "UTC"
+    },
+    "sheets": [
+      {
+        "id": "sheet1",
+        "items": [
+          {
+            "anchor": {
+              "column": 1,
+              "row": 1
+            },
+            "body_span": [
+              0,
+              3
+            ],
+            "kind": "block",
+            "rows": [
+              [
+                {
+                  "source": {
+                    "raw": "",
+                    "span": [
+                      0,
+                      0
+                    ]
+                  },
+                  "value": {
+                    "kind": "blank"
+                  }
+                }
+              ],
+              [
+                {
+                  "source": {
+                    "raw": "\"\n",
+                    "span": [
+                      1,
+                      3
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "\n"
+                  }
+                }
+              ]
+            ],
+            "span": [
+              0,
+              3
+            ]
+          }
+        ],
+        "label": "Sheet 1",
+        "span": [
+          0,
+          3
+        ]
+      }
+    ],
+    "styles": []
+  }
+}

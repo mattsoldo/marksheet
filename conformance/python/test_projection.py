@@ -268,6 +268,18 @@ class BareCsvTests(unittest.TestCase):
         cell = projection["workbook"]["sheets"][0]["items"][0]["rows"][0][0]
         self.assertEqual(cell["value"], {"kind": "text", "value": "a\n"})
 
+    def test_bare_csv_unterminated_quote_reports_the_opening_field_line(self) -> None:
+        for source, span in {
+            b'\n"\n': [1, 2],
+            b'a\n"\n': [2, 3],
+            b'"a\r': [0, 3],
+        }.items():
+            with self.subTest(source=source):
+                projection = project_bytes(source)
+
+                self.assertEqual(codes(projection), ["MS1102"])
+                self.assertEqual(projection["diagnostics"][0]["span"], span)
+
     def test_invalid_utf8_bare_csv_still_reports_lone_cr_csv_syntax_without_a_workbook(self) -> None:
         projection = project_bytes(b"a\r\xff")
 
