@@ -1339,6 +1339,19 @@ fn record_unsupported_style_element(
         }
     }
     if section == StyleSection::CellXfs && name == b"alignment" {
+        let horizontal = attribute(reader, element, b"horizontal", part)?;
+        let vertical = attribute(reader, element, b"vertical", part)?;
+        if horizontal.as_deref().is_some_and(|value| {
+            matches!(
+                value,
+                "fill" | "justify" | "centerContinuous" | "distributed"
+            )
+        }) || vertical
+            .as_deref()
+            .is_some_and(|value| matches!(value, "justify" | "distributed"))
+        {
+            unsupported.insert("xlsx_style_advanced_alignment".to_owned());
+        }
         for unsupported_attribute in [
             b"textRotation".as_slice(),
             b"shrinkToFit".as_slice(),
@@ -5854,6 +5867,41 @@ mod tests {
         }
     }
 
+    fn aligned_workbook() -> Workbook {
+        let style_id = StyleId::parse("aligned").unwrap();
+        Workbook {
+            styles: vec![Style {
+                id: style_id.clone(),
+                properties: StyleProperties {
+                    align: Some(HorizontalAlignment::Center),
+                    valign: Some(VerticalAlignment::Middle),
+                    ..StyleProperties::default()
+                },
+                origin: None,
+            }],
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "data".to_owned(),
+                items: vec![
+                    SheetItem::Block(
+                        Block::new(
+                            Coordinate::parse("A1").unwrap(),
+                            vec![vec![Cell::new(Value::Number(1.0))]],
+                        )
+                        .unwrap(),
+                    ),
+                    SheetItem::Apply(Apply {
+                        target: ApplyTarget::Range(Range::single(Coordinate::parse("A1").unwrap())),
+                        styles: vec![style_id],
+                        origin: None,
+                    }),
+                ],
+                origin: None,
+            }],
+            ..Workbook::default()
+        }
+    }
+
     /// A ZIP record flagged as a directory can still declare a payload. It is
     /// skipped only after being charged against the size and ratio budgets,
     /// otherwise it smuggles an unbounded entry past them.
@@ -8316,6 +8364,134 @@ mod tests {
         assert!(features.contains("xlsx_style_borders"));
         assert!(features.contains("xlsx_style_theme_or_indexed_color"));
         assert!(features.contains("xlsx_style_table_defaults"));
+    }
+
+    #[test]
+    fn unsupported_alignment_values_are_dropped_with_exact_loss_evidence() {
+        let exported = export_xlsx(&aligned_workbook(), ConversionLimits::default()).unwrap();
+        let canonical = package_text(&exported.value, "xl/styles.xml");
+        assert!(canonical.contains("horizontal=\"center\" vertical=\"center\""));
+
+        for (attribute, value, expected_align, expected_valign) in [
+            ("horizontal", "fill", None, Some(VerticalAlignment::Middle)),
+            (
+                "horizontal",
+                "justify",
+                None,
+                Some(VerticalAlignment::Middle),
+            ),
+            (
+                "horizontal",
+                "centerContinuous",
+                None,
+                Some(VerticalAlignment::Middle),
+            ),
+            (
+                "horizontal",
+                "distributed",
+                None,
+                Some(VerticalAlignment::Middle),
+            ),
+            (
+                "vertical",
+                "justify",
+                Some(HorizontalAlignment::Center),
+                None,
+            ),
+            (
+                "vertical",
+                "distributed",
+                Some(HorizontalAlignment::Center),
+                None,
+            ),
+        ] {
+            let styles = canonical.replacen(
+                &format!("{attribute}=\"center\""),
+                &format!("{attribute}=\"{value}\""),
+                1,
+            );
+            assert_ne!(styles, canonical, "missing {attribute} fixture attribute");
+            let bytes = rewrite_package(&exported.value, &[("xl/styles.xml", &styles)], &[]);
+            let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+
+            assert_eq!(imported.value.styles.len(), 1, "{attribute}={value}");
+            let properties = &imported.value.styles[0].properties;
+            assert_eq!(properties.align, expected_align, "{attribute}={value}");
+            assert_eq!(properties.valign, expected_valign, "{attribute}={value}");
+            assert_eq!(imported.report.fidelity(), crate::Fidelity::Lossy);
+            let losses: Vec<_> = imported
+                .report
+                .outcomes()
+                .iter()
+                .filter(|outcome| outcome.outcome != crate::FeatureOutcome::Exact)
+                .collect();
+            assert_eq!(losses.len(), 1, "{attribute}={value}: {losses:?}");
+            assert_eq!(losses[0].feature, "xlsx_style_advanced_alignment");
+            assert_eq!(losses[0].outcome, crate::FeatureOutcome::Omitted);
+            assert_eq!(
+                losses[0].locations,
+                [ConversionLocation::Xlsx {
+                    part: "xl/styles.xml".to_owned(),
+                    reference: None,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn supported_alignment_values_remain_exact_controls() {
+        let exported = export_xlsx(&aligned_workbook(), ConversionLimits::default()).unwrap();
+        let canonical = package_text(&exported.value, "xl/styles.xml");
+
+        for (value, expected) in [
+            ("left", HorizontalAlignment::Left),
+            ("center", HorizontalAlignment::Center),
+            ("right", HorizontalAlignment::Right),
+            ("general", HorizontalAlignment::General),
+        ] {
+            let styles = canonical.replacen(
+                "horizontal=\"center\"",
+                &format!("horizontal=\"{value}\""),
+                1,
+            );
+            let bytes = rewrite_package(&exported.value, &[("xl/styles.xml", &styles)], &[]);
+            let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+
+            assert!(
+                imported.report.is_lossless(),
+                "horizontal={value}: {:?}",
+                imported.report.outcomes()
+            );
+            assert_eq!(imported.value.styles.len(), 1, "horizontal={value}");
+            assert_eq!(imported.value.styles[0].properties.align, Some(expected));
+            assert_eq!(
+                imported.value.styles[0].properties.valign,
+                Some(VerticalAlignment::Middle)
+            );
+        }
+
+        for (value, expected) in [
+            ("top", VerticalAlignment::Top),
+            ("center", VerticalAlignment::Middle),
+            ("bottom", VerticalAlignment::Bottom),
+        ] {
+            let styles =
+                canonical.replacen("vertical=\"center\"", &format!("vertical=\"{value}\""), 1);
+            let bytes = rewrite_package(&exported.value, &[("xl/styles.xml", &styles)], &[]);
+            let imported = import_xlsx(&bytes, ConversionLimits::default()).unwrap();
+
+            assert!(
+                imported.report.is_lossless(),
+                "vertical={value}: {:?}",
+                imported.report.outcomes()
+            );
+            assert_eq!(imported.value.styles.len(), 1, "vertical={value}");
+            assert_eq!(
+                imported.value.styles[0].properties.align,
+                Some(HorizontalAlignment::Center)
+            );
+            assert_eq!(imported.value.styles[0].properties.valign, Some(expected));
+        }
     }
 
     #[test]
