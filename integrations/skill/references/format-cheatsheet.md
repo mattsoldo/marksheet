@@ -3,10 +3,14 @@
 Marksheet has four source forms selected from the contents, in this order:
 
 1. `#!marksheet` at byte zero reserves extended syntax.
-2. A qualified visible `│` on the first physical row selects aligned-grid.
-3. A portable Markdown header and delimiter in the first two physical rows
-   selects Markdown-table.
-4. Every other nonempty document starts as bare RFC 4180 CSV.
+2. A valid first logical CSV record with a real comma rules out only
+   aligned-grid selection. A whole-cell JSON string or complete RFC 4180
+   quoted field also shields any `│` it contains from the aligned-grid probe.
+3. Otherwise, a qualified visible `│` on the first physical row selects
+   aligned-grid.
+4. If aligned-grid did not select, a portable Markdown header and delimiter
+   in the first two physical rows selects Markdown-table.
+5. Every other nonempty document starts as bare RFC 4180 CSV.
 
 The three markerless forms are implicit workbooks with sheet ID `sheet1`, label
 `Sheet 1`, and one unnamed block at `A1`. Directives and comments have no
