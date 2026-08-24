@@ -6,6 +6,7 @@ import type {
   AuthoredValue,
   Diagnostic,
   EditTransaction,
+  NameSummary,
   ExtensionSupportSummary,
   ScalarValue,
   StyledRegion,
@@ -48,6 +49,10 @@ const defaultSheets = [
   { id: "summary", label: "Summary", authored_cell_count: 1, table_count: 0 },
 ];
 
+const defaultNames: NameSummary[] = [
+  { id: "first_input", target: { Cell: { sheet: "inputs", coordinate: { column: 1, row: 1 } } } },
+];
+
 type ExtensionState = Pick<
   WorkbookSnapshot,
   "extension_declarations" | "extension_instances" | "extension_support"
@@ -78,6 +83,7 @@ function snapshot(
   sheets = defaultSheets,
   diagnosticsOmitted = 0,
   extensions = completeExtensions(),
+  names = defaultNames,
 ): WorkbookSnapshot {
   return {
     revision,
@@ -88,12 +94,9 @@ function snapshot(
     timezone: "UTC",
     formula_profile: "portable-v1",
     sheets,
-    names: [{
-      id: "first_input",
-      target: { Cell: { sheet: "inputs", coordinate: { column: 1, row: 1 } } },
-    }],
+    names,
     style_count: 1,
-    name_count: 1,
+    name_count: names.length,
     ...extensions,
   };
 }
@@ -147,6 +150,7 @@ class MockAdapter implements WorkbenchAdapter {
   extensionState = completeExtensions();
   regionCompleteness: ViewCompleteness = { calculation_complete: true, rendering_complete: true };
   sheets = defaultSheets;
+  names: NameSummary[] = defaultNames;
   styleRegions: StyledRegion[] = [];
   cellValue: AuthoredValue = { kind: "formula", value: "=1+1" };
   cellCalculated: ScalarValue | null = { kind: "number", value: 2 };
@@ -164,6 +168,7 @@ class MockAdapter implements WorkbenchAdapter {
         this.sheets,
         this.diagnosticsOmitted,
         this.extensionState,
+        this.names,
       ),
     }, this.currentRevision);
   });
@@ -186,6 +191,7 @@ class MockAdapter implements WorkbenchAdapter {
         this.sheets,
         this.diagnosticsOmitted,
         this.extensionState,
+        this.names,
       ),
     }, this.currentRevision);
   }
@@ -202,6 +208,7 @@ class MockAdapter implements WorkbenchAdapter {
         this.sheets,
         this.diagnosticsOmitted,
         this.extensionState,
+        this.names,
       ),
     }, this.currentRevision);
   }
@@ -216,6 +223,7 @@ class MockAdapter implements WorkbenchAdapter {
         this.sheets,
         this.diagnosticsOmitted,
         this.extensionState,
+        this.names,
       ),
     }, this.currentRevision);
   }
@@ -489,6 +497,117 @@ describe("viewer browser shell", () => {
         sheet: "inputs",
         coordinate: { column: 1, row: 1 },
         value: { kind: "formula", value: "=2+2" },
+      }],
+    });
+    app.dispose();
+    root.remove();
+  });
+
+  /**
+   * A name's kind follows its A1 spelling (SPEC §13.4): `inputs!A1` reads as
+   * one scalar, `inputs!A1:A1` is a one-cell range that yields `#VALUE!` in
+   * scalar position. The shell's selection is a bare range with no kind, so
+   * retargeting has to read the kind off the name it is retargeting — taking
+   * it from the selection's cardinality would silently turn a one-cell range
+   * name into a cell name before any core writer ran.
+   */
+  const retargetCases: Array<{ label: string; declared: NameSummary; expected: unknown }> = [
+    {
+      label: "range",
+      declared: {
+        id: "one_cell",
+        target: {
+          Range: {
+            sheet: "inputs",
+            range: { start: { column: 1, row: 1 }, end: { column: 1, row: 1 } },
+          },
+        },
+      },
+      expected: {
+        Range: {
+          sheet: "inputs",
+          range: { start: { column: 2, row: 2 }, end: { column: 2, row: 2 } },
+        },
+      },
+    },
+    {
+      label: "cell",
+      declared: {
+        id: "one_cell",
+        target: { Cell: { sheet: "inputs", coordinate: { column: 1, row: 1 } } },
+      },
+      expected: { Cell: { sheet: "inputs", coordinate: { column: 2, row: 2 } } },
+    },
+  ];
+
+  it.each(retargetCases)(
+    "retargets a declared $label name to a one-cell selection without changing its kind",
+    async ({ declared, expected }) => {
+      const root = document.createElement("main");
+      document.body.append(root);
+      const adapter = new MockAdapter();
+      adapter.names = [declared];
+      const app = new ViewerApp(root, adapter);
+      await app.openSource(encoder.encode("fixture"), "fixture.ms");
+
+      (root.querySelector("#name-id") as HTMLInputElement).value = "one_cell";
+      (root.querySelector("#name-box") as HTMLInputElement).value = "B2";
+      (root.querySelector("#set-name") as HTMLButtonElement).click();
+      await vi.waitFor(() => expect(adapter.edit).toHaveBeenCalledTimes(1));
+
+      expect(adapter.edit).toHaveBeenCalledWith({
+        operations: [{ kind: "set_name_target", name: "one_cell", target: expected }],
+      });
+      app.dispose();
+      root.remove();
+    },
+  );
+
+  it("names a one-cell selection as a cell when the workbook declares no such name", async () => {
+    const root = document.createElement("main");
+    document.body.append(root);
+    const adapter = new MockAdapter();
+    const app = new ViewerApp(root, adapter);
+    await app.openSource(encoder.encode("fixture"), "fixture.ms");
+
+    (root.querySelector("#name-id") as HTMLInputElement).value = "undeclared";
+    (root.querySelector("#name-box") as HTMLInputElement).value = "B2";
+    (root.querySelector("#set-name") as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(adapter.edit).toHaveBeenCalledTimes(1));
+
+    expect(adapter.edit).toHaveBeenCalledWith({
+      operations: [{
+        kind: "set_name_target",
+        name: "undeclared",
+        target: { Cell: { sheet: "inputs", coordinate: { column: 2, row: 2 } } },
+      }],
+    });
+    app.dispose();
+    root.remove();
+  });
+
+  it("retargets a multi-cell selection as a range whatever kind the name holds", async () => {
+    const root = document.createElement("main");
+    document.body.append(root);
+    const adapter = new MockAdapter();
+    const app = new ViewerApp(root, adapter);
+    await app.openSource(encoder.encode("fixture"), "fixture.ms");
+
+    (root.querySelector("#name-id") as HTMLInputElement).value = "first_input";
+    (root.querySelector("#name-box") as HTMLInputElement).value = "B2:D5";
+    (root.querySelector("#set-name") as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(adapter.edit).toHaveBeenCalledTimes(1));
+
+    expect(adapter.edit).toHaveBeenCalledWith({
+      operations: [{
+        kind: "set_name_target",
+        name: "first_input",
+        target: {
+          Range: {
+            sheet: "inputs",
+            range: { start: { column: 2, row: 2 }, end: { column: 4, row: 5 } },
+          },
+        },
       }],
     });
     app.dispose();

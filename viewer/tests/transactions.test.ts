@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AuthoredValue } from "../src/protocol";
+import type { A1Range, AuthoredValue, NameTarget } from "../src/protocol";
 import {
   applyStyleTransaction,
   authoredCellText,
@@ -204,5 +204,58 @@ describe("escapeAuthoredText", () => {
     ["2024-01-01T12:30:00", "'2024-01-01T12:30:00"],
   ])("escapes %j as %j", (text, expected) => {
     expect(escapeAuthoredText(text)).toBe(expected);
+  });
+});
+
+/**
+ * A name target's kind follows its A1 spelling (SPEC §13.4): `data!A1` is a
+ * named cell that reads as a scalar, while `data!A1:A1` is a one-cell named
+ * range that still yields `#VALUE!` in scalar position. The viewer's selection
+ * is a plain {@link A1Range} and carries no kind of its own, so retargeting an
+ * existing name must take the kind from that name rather than infer it from
+ * the selection's cardinality.
+ */
+describe("setNameTargetTransaction preserves the retargeted name's kind", () => {
+  const oneCell: A1Range = { start: { column: 2, row: 1 }, end: { column: 2, row: 1 } };
+  const block: A1Range = { start: { column: 2, row: 1 }, end: { column: 4, row: 5 } };
+  const asRange: NameTarget = {
+    Range: { sheet: "data", range: { start: { column: 1, row: 1 }, end: { column: 1, row: 1 } } },
+  };
+  const asCell: NameTarget = { Cell: { sheet: "data", coordinate: { column: 1, row: 1 } } };
+  const asTableColumn: NameTarget = { TableColumn: { table: "ledger", header: "Amount" } };
+
+  function emitted(target: A1Range, existing?: NameTarget): NameTarget {
+    const operation = setNameTargetTransaction("r", "data", target, existing).operations[0];
+    if (!operation || operation.kind !== "set_name_target") throw new Error("expected set_name_target");
+    return operation.target;
+  }
+
+  it("keeps a one-cell selection a range when the name already targets a range", () => {
+    expect(emitted(oneCell, asRange)).toEqual({ Range: { sheet: "data", range: oneCell } });
+  });
+
+  it("keeps a one-cell selection a cell when the name already targets a cell", () => {
+    expect(emitted(oneCell, asCell)).toEqual({ Cell: { sheet: "data", coordinate: oneCell.start } });
+  });
+
+  it("respells a table-column name as a range, the kind a column already has", () => {
+    expect(emitted(oneCell, asTableColumn)).toEqual({ Range: { sheet: "data", range: oneCell } });
+  });
+
+  it("targets a cell when a one-cell selection names a cell for the first time", () => {
+    expect(emitted(oneCell)).toEqual({ Cell: { sheet: "data", coordinate: oneCell.start } });
+  });
+
+  it.each<[string, NameTarget | undefined]>([
+    ["a fresh name", undefined],
+    ["a cell name", asCell],
+    ["a range name", asRange],
+  ])("targets a range for a multi-cell selection under %s", (_label, existing) => {
+    expect(emitted(block, existing)).toEqual({ Range: { sheet: "data", range: block } });
+  });
+
+  it("re-emits an unchanged one-cell range target verbatim, which the edit no-ops", () => {
+    const range = { start: { column: 1, row: 1 }, end: { column: 1, row: 1 } };
+    expect(emitted(range, asRange)).toEqual(asRange);
   });
 });

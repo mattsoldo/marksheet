@@ -4,6 +4,7 @@ import type {
   CellError,
   Coordinate,
   EditTransaction,
+  NameTarget,
   StyleProperties,
 } from "./protocol";
 
@@ -147,17 +148,45 @@ export function setCellTransaction(
   };
 }
 
+/**
+ * Builds the `set_name_target` operation that points `name` at `target` on
+ * `sheet`, given that name's current target as `existing` (omitted only when
+ * the name is not declared yet).
+ *
+ * A name target's kind follows its A1 spelling, the same rule SPEC §13.4
+ * states for references: `data!A1` is a named cell that reads as one scalar,
+ * while `data!A1:A1` is a one-cell named range that still yields `#VALUE!` in
+ * scalar position. The viewer's selection is a plain {@link A1Range} and
+ * carries no kind of its own, so a one-cell selection cannot decide between
+ * those two spellings on its own. Retargeting therefore takes the kind from
+ * the name being retargeted — `Cell` stays scalar, and both `Range` and
+ * `TableColumn`, which the calculation layer also reads as an area, stay a
+ * range — and only a name being pointed somewhere for the first time falls
+ * back to `Cell`, since selecting one cell to name it means that cell. A
+ * selection wider or taller than one cell is a range under every kind.
+ *
+ * Deciding here rather than downstream is what keeps the collapse out of the
+ * model: every core writer of a name target (the XLSX exporter, the `.ms`
+ * serializer, the `SetNameTarget` edit, and the canonical formatter) spells
+ * both endpoints of a range unconditionally, so a `Cell` emitted for a range
+ * name would flip that name's kind before those writers ever see it.
+ */
 export function setNameTargetTransaction(
   name: string,
   sheet: string,
   target: A1Range,
+  existing?: NameTarget,
 ): EditTransaction {
   const single = target.start.column === target.end.column && target.start.row === target.end.row;
+  // Any future NameTarget variant lands in the non-scalar bucket with
+  // TableColumn; unlike the Rust side's exhaustive match, nothing here will
+  // force a revisit, so re-check this line when the protocol grows a variant.
+  const scalar = existing === undefined || "Cell" in existing;
   return {
     operations: [{
       kind: "set_name_target",
       name,
-      target: single
+      target: single && scalar
         ? { Cell: { sheet, coordinate: target.start } }
         : { Range: { sheet, range: target } },
     }],

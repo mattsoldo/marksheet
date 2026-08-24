@@ -5,6 +5,7 @@ import type {
   ByteSpan,
   Coordinate,
   Diagnostic,
+  NameTarget,
   PresentedCell,
   ResolvedStyle,
   VisibleRegion,
@@ -225,7 +226,14 @@ export class ViewerApp {
     });
     this.byId("set-name").addEventListener("click", () => {
       const name = this.byId<HTMLInputElement>("name-id").value.trim();
-      if (name) void this.commitTransaction(setNameTargetTransaction(name, this.requireSheet(), this.selectionRange()));
+      if (name) {
+        void this.commitTransaction(setNameTargetTransaction(
+          name,
+          this.requireSheet(),
+          this.selectionRange(),
+          this.declaredNameTarget(name),
+        ));
+      }
     });
     this.byId("column-width").addEventListener("change", (event) => {
       const width = Number((event.currentTarget as HTMLInputElement).value);
@@ -747,6 +755,19 @@ export class ViewerApp {
     return this.#region?.cells.find((cell) => coordinateKey(cell.coordinate) === coordinateKey(this.#selected));
   }
 
+  /**
+   * The target a declared name currently holds, or `undefined` when the
+   * snapshot does not declare exactly one name with that ID. Retargeting must
+   * keep the name's kind, which a one-cell selection cannot supply on its own
+   * (SPEC §13.4), so `set_name_target` reads it from here. An ambiguous ID
+   * is reported as absent for the same reason `navigate` refuses it: there is
+   * no one name whose kind to preserve.
+   */
+  private declaredNameTarget(id: string): NameTarget | undefined {
+    const matches = this.#snapshot?.names.filter((name) => name.id === id) ?? [];
+    return matches.length === 1 ? matches[0]?.target : undefined;
+  }
+
   private requireSheet(): string {
     if (!this.#activeSheet) throw new Error("Open a workbook before editing");
     return this.#activeSheet;
@@ -796,7 +817,7 @@ function coordinateKey(coordinate: Coordinate): string {
   return `${coordinate.column}:${coordinate.row}`;
 }
 
-function nameTargetRange(target: import("./protocol").NameTarget): { sheet: string; range: A1Range } | undefined {
+function nameTargetRange(target: NameTarget): { sheet: string; range: A1Range } | undefined {
   if ("Cell" in target) {
     return { sheet: target.Cell.sheet, range: { start: target.Cell.coordinate, end: target.Cell.coordinate } };
   }

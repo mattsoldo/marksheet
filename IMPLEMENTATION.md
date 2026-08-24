@@ -1122,9 +1122,12 @@ position. Every core writer of a name target keeps the `:` even when both
 endpoints are the same cell — the XLSX exporter, the `.ms` serializer, the
 `SetNameTarget` edit, and the canonical formatter — so a Marksheet range name
 cannot return from an export, a serialization, an edit, or a reformat as a
-cell. The viewer's set-name-target surface still collapses a one-cell
-selection into a cell target before those writers run; aligning it is tracked
-separately. A file in which Excel canonicalized the
+cell. The viewer's set-name-target surface reads the kind off the name it is
+retargeting rather than off the selection's cardinality, because its selection
+is a bare range that carries no kind: a one-cell selection leaves a range name
+— and a table-column name, which the calculation layer also reads as an area —
+spelled as a range, an existing cell name stays a cell, and only a name being
+pointed somewhere for the first time defaults to a cell. A file in which Excel canonicalized the
 target to `$A$1` imports as the cell that spelling now means, and a file that
 spells a scalar name `$A$1:$A$1` imports as the range that spelling means, so a
 formula using it in scalar position reports `#VALUE!` where Excel coerced it.
