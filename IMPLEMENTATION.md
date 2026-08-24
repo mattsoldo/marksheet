@@ -1118,12 +1118,16 @@ to plain cells.
 A defined-name target's kind follows its A1 spelling in both directions, the
 same rule `SPEC.md` states for references: `$A$1` is a named cell, while
 `$A$1:$A$1` is a one-cell named range that still yields `#VALUE!` in scalar
-position. An exported range target therefore keeps its `:` even when both
-endpoints are the same cell, so a Marksheet range name cannot return from its
-own export as a cell. A file in which Excel canonicalized the target to `$A$1`
-imports as the cell that spelling now means, and a file that spells a scalar
-name `$A$1:$A$1` imports as the range that spelling means, so a formula using
-it in scalar position reports `#VALUE!` where Excel coerced it.
+position. Every core writer of a name target keeps the `:` even when both
+endpoints are the same cell — the XLSX exporter, the `.ms` serializer, the
+`SetNameTarget` edit, and the canonical formatter — so a Marksheet range name
+cannot return from an export, a serialization, an edit, or a reformat as a
+cell. The viewer's set-name-target surface still collapses a one-cell
+selection into a cell target before those writers run; aligning it is tracked
+separately. A file in which Excel canonicalized the
+target to `$A$1` imports as the cell that spelling now means, and a file that
+spells a scalar name `$A$1:$A$1` imports as the range that spelling means, so a
+formula using it in scalar position reports `#VALUE!` where Excel coerced it.
 
 A defined name whose target Marksheet cannot express — a whole-column or
 whole-row range, a multi-area target, a reference to an unknown sheet or table,

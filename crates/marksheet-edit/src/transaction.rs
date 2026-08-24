@@ -1418,7 +1418,16 @@ fn validate_name_range(range: Range, index: usize) -> Result<(), EditError> {
 fn format_name_target(target: &NameTarget) -> String {
     match target {
         NameTarget::Cell(target) => format!("{}!{}", target.sheet, target.coordinate),
-        NameTarget::Range(target) => format!("{}!{}", target.sheet, target.range),
+        // A range target always spells both endpoints. `Display for Range`
+        // collapses `A1:A1` to `A1`, but the two spellings declare different
+        // kinds (SPEC §13.4): writing the collapsed form back into the
+        // declaration would turn a named range into a named cell and change
+        // how the name evaluates, so the colon is emitted unconditionally,
+        // matching the serializer and the XLSX defined-name exporter.
+        NameTarget::Range(target) => format!(
+            "{}!{}:{}",
+            target.sheet, target.range.start, target.range.end
+        ),
         NameTarget::TableColumn { table, header } => {
             format!("{table}[{}]", header.replace(']', "]]"))
         }
@@ -4002,6 +4011,105 @@ mod tests {
         .execute(source)
         .unwrap_err();
         assert_eq!(invalid_coordinate.kind, EditErrorKind::InvalidNameTarget);
+    }
+
+    /// `data!A1` is a scalar named cell while `data!A1:A1` stays a range over
+    /// the same coordinate (SPEC §13.4), so retargeting a name to a one-cell
+    /// range has to keep the colon. Collapsing the spelling would rewrite the
+    /// declaration into a named cell and silently flip how the name evaluates
+    /// in scalar position, the defect the XLSX defined-name spelling fixed.
+    #[test]
+    fn set_name_target_keeps_a_one_cell_range_spelled_as_a_range() {
+        let source = b"#!marksheet 0.1\n@name selected = data!A1\n@sheet data \"Data\"\n@block A1 csv\nOne,Two\n1,2\n@end\n";
+        let one_cell_range = NameTarget::Range(marksheet_model::SheetRange {
+            sheet: sheet("data"),
+            range: range("A2:A2"),
+        });
+        let result = execute_one(
+            source,
+            EditOperation::SetNameTarget {
+                name: name("selected"),
+                target: one_cell_range.clone(),
+            },
+        );
+        assert_eq!(
+            result.source,
+            b"#!marksheet 0.1\n@name selected = data!A2:A2\n@sheet data \"Data\"\n@block A1 csv\nOne,Two\n1,2\n@end\n"
+        );
+        assert_eq!(result.workbook.names[0].target, one_cell_range);
+        assert_undo(&result, source);
+    }
+
+    /// The inverse spellings stay exact too: a cell target is written without a
+    /// range colon, and undoing that edit restores the authored one-cell range
+    /// rather than leaving the name a scalar cell.
+    #[test]
+    fn set_name_target_preserves_the_declared_kind_of_a_one_cell_target() {
+        let source = b"#!marksheet 0.1\n@name selected = data!A2:A2\n@sheet data \"Data\"\n@block A1 csv\nOne,Two\n1,2\n@end\n";
+        let one_cell_range = NameTarget::Range(marksheet_model::SheetRange {
+            sheet: sheet("data"),
+            range: range("A2:A2"),
+        });
+        let one_cell = NameTarget::Cell(marksheet_model::SheetCoordinate {
+            sheet: sheet("data"),
+            coordinate: coordinate("A2"),
+        });
+
+        // The authored `A2:A2` really is a range: requesting that exact target
+        // is a no-op, while requesting the cell over the same coordinate is a
+        // real change of kind.
+        let unchanged = execute_one(
+            source,
+            EditOperation::SetNameTarget {
+                name: name("selected"),
+                target: one_cell_range.clone(),
+            },
+        );
+        assert!(!unchanged.changed());
+
+        let result = execute_one(
+            source,
+            EditOperation::SetNameTarget {
+                name: name("selected"),
+                target: one_cell.clone(),
+            },
+        );
+        assert_eq!(
+            result.source,
+            b"#!marksheet 0.1\n@name selected = data!A2\n@sheet data \"Data\"\n@block A1 csv\nOne,Two\n1,2\n@end\n"
+        );
+        assert_eq!(result.workbook.names[0].target, one_cell);
+        assert_undo(&result, source);
+        let undone = result.inverse_transaction.execute(&result.source).unwrap();
+        assert_eq!(undone.workbook.names[0].target, one_cell_range);
+    }
+
+    /// The other writer of a name target is the move rewriter, which shifts
+    /// the declaration through the formula rewriter rather than reformatting
+    /// the model. It has to keep the declared kind for the same reason.
+    #[test]
+    fn move_block_keeps_a_one_cell_named_range_spelled_as_a_range() {
+        let source = b"#!marksheet 0.1\n@name selected = data!A1:A1\n@sheet data \"Data\"\n@block A1 csv\nOne,Two\n1,2\n@end\n";
+        let result = execute_one(
+            source,
+            EditOperation::MoveBlock {
+                sheet: sheet("data"),
+                source: range("A1:B2"),
+                destination: coordinate("C3"),
+            },
+        );
+        assert_eq!(
+            result.source,
+            b"#!marksheet 0.1\n@name selected = data!C3:C3\n@sheet data \"Data\"\n@block C3 csv\nOne,Two\n1,2\n@end\n"
+        );
+        assert_eq!(
+            result.workbook.names[0].target,
+            NameTarget::Range(marksheet_model::SheetRange {
+                sheet: sheet("data"),
+                range: range("C3:C3"),
+            })
+        );
+        assert_undo(&result, source);
     }
 
     #[test]

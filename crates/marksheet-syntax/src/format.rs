@@ -586,7 +586,7 @@ fn format_arguments(name: &str, arguments: &str, canonicalize_formulas: bool) ->
     match name {
         "name" => arguments.split_once(" = ").map_or_else(
             || arguments.to_owned(),
-            |(id, target)| format!("{id} = {}", canonical_target(target.trim())),
+            |(id, target)| format!("{id} = {}", canonical_name_target(target.trim())),
         ),
         "fill" => split_target_and_rest(arguments).map_or_else(
             || arguments.to_owned(),
@@ -715,6 +715,30 @@ fn canonical_json_string(value: &str) -> String {
         .unwrap_or_else(|| value.to_owned())
 }
 
+/// Canonicalizes a `@name` target, whose spelling carries the reference's
+/// kind rather than merely locating cells.
+///
+/// `sheet!A1` declares a scalar named cell, while `sheet!A1:A1` declares a
+/// one-cell named range that still yields `#VALUE!` in scalar position (SPEC
+/// section 13.4). Collapsing the second spelling through `Display for Range`
+/// the way [`canonical_target`] does would rewrite the declaration into a
+/// named cell, so formatting would change what the workbook means. An
+/// `@apply`, `@fill`, or anchor target carries no such kind and keeps the
+/// collapsed canonical spelling.
+fn canonical_name_target(target: &str) -> String {
+    if let Some((sheet, reference)) = target.split_once('!') {
+        // Cell syntax is tried first, matching how names are lowered, so only
+        // a target that is not already a plain coordinate is spelled out as a
+        // range.
+        if Coordinate::parse(reference).is_err() {
+            if let Ok(range) = Range::parse(reference) {
+                return format!("{sheet}!{}:{}", range.start, range.end);
+            }
+        }
+    }
+    canonical_target(target)
+}
+
 fn canonical_target(target: &str) -> String {
     if let Some((sheet, range)) = target.split_once('!') {
         if let Ok(range) = Range::parse(range) {
@@ -801,10 +825,24 @@ fn text(source: &[u8], span: crate::cst::Span) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use marksheet_model::{SheetItem, Value};
+    use marksheet_model::{NameId, NameTarget, SheetItem, Value};
 
     use super::{canonical_property_value, canonicalize};
     use crate::parse;
+
+    /// The declared name targets of a document, in identifier order. This is
+    /// the semantic axis a canonical rewrite must not disturb.
+    fn name_targets(source: &[u8]) -> Vec<(NameId, NameTarget)> {
+        let mut targets = parse(source)
+            .workbook
+            .expect("valid document lowers to a workbook")
+            .names
+            .iter()
+            .map(|name| (name.id.clone(), name.target.clone()))
+            .collect::<Vec<_>>();
+        targets.sort_by(|left, right| left.0.cmp(&right.0));
+        targets
+    }
 
     fn canonical(source: &[u8]) -> Vec<u8> {
         let document = parse(source);
@@ -826,6 +864,53 @@ mod tests {
             !parse(text.as_bytes()).has_errors(),
             "canonical formatting must not invalidate a valid workbook: {text}"
         );
+    }
+
+    /// A `@name` target's spelling is its kind (SPEC section 13.4): `data!A1`
+    /// declares a scalar named cell and `data!A1:A1` a one-cell named range
+    /// that still yields `#VALUE!` in scalar position. Canonical formatting
+    /// may upper-case a target but must not collapse the range spelling, which
+    /// would rewrite what the workbook computes. An `@apply` target carries no
+    /// such kind and keeps the collapsed spelling.
+    #[test]
+    fn canonical_formatting_preserves_a_one_cell_named_range() {
+        let source = b"#!marksheet 0.1\n@name one_range = data!a1:a1\n@name one_cell = data!a1\n@name wide = data!a1:b2\n@style money bold=true\n\n@sheet data \"Data\"\n@apply a1:a1 money\n@block A1 csv\nValue\n1\n@end\n";
+
+        let formatted = canonical(source);
+        let text = String::from_utf8(formatted.clone()).expect("canonical output is UTF-8");
+
+        assert!(text.contains("@name one_range = data!A1:A1\n"), "{text}");
+        assert!(text.contains("@name one_cell = data!A1\n"), "{text}");
+        assert!(text.contains("@name wide = data!A1:B2\n"), "{text}");
+        // A style application covers the same cells under either spelling, so
+        // it keeps the collapsed canonical form.
+        assert!(text.contains("@apply A1 money\n"), "{text}");
+
+        let reparsed = parse(&formatted);
+        assert!(!reparsed.has_errors(), "{text}");
+        let names = reparsed.workbook.expect("valid workbook").names;
+        for name in &names {
+            let expected_range = name.id.as_str() != "one_cell";
+            assert_eq!(
+                matches!(name.target, NameTarget::Range(_)),
+                expected_range,
+                "{} kept the wrong kind: {text}",
+                name.id
+            );
+        }
+    }
+
+    /// Formatting a workbook must be semantics-preserving and stable, so the
+    /// declared name targets survive the rewrite unchanged and a second pass
+    /// changes nothing.
+    #[test]
+    fn canonical_name_target_formatting_is_semantics_preserving_and_idempotent() {
+        let source = b"#!marksheet 0.1\n@name one_range = data!a1:a1\n@name one_cell = data!a1\n@sheet data \"Data\"\n@block A1 csv\nValue\n1\n@end\n";
+
+        let formatted = canonical(source);
+
+        assert_eq!(name_targets(source), name_targets(&formatted));
+        assert_eq!(canonical(&formatted), formatted);
     }
 
     #[test]
