@@ -1,0 +1,164 @@
+{
+  "completeness": {
+    "calculation_complete": true,
+    "rendering_complete": true
+  },
+  "diagnostics": [],
+  "schema": "marksheet.conformance-projection@1",
+  "source": {
+    "byte_length": 122,
+    "physical_lines": [
+      {
+        "content_span": [
+          0,
+          15
+        ],
+        "ending": "lf",
+        "span": [
+          0,
+          16
+        ]
+      },
+      {
+        "content_span": [
+          16,
+          44
+        ],
+        "ending": "lf",
+        "span": [
+          16,
+          45
+        ]
+      },
+      {
+        "content_span": [
+          45,
+          77
+        ],
+        "ending": "lf",
+        "span": [
+          45,
+          78
+        ]
+      },
+      {
+        "content_span": [
+          78,
+          96
+        ],
+        "ending": "lf",
+        "span": [
+          78,
+          97
+        ]
+      },
+      {
+        "content_span": [
+          97,
+          110
+        ],
+        "ending": "lf",
+        "span": [
+          97,
+          111
+        ]
+      },
+      {
+        "content_span": [
+          111,
+          116
+        ],
+        "ending": "lf",
+        "span": [
+          111,
+          117
+        ]
+      },
+      {
+        "content_span": [
+          117,
+          121
+        ],
+        "ending": "lf",
+        "span": [
+          117,
+          122
+        ]
+      }
+    ],
+    "sha256": "fd8a77f8effc54149ced726ec5d265eaf2f3dcde237546480309aade2c9fb2b2"
+  },
+  "workbook": {
+    "book": null,
+    "capabilities": [],
+    "extensions": [],
+    "names": [
+      {
+        "id": "summary_cell",
+        "span": [
+          16,
+          44
+        ],
+        "target": "data!A1"
+      },
+      {
+        "id": "summary_range",
+        "span": [
+          45,
+          77
+        ],
+        "target": "data!A1:A1"
+      }
+    ],
+    "settings": {
+      "formula_profile": "portable-a1@1",
+      "locale": "en-US",
+      "timezone": "UTC"
+    },
+    "sheets": [
+      {
+        "id": "data",
+        "items": [
+          {
+            "anchor": {
+              "column": 1,
+              "row": 1
+            },
+            "body_span": [
+              111,
+              117
+            ],
+            "kind": "block",
+            "rows": [
+              [
+                {
+                  "source": {
+                    "raw": "Value",
+                    "span": [
+                      111,
+                      116
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Value"
+                  }
+                }
+              ]
+            ],
+            "span": [
+              97,
+              110
+            ]
+          }
+        ],
+        "label": "Data",
+        "span": [
+          78,
+          96
+        ]
+      }
+    ],
+    "styles": []
+  }
+}

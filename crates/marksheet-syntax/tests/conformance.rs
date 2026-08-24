@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use marksheet_model::{Coordinate, Severity, SheetItem, Value};
+use marksheet_model::{Coordinate, Severity, SheetItem, Value, Workbook};
 use marksheet_syntax::{canonicalize, lossless_bytes, parse};
 
 // The semantic axis a canonical rewrite must preserve, compiled from the
@@ -123,17 +123,16 @@ fn opaque_payload_ranges(document: &marksheet_syntax::ParsedDocument) -> Vec<(us
         .collect()
 }
 
-/// Whether the byte at `offset` belongs to an opaque payload.
+/// Whether `offset` falls inside one of the half-open `[start, end)` opaque
+/// payload ranges.
+///
+/// The two questions asked of an offset are the same question. Of an existing
+/// byte, it is whether that byte is payload data. Of an insertion point, it is
+/// whether a byte inserted there extends the payload rather than disturbing the
+/// structure around it — and `end` is the offset of the structural `@end`
+/// line's first byte, so inserting at the end bound rewrites structure and the
+/// bound is excluded either way.
 fn is_inside_opaque_payload(ranges: &[(usize, usize)], offset: usize) -> bool {
-    ranges
-        .iter()
-        .any(|&(start, end)| offset >= start && offset < end)
-}
-
-/// Whether inserting a byte at `offset` extends an opaque payload without
-/// disturbing the structure around it. Inserting at the end bound changes the
-/// first byte of the structural `@end` line, so that boundary is excluded.
-fn extends_opaque_payload(ranges: &[(usize, usize)], offset: usize) -> bool {
     ranges
         .iter()
         .any(|&(start, end)| offset >= start && offset < end)
@@ -211,24 +210,32 @@ fn assert_canonicalizes_cleanly(path: &Path, original: &[u8]) {
     // markerless document's cell values are destroyed by a form change. SPEC
     // section 18 permits canonicalization to change spelling only, so the
     // last check is that the document still lowers to the same workbook.
-    assert_eq!(
-        document_semantics(&document, path, "source"),
-        document_semantics(&reparsed, path, "canonical output"),
-        "canonicalizing {} must preserve the workbook it lowers to",
-        path.display()
+    let source_text = String::from_utf8_lossy(original);
+    let canonical_text = String::from_utf8_lossy(&canonical);
+    semantics::assert_semantics_preserved(
+        &format!("canonicalizing {}", path.display()),
+        &semantics::SemanticSide {
+            label: "source",
+            source: Some(source_text.as_ref()),
+            workbook: lowered_workbook(&document, path, "source"),
+        },
+        &semantics::SemanticSide {
+            label: "canonical output",
+            source: Some(canonical_text.as_ref()),
+            workbook: lowered_workbook(&reparsed, path, "canonical output"),
+        },
     );
 }
 
-fn document_semantics(
-    document: &marksheet_syntax::ParsedDocument,
+fn lowered_workbook<'a>(
+    document: &'a marksheet_syntax::ParsedDocument,
     path: &Path,
     description: &str,
-) -> Vec<String> {
-    let workbook = document
+) -> &'a Workbook {
+    document
         .workbook
         .as_ref()
-        .unwrap_or_else(|| panic!("{} {description} must lower to a workbook", path.display()));
-    semantics::workbook_semantics(workbook)
+        .unwrap_or_else(|| panic!("{} {description} must lower to a workbook", path.display()))
 }
 
 #[test]
@@ -293,6 +300,46 @@ fn canonicalization_preserves_the_kind_of_a_one_cell_named_range() {
     assert_canonicalizes_cleanly(Path::new("<one-cell named range>"), source);
 }
 
+/// SPEC section 18 item 12 is the only canonical rewrite that reaches inside an
+/// opaque payload, and nothing in the corpus spells a payload with CRLF line
+/// endings: `tests/roundtrip/crlf_input.ms` declares no `@extension`, and every
+/// checked payload is already LF.
+///
+/// This shape cannot be a corpus fixture.
+/// `a_lone_carriage_return_is_diagnosed_unless_it_is_opaque_payload_data`
+/// injects a carriage return at every byte offset of every valid fixture, and
+/// injecting one before a payload CRLF spells `\r\r\n`. Item 12 has no
+/// idempotent answer for that byte sequence: normalizing the CRLF leaves the
+/// lone carriage return adjacent to the new LF, so a second canonicalization
+/// reads it as a CRLF and deletes a payload byte item 12 promises to preserve.
+/// The rewrite is pinned here instead, over payload bytes the injection sweep
+/// does not reach.
+#[test]
+fn canonicalization_normalizes_a_payload_crlf_and_keeps_other_payload_bytes() {
+    let source = b"#!marksheet 0.1\n\
+                   @use archive@1\n\
+                   @extension archive@1 \"crlf_payload\"\n\
+                   first=1\r\n\
+                   lone\rbyte\n\
+                   @end\n\
+                   \n\
+                   @sheet data \"Data\"\n\
+                   @block A1 csv\n\
+                   Value\n\
+                   @end\n";
+    assert_canonicalizes_cleanly(Path::new("<CRLF extension payload>"), source);
+
+    let canonical = canonicalize(&parse(source)).expect("CRLF payload canonicalizes");
+    assert!(
+        !canonical.windows(2).any(|pair| pair == b"\r\n"),
+        "item 12 normalizes every payload CRLF to LF"
+    );
+    assert!(
+        canonical.contains(&b'\r'),
+        "item 12 preserves every other payload byte, including a lone carriage return"
+    );
+}
+
 #[test]
 fn all_valid_fixtures_are_lossless_and_canonicalizable() {
     let mut fixtures = fixture_paths("tests/conformance/valid");
@@ -340,7 +387,9 @@ fn a_lone_carriage_return_is_diagnosed_unless_it_is_opaque_payload_data() {
                 "{} must stay byte-identical after a carriage return at byte {offset}",
                 path.display()
             );
-            if extends_opaque_payload(&payloads, offset) {
+            // Ranges from the unmutated input, so this asks whether the
+            // inserted byte lands in a payload rather than in structure.
+            if is_inside_opaque_payload(&payloads, offset) {
                 assert!(
                     !document.has_errors(),
                     "{} must accept a carriage return at byte {offset} as opaque payload data: {:?}",

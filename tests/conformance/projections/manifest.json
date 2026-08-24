@@ -252,6 +252,11 @@
       "source": "tests/conformance/valid/markdown_table.ms"
     },
     {
+      "id": "tests/conformance/valid/one_cell_named_range",
+      "projection": "one_cell_named_range.json",
+      "source": "tests/conformance/valid/one_cell_named_range.ms"
+    },
+    {
       "id": "tests/conformance/valid/sparse_blocks",
       "projection": "sparse_blocks.json",
       "source": "tests/conformance/valid/sparse_blocks.ms"

@@ -159,11 +159,19 @@ fn assert_extended_output_readmits(document: &ParsedDocument, output: &[u8]) {
         );
         return;
     };
-    assert_eq!(
-        crate::semantics::workbook_semantics(before),
-        crate::semantics::workbook_semantics(after),
-        "canonical formatting changed the workbook of {:?} into {printed:?}",
-        String::from_utf8_lossy(document.source_bytes())
+    let source = String::from_utf8_lossy(document.source_bytes());
+    crate::semantics::assert_semantics_preserved(
+        "canonical formatting",
+        &crate::semantics::SemanticSide {
+            label: "source",
+            source: Some(source.as_ref()),
+            workbook: before,
+        },
+        &crate::semantics::SemanticSide {
+            label: "canonical output",
+            source: Some(printed.as_ref()),
+            workbook: after,
+        },
     );
 }
 

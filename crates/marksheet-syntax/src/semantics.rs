@@ -18,10 +18,12 @@
 //! extension payload (item 12). Two fingerprints therefore differ precisely
 //! when canonicalization changed the workbook.
 //!
-//! One definition serves two callers so the gate inside the formatter and the
-//! gate over the fixture corpus cannot drift: `format::canonicalize`'s debug
-//! admission assertion, and `tests/conformance.rs`, which compiles this file
-//! directly by path rather than widening the crate's public API.
+//! One definition serves every caller so the gates cannot drift apart:
+//! `format::canonicalize`'s debug admission assertion, the matching assertion
+//! in `serialize::serialize_workbook`, and `tests/conformance.rs`, which
+//! compiles this file directly by path rather than widening the crate's public
+//! API. [`assert_semantics_preserved`] is the one way all three report a
+//! difference, so a failure reads the same wherever it comes from.
 
 use marksheet_calc::{
     formula::{ParseLimits, format_formula, parse as parse_formula},
@@ -207,4 +209,91 @@ fn canonical_formula(source: &str, canonicalize_formulas: bool) -> String {
 /// fingerprint on both sides.
 fn canonical_payload(payload: &str) -> String {
     payload.replace("\r\n", "\n")
+}
+
+/// One side of an [`assert_semantics_preserved`] comparison.
+pub(crate) struct SemanticSide<'a> {
+    /// The name a failure message gives this side.
+    pub(crate) label: &'a str,
+    /// The source this side lowered from, when the caller has one. A workbook
+    /// handed to `serialize_workbook` was built in memory and has none.
+    pub(crate) source: Option<&'a str>,
+    /// The lowered workbook whose fingerprint is compared.
+    pub(crate) workbook: &'a Workbook,
+}
+
+/// The number of characters of each side's source a failure message prints.
+///
+/// The differing entry names the defect; the sources are there only to
+/// identify the document it came from. Printing both fingerprints and both
+/// documents in full — what `assert_eq!` does — turns a panic on a large
+/// workbook into megabytes of output, which is how a real failure gets
+/// scrolled past rather than read.
+const SOURCE_EXCERPT_CHARS: usize = 320;
+
+/// Asserts that a rewrite preserved [`workbook_semantics`], reporting the first
+/// entry the two sides disagree on rather than both fingerprints in full.
+///
+/// # Panics
+///
+/// Panics when the two sides lower to different workbooks on that axis.
+pub(crate) fn assert_semantics_preserved(
+    context: &str,
+    before: &SemanticSide<'_>,
+    after: &SemanticSide<'_>,
+) {
+    let before_lines = workbook_semantics(before.workbook);
+    let after_lines = workbook_semantics(after.workbook);
+    let Some(index) = first_difference(&before_lines, &after_lines) else {
+        return;
+    };
+    panic!(
+        "{context} changed the workbook it lowers to.\n\
+         first difference at entry {index}; {before_label} has {before_count} \
+         entries, {after_label} has {after_count}\n\
+         {before_label} entry: {before_entry}\n\
+         {after_label} entry: {after_entry}\n\
+         {before_label}: {before_source}\n\
+         {after_label}: {after_source}",
+        before_label = before.label,
+        after_label = after.label,
+        before_count = before_lines.len(),
+        after_count = after_lines.len(),
+        before_entry = entry_image(&before_lines, index),
+        after_entry = entry_image(&after_lines, index),
+        before_source = source_excerpt(before.source),
+        after_source = source_excerpt(after.source),
+    );
+}
+
+/// The index of the first entry two fingerprints disagree on, counting an
+/// entry only one side has as a disagreement at that index.
+fn first_difference(before: &[String], after: &[String]) -> Option<usize> {
+    let shared = before.len().min(after.len());
+    (0..shared)
+        .find(|&index| before[index] != after[index])
+        .or_else(|| (before.len() != after.len()).then_some(shared))
+}
+
+fn entry_image(lines: &[String], index: usize) -> String {
+    lines.get(index).map_or_else(
+        || "<no entry at this index>".to_owned(),
+        |line| format!("{line:?}"),
+    )
+}
+
+/// Renders a bounded, quoted excerpt of one side's source.
+fn source_excerpt(source: Option<&str>) -> String {
+    let Some(source) = source else {
+        return "<no source text>".to_owned();
+    };
+    let head = source
+        .char_indices()
+        .nth(SOURCE_EXCERPT_CHARS)
+        .map_or(source, |(end, _)| &source[..end]);
+    if head.len() == source.len() {
+        format!("{head:?}")
+    } else {
+        format!("{head:?} ... ({} bytes total)", source.len())
+    }
 }

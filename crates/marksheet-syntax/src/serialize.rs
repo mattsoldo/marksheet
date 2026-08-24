@@ -100,8 +100,51 @@ pub fn serialize_workbook(workbook: &Workbook) -> Result<Vec<u8>, Vec<Diagnostic
             "workbook cannot be represented as Draft 0.1 source without changing its semantics",
         )]);
     }
+    #[cfg(debug_assertions)]
+    assert_output_preserves_semantics(&expected, &reparsed, &output);
 
     Ok(output)
+}
+
+/// Re-checks the admitted round trip on the semantic axis
+/// [`crate::semantics::workbook_semantics`] defines.
+///
+/// The equality above is the production gate; unrepresentable hand-built IR
+/// actually fails earlier still, through `write_workbook`'s own diagnostics or
+/// the reparse-error branch. Running this assertion last simply means it only
+/// ever sees output that has already passed every representability check, so
+/// a panic here can only mean a semantic gap those checks admit. What it leaves open is that `Workbook`'s derived
+/// `PartialEq` is not exact for two `Value` variants (SPEC section 13.3, and
+/// the rule `marksheet-edit/src/value_equality.rs` documents): `f64` folds
+/// `-0.0` into `0.0`, which section 11.1 gives a distinct canonical spelling,
+/// and `time::OffsetDateTime` compares instants alone, so output that dropped a
+/// stored UTC offset compares equal to the workbook it lost it from. Both are
+/// silent losses of authored meaning that this axis reports.
+///
+/// The `debug_assertions` rationale is `format::canonicalize`'s.
+/// `serialize_workbook` is a production path — the CLI reaches it through
+/// `serialize_imported_workbook` on every XLSX import — so a third pass over
+/// the workbook is cost paid by real conversions, and a difference the equality
+/// above admitted is a defect in this module rather than a document diagnostic.
+#[cfg(debug_assertions)]
+fn assert_output_preserves_semantics(expected: &Workbook, reparsed: &Workbook, output: &[u8]) {
+    // `expected` rather than the caller's workbook: origins are stripped on
+    // both sides, so neither carries the authored-`@book` bit that
+    // `workbook_semantics` reads, and serialization always writes `@book`.
+    let printed = String::from_utf8_lossy(output);
+    crate::semantics::assert_semantics_preserved(
+        "serializing a semantic workbook",
+        &crate::semantics::SemanticSide {
+            label: "workbook",
+            source: None,
+            workbook: expected,
+        },
+        &crate::semantics::SemanticSide {
+            label: "serialized output",
+            source: Some(printed.as_ref()),
+            workbook: reparsed,
+        },
+    );
 }
 
 #[derive(Default)]
