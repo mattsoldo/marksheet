@@ -616,16 +616,29 @@ fn format_extension(
     output.extend_from_slice(b"@end\n");
 }
 
-/// Rewrites CRLF to LF inside an opaque extension payload and copies every
-/// other byte verbatim.
+/// Rewrites an isolated CRLF to LF inside an opaque extension payload and
+/// copies every other byte verbatim.
 ///
-/// SPEC section 18 item 12 normalizes only CRLF here; a lone carriage return is
-/// unknown payload data that SPEC section 17 requires a lossless editor to keep
-/// byte-for-byte, so canonical output must not rewrite it either.
+/// SPEC section 18 item 12 normalizes only an isolated CRLF here — one whose
+/// carriage return is not itself immediately preceded by a carriage return. A
+/// lone carriage return is unknown payload data that SPEC section 17 requires a
+/// lossless editor to keep byte-for-byte, so canonical output must not rewrite
+/// it either, and `\r\r\n` is a lone carriage return followed by CRLF.
+/// Rewriting that CRLF would leave the surviving carriage return against the
+/// new LF, so a second canonicalization would read the pair as a line ending
+/// and delete a payload byte item 12 promises to preserve. Skipping it is what
+/// makes this function idempotent: the bytes it emits never contain an isolated
+/// CRLF for a second pass to rewrite.
+///
+/// The payload always begins just after a directive's terminating LF, so an
+/// opening CRLF at index zero is never preceded by a carriage return.
 fn normalize_line_endings(output: &mut Vec<u8>, bytes: &[u8]) {
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+        let isolated_crlf = bytes[index] == b'\r'
+            && bytes.get(index + 1) == Some(&b'\n')
+            && (index == 0 || bytes[index - 1] != b'\r');
+        if isolated_crlf {
             output.push(b'\n');
             index += 2;
         } else {

@@ -25,8 +25,10 @@ Diagnostic contract for this corpus:
 - `MS3103`: undeclared opaque extension instance (warning)
 
 `valid/all_core.ms` is the broad core-language fixture. The focused fixtures
-cover CSV edge cases (including CRLF input) and sparse coordinates. The invalid
-files are deliberately small so a diagnostic regression is easy to localize.
+cover CSV edge cases (including CRLF input), an opaque `@extension` payload
+spelled with CRLF inside an otherwise LF document, and sparse coordinates. The
+invalid files are deliberately small so a diagnostic regression is easy to
+localize.
 
 This corpus deliberately carries no lone `CR` source. Every file here is also
 projected by the independent Python consumer in `conformance/python`, whose
@@ -41,5 +43,17 @@ tests and CLI tests, and, corpus-independently, by the
 `crates/marksheet-syntax/tests/conformance.rs`, which injects a lone `CR` at
 every byte offset of every fixture here. A lone `CR` inside an opaque
 `@extension` payload is *not* an error: SPEC sections 17 and 18 item 12 keep
-unknown payload bytes and normalize only CRLF there, so that case lives in
-`tests/extensions/opaque_payload_carriage_return.json`.
+unknown payload bytes and normalize only an *isolated* CRLF there, so that case
+lives in `tests/extensions/opaque_payload_carriage_return.json`.
+
+`valid/extension_payload_crlf.ms` carries the payload-CRLF half of item 12, and
+carries no lone `CR`, so both implementations project it identically. Its
+pathological neighbour `\r\r\n` cannot join it for the same reason: the Python
+consumer reads the first `CR` as a lone one and reports `MS1101`. That shape is
+pinned in `crates/marksheet-syntax/tests/conformance.rs` instead, by
+`canonicalization_keeps_a_payload_carriage_return_run_whole_and_idempotent`.
+The injection sweep still reaches it from this corpus — inserting a `CR` before
+this fixture's payload CRLF spells exactly `\r\r\n` — which is why item 12
+exempts a CRLF that follows a carriage return: without that exemption
+canonicalization would delete a payload byte on its second pass, and this
+fixture could not exist.

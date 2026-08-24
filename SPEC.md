@@ -31,7 +31,9 @@ An implementation can conform as a parser, calculator, editor, or renderer; see
   filename.
 - A Marksheet document MUST be UTF-8.
 - A UTF-8 byte-order mark is not permitted.
-- Parsers MUST accept LF and CRLF input. Canonical output MUST use LF.
+- Parsers MUST accept LF and CRLF input. Canonical output MUST use LF
+  outside opaque extension payload bytes, whose line endings section 18
+  item 12 governs.
 - Canonical output MUST end with exactly one newline. In bare CSV, a blank
   trailing record is represented by an additional record-ending newline before
   that final terminator; canonicalization MUST retain those record boundaries.
@@ -1215,7 +1217,8 @@ or `@end` terminator.
 Canonical output for an extended document MUST:
 
 1. Use UTF-8 without a byte-order mark.
-2. Use LF line endings and one final newline.
+2. Use LF line endings outside opaque extension payload bytes, and one final
+   newline.
 3. Write the normalized version header first.
 4. Use one blank line between top-level declarations and sheet sections.
 5. Use lowercase directive names and identifiers.
@@ -1231,10 +1234,19 @@ Canonical output for an extended document MUST:
 11. Normalize directive whitespace and values. Implementations limited to
     Milestone 1 MAY preserve formula-body spelling; a Milestone 2 canonicalizer
     MUST use the formula rules below.
-12. Normalize CRLF line endings to LF in opaque extension payloads while
-    preserving all other payload bytes.
+12. Normalize isolated CRLF line endings to LF in opaque extension payloads
+    while preserving all other payload bytes. A CRLF is isolated when its
+    carriage return is not itself immediately preceded, within the payload,
+    by a carriage return.
 13. Exclude save times, generator versions, random IDs, and other volatile
     metadata unless explicitly authored as extension data.
+
+Item 12 is scoped to isolated CRLF because normalizing a CRLF that follows a
+carriage return would leave that carriage return against the new LF, and a
+second canonicalization would read the pair as a line ending and delete a
+payload byte the item promises to preserve. Leaving the run whole is what
+makes canonical output idempotent for every payload, and it is the one place
+canonical output may retain a CRLF.
 
 For `portable-a1@1`, canonical formula output MUST be produced from the parsed
 AST and MUST:

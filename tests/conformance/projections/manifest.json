@@ -242,6 +242,11 @@
       "source": "tests/conformance/valid/csv_edge_cases.ms"
     },
     {
+      "id": "tests/conformance/valid/extension_payload_crlf",
+      "projection": "extension_payload_crlf.json",
+      "source": "tests/conformance/valid/extension_payload_crlf.ms"
+    },
+    {
       "id": "tests/conformance/valid/header_like_comments",
       "projection": "header_like_comments.json",
       "source": "tests/conformance/valid/header_like_comments.ms"

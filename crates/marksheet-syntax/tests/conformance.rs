@@ -301,19 +301,11 @@ fn canonicalization_preserves_the_kind_of_a_one_cell_named_range() {
 }
 
 /// SPEC section 18 item 12 is the only canonical rewrite that reaches inside an
-/// opaque payload, and nothing in the corpus spells a payload with CRLF line
-/// endings: `tests/roundtrip/crlf_input.ms` declares no `@extension`, and every
-/// checked payload is already LF.
-///
-/// This shape cannot be a corpus fixture.
-/// `a_lone_carriage_return_is_diagnosed_unless_it_is_opaque_payload_data`
-/// injects a carriage return at every byte offset of every valid fixture, and
-/// injecting one before a payload CRLF spells `\r\r\n`. Item 12 has no
-/// idempotent answer for that byte sequence: normalizing the CRLF leaves the
-/// lone carriage return adjacent to the new LF, so a second canonicalization
-/// reads it as a CRLF and deletes a payload byte item 12 promises to preserve.
-/// The rewrite is pinned here instead, over payload bytes the injection sweep
-/// does not reach.
+/// opaque payload. `tests/conformance/valid/extension_payload_crlf.ms` carries
+/// the corpus half of that coverage; this pins the half a checked fixture
+/// cannot carry, because a lone carriage return anywhere in an extended source
+/// is an `MS1101` error to the independent Python consumer that projects every
+/// corpus file — the divergence `tests/conformance/README.md` records.
 #[test]
 fn canonicalization_normalizes_a_payload_crlf_and_keeps_other_payload_bytes() {
     let source = b"#!marksheet 0.1\n\
@@ -332,11 +324,74 @@ fn canonicalization_normalizes_a_payload_crlf_and_keeps_other_payload_bytes() {
     let canonical = canonicalize(&parse(source)).expect("CRLF payload canonicalizes");
     assert!(
         !canonical.windows(2).any(|pair| pair == b"\r\n"),
-        "item 12 normalizes every payload CRLF to LF"
+        "item 12 normalizes an isolated payload CRLF to LF"
     );
     assert!(
         canonical.contains(&b'\r'),
         "item 12 preserves every other payload byte, including a lone carriage return"
+    );
+}
+
+/// SPEC section 18 item 12 exempts a CRLF whose carriage return follows another
+/// carriage return, and `\r\r\n` is the byte sequence that exemption exists
+/// for: normalizing its CRLF would leave the surviving carriage return against
+/// the new LF, so a second canonicalization would read the pair as a line
+/// ending and delete a payload byte item 12 promises to preserve.
+///
+/// This is not a hypothetical shape.
+/// `a_lone_carriage_return_is_diagnosed_unless_it_is_opaque_payload_data`
+/// manufactures it from every payload CRLF in the corpus, so the exemption is
+/// what lets `extension_payload_crlf.ms` be a fixture at all.
+#[test]
+fn canonicalization_keeps_a_payload_carriage_return_run_whole_and_idempotent() {
+    let source = b"#!marksheet 0.1\n\
+                   @use archive@1\n\
+                   @extension archive@1 \"cr_run\"\n\
+                   run\r\r\n\
+                   tail\r\n\
+                   @end\n\
+                   \n\
+                   @sheet data \"Data\"\n\
+                   @block A1 csv\n\
+                   Value\n\
+                   @end\n";
+    assert_canonicalizes_cleanly(Path::new("<carriage-return run payload>"), source);
+
+    let canonical = canonicalize(&parse(source)).expect("carriage-return run canonicalizes");
+    let payload = b"run\r\r\ntail\n";
+    assert!(
+        canonical
+            .windows(payload.len())
+            .any(|window| window == payload),
+        "item 12 keeps a carriage-return run whole while normalizing the isolated CRLF beside it"
+    );
+    // Idempotence is what the exemption buys, and it is the property the old
+    // rule lost: a second pass must not consume the run's trailing CRLF.
+    let twice = canonicalize(&parse(&canonical)).expect("canonical output canonicalizes again");
+    assert_eq!(twice, canonical);
+}
+
+/// The corpus half of item 12: a checked fixture whose opaque payload is
+/// spelled with CRLF while every structural byte around it is LF, so canonical
+/// output has to rewrite the payload and nothing else.
+#[test]
+fn extension_payload_crlf_fixture_normalizes_only_its_payload_line_endings() {
+    let path = repository_root().join("tests/conformance/valid/extension_payload_crlf.ms");
+    let input = source(&path);
+    assert!(
+        input.windows(2).any(|bytes| bytes == b"\r\n"),
+        "fixture must still carry the CRLF payload it exists for"
+    );
+    let canonical = canonicalize(&parse(&input)).expect("valid CRLF payload fixture canonicalizes");
+    assert!(
+        !canonical.contains(&b'\r'),
+        "every payload CRLF in this fixture is isolated, so canonical output is all LF"
+    );
+    assert!(
+        canonical
+            .windows(b"owner=finance\n\n  stable=true\n".len())
+            .any(|window| window == b"owner=finance\n\n  stable=true\n"),
+        "item 12 rewrites the line endings and preserves every other payload byte"
     );
 }
 

@@ -7,8 +7,8 @@ use marksheet_calc::{
 use marksheet_model::{
     ApplyTarget, Block, ByteSpan, Cell, ColumnGeometry, Coordinate, Diagnostic, Extension,
     ExtensionId, FillTarget, FormulaSource, HorizontalAlignment, LabeledSpan, NameTarget,
-    NumberFormat, Range, RowGeometry, Severity, SheetItem, StyleProperties, TableRegion, Value,
-    VerticalAlignment, Workbook, canonical_number,
+    NumberFormat, Range, RowGeometry, Severity, Sheet, SheetItem, StyleProperties, TableRegion,
+    Value, VerticalAlignment, Workbook, canonical_number,
 };
 use time::format_description::well_known::Rfc3339;
 
@@ -94,7 +94,7 @@ pub fn serialize_workbook(workbook: &Workbook) -> Result<Vec<u8>, Vec<Diagnostic
     canonicalize_ir(&mut expected)?;
     strip_origins(&mut expected);
     strip_origins(&mut reparsed);
-    if expected != reparsed {
+    if !exact_workbooks_equal(&expected, &reparsed) {
         return Err(vec![serialization_error(
             "MS2201",
             "workbook cannot be represented as Draft 0.1 source without changing its semantics",
@@ -106,20 +106,111 @@ pub fn serialize_workbook(workbook: &Workbook) -> Result<Vec<u8>, Vec<Diagnostic
     Ok(output)
 }
 
+/// Compares two workbooks on everything `Workbook`'s derived `PartialEq`
+/// compares, plus the five fields where that derivation is not exact.
+///
+/// `f64`'s `PartialEq` folds `-0.0` into `0.0`, which SPEC section 11.1 gives a
+/// distinct canonical spelling, and `time::OffsetDateTime` compares instants
+/// alone, so output that dropped a stored UTC offset compares equal to the
+/// workbook it lost it from (SPEC section 13.3, and the rule
+/// `marksheet-edit/src/value_equality.rs` documents — that crate depends on this
+/// one, so the dependency cannot be taken in the other direction). Both are
+/// silent losses of authored meaning, and both must be refused in every build
+/// profile rather than only where debug assertions are compiled in.
+///
+/// The model holds an `f64` in `Value::Number`, `StyleProperties::font_size`,
+/// `ColumnGeometry::width`, and `RowGeometry::height`, and an `OffsetDateTime`
+/// in `Value::DateTime`. Nothing else the derivation reaches is inexact, so
+/// keeping the derived equality as the base is both the smaller change and the
+/// self-maintaining one: a field added to the model is compared the moment it
+/// is added, and only a new `f64` or `OffsetDateTime` needs a line here.
+///
+/// The derived equality runs first, so every walk below pairs corresponding
+/// elements of two structurally identical workbooks and may compare only the
+/// inexact field.
+fn exact_workbooks_equal(expected: &Workbook, reparsed: &Workbook) -> bool {
+    expected == reparsed
+        && expected
+            .styles
+            .iter()
+            .zip(&reparsed.styles)
+            .all(|(expected, reparsed)| {
+                exact_font_sizes_equal(expected.properties.font_size, reparsed.properties.font_size)
+            })
+        && expected
+            .sheets
+            .iter()
+            .zip(&reparsed.sheets)
+            .all(|(expected, reparsed)| exact_sheets_equal(expected, reparsed))
+}
+
+fn exact_font_sizes_equal(expected: Option<f64>, reparsed: Option<f64>) -> bool {
+    expected.map(f64::to_bits) == reparsed.map(f64::to_bits)
+}
+
+fn exact_sheets_equal(expected: &Sheet, reparsed: &Sheet) -> bool {
+    expected
+        .items
+        .iter()
+        .zip(&reparsed.items)
+        .all(|pair| match pair {
+            (SheetItem::Block(expected), SheetItem::Block(reparsed)) => {
+                exact_blocks_equal(expected, reparsed)
+            }
+            (SheetItem::Table(expected), SheetItem::Table(reparsed)) => {
+                exact_blocks_equal(&expected.block, &reparsed.block)
+            }
+            (SheetItem::ColumnGeometry(expected), SheetItem::ColumnGeometry(reparsed)) => {
+                expected.width.to_bits() == reparsed.width.to_bits()
+            }
+            (SheetItem::RowGeometry(expected), SheetItem::RowGeometry(reparsed)) => {
+                expected.height.to_bits() == reparsed.height.to_bits()
+            }
+            // `Fill`, `Apply`, and `Extension` carry no `f64` and no
+            // `OffsetDateTime`, so the derived equality already compared them
+            // exactly, as it did the item kinds themselves.
+            _ => true,
+        })
+}
+
+fn exact_blocks_equal(expected: &Block, reparsed: &Block) -> bool {
+    expected
+        .cells
+        .iter()
+        .flatten()
+        .zip(reparsed.cells.iter().flatten())
+        .all(|(expected, reparsed)| exact_values_equal(&expected.value, &reparsed.value))
+}
+
+fn exact_values_equal(expected: &Value, reparsed: &Value) -> bool {
+    match (expected, reparsed) {
+        (Value::Number(expected), Value::Number(reparsed)) => {
+            expected.to_bits() == reparsed.to_bits()
+        }
+        (Value::DateTime(expected), Value::DateTime(reparsed)) => {
+            expected.offset() == reparsed.offset()
+        }
+        // Every other variant is exact under the derived equality, which
+        // already compared this pair.
+        _ => true,
+    }
+}
+
 /// Re-checks the admitted round trip on the semantic axis
 /// [`crate::semantics::workbook_semantics`] defines.
 ///
-/// The equality above is the production gate; unrepresentable hand-built IR
-/// actually fails earlier still, through `write_workbook`'s own diagnostics or
-/// the reparse-error branch. Running this assertion last simply means it only
-/// ever sees output that has already passed every representability check, so
-/// a panic here can only mean a semantic gap those checks admit. What it leaves open is that `Workbook`'s derived
-/// `PartialEq` is not exact for two `Value` variants (SPEC section 13.3, and
-/// the rule `marksheet-edit/src/value_equality.rs` documents): `f64` folds
-/// `-0.0` into `0.0`, which section 11.1 gives a distinct canonical spelling,
-/// and `time::OffsetDateTime` compares instants alone, so output that dropped a
-/// stored UTC offset compares equal to the workbook it lost it from. Both are
-/// silent losses of authored meaning that this axis reports.
+/// [`exact_workbooks_equal`] is the production gate; unrepresentable hand-built
+/// IR actually fails earlier still, through `write_workbook`'s own diagnostics
+/// or the reparse-error branch. Running this assertion last simply means it
+/// only ever sees output that has already passed every representability check,
+/// so a panic here can only mean a semantic gap those checks admit.
+///
+/// The gap it was written for — the two `Value` variants the derived
+/// `PartialEq` folds — is now refused in every profile by
+/// [`exact_workbooks_equal`], which is strictly stricter than
+/// [`crate::semantics::workbook_semantics`] on every entry that axis renders.
+/// This assertion stays as the drift check between the two: it fires if the
+/// shared axis grows a field the production gate does not yet compare.
 ///
 /// The `debug_assertions` rationale is `format::canonicalize`'s.
 /// `serialize_workbook` is a production path — the CLI reaches it through
@@ -603,17 +694,26 @@ fn canonical_formula(
     format_formula(&parsed).map_err(|error| error.to_string())
 }
 
+/// Applies SPEC section 18 item 12 to an in-memory payload and rejects the two
+/// payload shapes Draft 0.1 source cannot carry.
+///
+/// Item 12 normalizes only an isolated CRLF — one whose carriage return is not
+/// itself immediately preceded by a carriage return — so `\r\r\n` survives
+/// whole, matching `format::normalize_line_endings` over the same bytes.
 fn canonical_extension_payload(payload: &str) -> Result<String, String> {
     if !payload.is_empty() && !payload.ends_with('\n') {
         return Err("non-empty extension payload must end at a physical line boundary".to_owned());
     }
     let mut normalized = String::with_capacity(payload.len());
     let mut characters = payload.chars().peekable();
+    let mut previous = None;
     while let Some(character) = characters.next() {
-        if character == '\r' && characters.next_if_eq(&'\n').is_some() {
+        if character == '\r' && previous != Some('\r') && characters.next_if_eq(&'\n').is_some() {
             normalized.push('\n');
+            previous = Some('\n');
         } else {
             normalized.push(character);
+            previous = Some(character);
         }
     }
     if normalized.split_terminator('\n').any(|line| line == "@end") {
@@ -826,6 +926,135 @@ mod tests {
         }
     }
 
+    fn workbook_with_cell(value: Value) -> Workbook {
+        Workbook {
+            sheets: vec![Sheet {
+                id: SheetId::parse("data").unwrap(),
+                label: "Data".to_owned(),
+                items: vec![SheetItem::Block(
+                    Block::new(coordinate(1, 1), vec![vec![cell(value)]]).unwrap(),
+                )],
+                origin: None,
+            }],
+            ..Workbook::default()
+        }
+    }
+
+    fn workbook_with_font_size(font_size: f64) -> Workbook {
+        let mut workbook = workbook_with_cell(Value::Blank);
+        workbook.styles = vec![Style {
+            id: StyleId::parse("note").unwrap(),
+            properties: StyleProperties {
+                font_size: Some(font_size),
+                ..StyleProperties::default()
+            },
+            origin: None,
+        }];
+        workbook
+    }
+
+    fn workbook_with_sheet_item(item: SheetItem) -> Workbook {
+        let mut workbook = workbook_with_cell(Value::Blank);
+        workbook.sheets[0].items.push(item);
+        workbook
+    }
+
+    /// The round-trip gate `serialize_workbook` applies in every build profile
+    /// must refuse a reparse that folded `-0` into `0` or dropped a stored UTC
+    /// offset.
+    ///
+    /// Before this predicate existed the gate was the derived `Workbook`
+    /// equality, which cannot see either loss, and the only check that could
+    /// was a `debug_assertions` assertion — so a release build shipped the
+    /// silent loss. A correct serializer round-trips both, so the defect cannot
+    /// be provoked through `serialize_workbook` from valid input; the evidence
+    /// is taken where the defect lands instead, on the comparison itself, which
+    /// makes the test profile-independent rather than `cfg`-gated to a build it
+    /// would otherwise never run in.
+    ///
+    /// Every pair below is a pair the derived equality reports as equal, which
+    /// is asserted first: without that the second assertion would prove nothing
+    /// about the gap being closed.
+    #[test]
+    fn the_production_round_trip_gate_refuses_what_derived_equality_folds() {
+        let utc = OffsetDateTime::parse("2026-08-16T14:30:00Z", &Rfc3339).unwrap();
+        let same_instant_in_london =
+            OffsetDateTime::parse("2026-08-16T15:30:00+01:00", &Rfc3339).unwrap();
+        let cases = [
+            (
+                "minus zero folded into zero",
+                workbook_with_cell(Value::Number(-0.0)),
+                workbook_with_cell(Value::Number(0.0)),
+            ),
+            (
+                "stored UTC offset dropped",
+                workbook_with_cell(Value::DateTime(same_instant_in_london)),
+                workbook_with_cell(Value::DateTime(utc)),
+            ),
+            (
+                "minus zero folded in a style font size",
+                workbook_with_font_size(-0.0),
+                workbook_with_font_size(0.0),
+            ),
+            (
+                "minus zero folded in a column width",
+                workbook_with_sheet_item(SheetItem::ColumnGeometry(ColumnGeometry {
+                    columns: ColumnRange::new(1, 1).unwrap(),
+                    width: -0.0,
+                    origin: None,
+                })),
+                workbook_with_sheet_item(SheetItem::ColumnGeometry(ColumnGeometry {
+                    columns: ColumnRange::new(1, 1).unwrap(),
+                    width: 0.0,
+                    origin: None,
+                })),
+            ),
+            (
+                "minus zero folded in a row height",
+                workbook_with_sheet_item(SheetItem::RowGeometry(RowGeometry {
+                    rows: RowRange::new(1, 1).unwrap(),
+                    height: -0.0,
+                    origin: None,
+                })),
+                workbook_with_sheet_item(SheetItem::RowGeometry(RowGeometry {
+                    rows: RowRange::new(1, 1).unwrap(),
+                    height: 0.0,
+                    origin: None,
+                })),
+            ),
+        ];
+
+        for (label, expected, reparsed) in cases {
+            assert_eq!(
+                expected, reparsed,
+                "{label}: the derived equality is what admitted this, so it must still fold it"
+            );
+            assert!(
+                !exact_workbooks_equal(&expected, &reparsed),
+                "{label}: the production gate must refuse a round trip that lost this"
+            );
+            assert!(
+                exact_workbooks_equal(&expected, &expected),
+                "{label}: an unchanged workbook must still compare equal"
+            );
+        }
+    }
+
+    /// The stricter gate must not turn a faithful round trip into `MS2201`: a
+    /// minus zero and a non-UTC offset both survive Draft 0.1 source, so both
+    /// still serialize.
+    #[test]
+    fn the_production_round_trip_gate_admits_a_faithful_minus_zero_and_offset() {
+        let workbook = workbook_with_cell(Value::Number(-0.0));
+        let output = serialize_workbook(&workbook).expect("minus zero is representable");
+        assert!(String::from_utf8_lossy(&output).contains("-0"));
+
+        let london = OffsetDateTime::parse("2026-08-16T15:30:00+01:00", &Rfc3339).unwrap();
+        let workbook = workbook_with_cell(Value::DateTime(london));
+        let output = serialize_workbook(&workbook).expect("a stored offset is representable");
+        assert!(String::from_utf8_lossy(&output).contains("+01:00"));
+    }
+
     fn workbook_with_formula_profile(formula_profile: &str) -> Workbook {
         Workbook {
             settings: WorkbookSettings {
@@ -873,6 +1102,7 @@ mod tests {
         for source in [
             include_bytes!("../../../tests/conformance/valid/all_core.ms").as_slice(),
             include_bytes!("../../../tests/conformance/valid/csv_edge_cases.ms").as_slice(),
+            include_bytes!("../../../tests/conformance/valid/extension_payload_crlf.ms").as_slice(),
             include_bytes!("../../../tests/conformance/valid/sparse_blocks.ms").as_slice(),
         ] {
             let options = ParseOptions {

@@ -14,7 +14,7 @@
 //! axis in between as an ordered fingerprint: each field a canonical rewrite
 //! must preserve, compared exactly, with the two rewrites section 18 licenses
 //! normalized identically on both sides — formula respelling under the
-//! portable profile (item 11) and CRLF normalization inside an opaque
+//! portable profile (item 11) and isolated-CRLF normalization inside an opaque
 //! extension payload (item 12). Two fingerprints therefore differ precisely
 //! when canonicalization changed the workbook.
 //!
@@ -204,11 +204,30 @@ fn canonical_formula(source: &str, canonicalize_formulas: bool) -> String {
 
 /// Applies the one payload rewrite SPEC section 18 item 12 licenses.
 ///
-/// Only CRLF is a line ending here. A lone carriage return is unknown payload
-/// data that section 17 requires to survive byte-for-byte, so it stays in the
-/// fingerprint on both sides.
+/// Only an isolated CRLF is a line ending here — one whose carriage return is
+/// not itself immediately preceded by a carriage return. A lone carriage return
+/// is unknown payload data that section 17 requires to survive byte-for-byte,
+/// so it stays in the fingerprint on both sides, and so does the CRLF that
+/// follows one: item 12 leaves `\r\r\n` intact because normalizing it is not
+/// idempotent. This mirrors `format::normalize_line_endings`, which this file
+/// cannot call for the same reason `canonical_formula` cannot call the
+/// formatter's.
 fn canonical_payload(payload: &str) -> String {
-    payload.replace("\r\n", "\n")
+    let mut normalized = String::with_capacity(payload.len());
+    let mut characters = payload.chars().peekable();
+    // The previous *input* character: consuming a CRLF pair leaves the LF as
+    // the predecessor of whatever follows it.
+    let mut previous = None;
+    while let Some(character) = characters.next() {
+        if character == '\r' && previous != Some('\r') && characters.next_if_eq(&'\n').is_some() {
+            normalized.push('\n');
+            previous = Some('\n');
+        } else {
+            normalized.push(character);
+            previous = Some(character);
+        }
+    }
+    normalized
 }
 
 /// One side of an [`assert_semantics_preserved`] comparison.
@@ -295,5 +314,19 @@ fn source_excerpt(source: Option<&str>) -> String {
         format!("{head:?}")
     } else {
         format!("{head:?} ... ({} bytes total)", source.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Pins the isolated-CRLF exemption for this copy of SPEC section 18
+    /// item 12 independently of the formatter's: a carriage-return run stays
+    /// whole while an isolated CRLF normalizes, and the result is a fixed
+    /// point.
+    #[test]
+    fn canonical_payload_keeps_a_carriage_return_run_whole() {
+        let once = super::canonical_payload("run\r\r\ntail\r\n");
+        assert_eq!(once, "run\r\r\ntail\n");
+        assert_eq!(super::canonical_payload(&once), once);
     }
 }

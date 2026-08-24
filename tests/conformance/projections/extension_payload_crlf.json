@@ -1,0 +1,275 @@
+{
+  "completeness": {
+    "calculation_complete": true,
+    "rendering_complete": true
+  },
+  "diagnostics": [
+    {
+      "code": "MS3102",
+      "severity": "warning",
+      "span": [
+        16,
+        30
+      ]
+    }
+  ],
+  "schema": "marksheet.conformance-projection@1",
+  "source": {
+    "byte_length": 152,
+    "physical_lines": [
+      {
+        "content_span": [
+          0,
+          15
+        ],
+        "ending": "lf",
+        "span": [
+          0,
+          16
+        ]
+      },
+      {
+        "content_span": [
+          16,
+          30
+        ],
+        "ending": "lf",
+        "span": [
+          16,
+          31
+        ]
+      },
+      {
+        "content_span": [
+          31,
+          66
+        ],
+        "ending": "lf",
+        "span": [
+          31,
+          67
+        ]
+      },
+      {
+        "content_span": [
+          67,
+          80
+        ],
+        "ending": "crlf",
+        "span": [
+          67,
+          82
+        ]
+      },
+      {
+        "content_span": [
+          82,
+          82
+        ],
+        "ending": "crlf",
+        "span": [
+          82,
+          84
+        ]
+      },
+      {
+        "content_span": [
+          84,
+          97
+        ],
+        "ending": "crlf",
+        "span": [
+          84,
+          99
+        ]
+      },
+      {
+        "content_span": [
+          99,
+          103
+        ],
+        "ending": "lf",
+        "span": [
+          99,
+          104
+        ]
+      },
+      {
+        "content_span": [
+          104,
+          104
+        ],
+        "ending": "lf",
+        "span": [
+          104,
+          105
+        ]
+      },
+      {
+        "content_span": [
+          105,
+          123
+        ],
+        "ending": "lf",
+        "span": [
+          105,
+          124
+        ]
+      },
+      {
+        "content_span": [
+          124,
+          124
+        ],
+        "ending": "lf",
+        "span": [
+          124,
+          125
+        ]
+      },
+      {
+        "content_span": [
+          125,
+          138
+        ],
+        "ending": "lf",
+        "span": [
+          125,
+          139
+        ]
+      },
+      {
+        "content_span": [
+          139,
+          144
+        ],
+        "ending": "lf",
+        "span": [
+          139,
+          145
+        ]
+      },
+      {
+        "content_span": [
+          145,
+          146
+        ],
+        "ending": "lf",
+        "span": [
+          145,
+          147
+        ]
+      },
+      {
+        "content_span": [
+          147,
+          151
+        ],
+        "ending": "lf",
+        "span": [
+          147,
+          152
+        ]
+      }
+    ],
+    "sha256": "e7ee2f263bf515ac27e070242541847d67e4647f8bae2851a367ce39f81c57da"
+  },
+  "workbook": {
+    "book": null,
+    "capabilities": [
+      {
+        "id": "archive@1",
+        "required": false,
+        "span": [
+          16,
+          30
+        ]
+      }
+    ],
+    "extensions": [
+      {
+        "id": "archive@1",
+        "name": "crlf_payload",
+        "payload": {
+          "byte_length": 32,
+          "sha256": "cc843d7d136c3386eac71bcb98976efbf2a139a23f7cc812dd14e17b3f9ef80b",
+          "span": [
+            67,
+            99
+          ]
+        },
+        "scope": "workbook",
+        "span": [
+          31,
+          66
+        ]
+      }
+    ],
+    "names": [],
+    "settings": {
+      "formula_profile": "portable-a1@1",
+      "locale": "en-US",
+      "timezone": "UTC"
+    },
+    "sheets": [
+      {
+        "id": "data",
+        "items": [
+          {
+            "anchor": {
+              "column": 1,
+              "row": 1
+            },
+            "body_span": [
+              139,
+              147
+            ],
+            "kind": "block",
+            "rows": [
+              [
+                {
+                  "source": {
+                    "raw": "Value",
+                    "span": [
+                      139,
+                      144
+                    ]
+                  },
+                  "value": {
+                    "kind": "text",
+                    "value": "Value"
+                  }
+                }
+              ],
+              [
+                {
+                  "source": {
+                    "raw": "1",
+                    "span": [
+                      145,
+                      146
+                    ]
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": "1"
+                  }
+                }
+              ]
+            ],
+            "span": [
+              125,
+              138
+            ]
+          }
+        ],
+        "label": "Data",
+        "span": [
+          105,
+          123
+        ]
+      }
+    ],
+    "styles": []
+  }
+}
