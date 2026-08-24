@@ -81,6 +81,8 @@ pub fn canonicalize(document: &ParsedDocument) -> Result<Vec<u8>, Vec<Diagnostic
         output.pop();
     }
     output.push(b'\n');
+    #[cfg(debug_assertions)]
+    assert_extended_output_readmits(document, &output);
     Ok(output)
 }
 
@@ -118,6 +120,49 @@ fn assert_markerless_output_readmits(
         markerless_canonical_values(document, canonicalize_formulas),
         markerless_canonical_values(&reparsed, canonicalize_formulas),
         "canonical formatting changed the cell values of {:?} into {printed:?}",
+        String::from_utf8_lossy(document.source_bytes())
+    );
+}
+
+/// Re-admits extended canonical output and checks that it re-opens as an
+/// extended document meaning the same thing.
+///
+/// The extended form is the only one that carries `@name`, `@table`, `@style`,
+/// `@apply`, `@fill`, `@column`, `@row`, and `@extension` directives, so it is
+/// the only form where a directive-level rewrite can change meaning. Cell
+/// spelling alone cannot see that: collapsing a one-cell named range into a
+/// named cell leaves every cell untouched and still changes what the workbook
+/// means. The comparison is therefore the lowered workbook, on the axis
+/// [`crate::semantics::workbook_semantics`] defines.
+///
+/// The `debug_assertions` rationale is the one
+/// [`assert_markerless_output_readmits`] documents: a second parse and
+/// lowering of the output on `fmt`'s hot path, guarding an invariant whose
+/// violation is a defect in this module rather than a document diagnostic.
+#[cfg(debug_assertions)]
+fn assert_extended_output_readmits(document: &ParsedDocument, output: &[u8]) {
+    let reparsed = crate::parse(output);
+    let printed = String::from_utf8_lossy(output);
+    assert_eq!(
+        reparsed.source_form(),
+        document.source_form(),
+        "canonical formatting changed the source form of {:?} into {printed:?}",
+        String::from_utf8_lossy(document.source_bytes())
+    );
+    let (Some(before), Some(after)) = (&document.workbook, &reparsed.workbook) else {
+        // A document that lowered to a workbook must still lower to one; a
+        // document that did not lower has no semantics to compare.
+        assert!(
+            document.workbook.is_none(),
+            "canonical formatting stopped {:?} from lowering to a workbook as {printed:?}",
+            String::from_utf8_lossy(document.source_bytes())
+        );
+        return;
+    };
+    assert_eq!(
+        crate::semantics::workbook_semantics(before),
+        crate::semantics::workbook_semantics(after),
+        "canonical formatting changed the workbook of {:?} into {printed:?}",
         String::from_utf8_lossy(document.source_bytes())
     );
 }

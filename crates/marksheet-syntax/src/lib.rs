@@ -8,6 +8,12 @@ mod diagnostic;
 mod format;
 mod lower;
 mod scanner;
+// Only `canonicalize`'s debug admission assertion reads the semantic axis, so
+// a release build of the library does not carry it. `tests/conformance.rs`
+// compiles the same file directly by path, which keeps the formatter's gate
+// and the fixture corpus's gate on one definition without exporting it.
+#[cfg(debug_assertions)]
+mod semantics;
 mod serialize;
 mod source_map;
 mod tokens;

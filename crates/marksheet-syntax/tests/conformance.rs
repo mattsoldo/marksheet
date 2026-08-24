@@ -14,6 +14,14 @@ use std::{
 use marksheet_model::{Coordinate, Severity, SheetItem, Value};
 use marksheet_syntax::{canonicalize, lossless_bytes, parse};
 
+// The semantic axis a canonical rewrite must preserve, compiled from the
+// library's own source rather than copied. `canonicalize` applies the same
+// definition as a debug admission assertion, so the gate inside the formatter
+// and this gate over the fixture corpus cannot drift apart, and neither needs
+// the crate to export it.
+#[path = "../src/semantics.rs"]
+mod semantics;
+
 fn repository_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -186,6 +194,41 @@ fn assert_canonicalizes_cleanly(path: &Path, original: &[u8]) {
         "canonicalization must be idempotent for {}",
         path.display()
     );
+
+    // Canonicalization must also keep the document in the source form it
+    // selected; the debug-only formatter assertions check this too, but this
+    // is the only gate that runs in release.
+    assert_eq!(
+        document.source_form(),
+        reparsed.source_form(),
+        "canonicalizing {} must not change its source form",
+        path.display()
+    );
+
+    // Losslessness, a clean reparse, and idempotence are all satisfied by a
+    // rewrite that quietly changes what the document means: every one of them
+    // holds while a one-cell named range collapses into a named cell, or a
+    // markerless document's cell values are destroyed by a form change. SPEC
+    // section 18 permits canonicalization to change spelling only, so the
+    // last check is that the document still lowers to the same workbook.
+    assert_eq!(
+        document_semantics(&document, path, "source"),
+        document_semantics(&reparsed, path, "canonical output"),
+        "canonicalizing {} must preserve the workbook it lowers to",
+        path.display()
+    );
+}
+
+fn document_semantics(
+    document: &marksheet_syntax::ParsedDocument,
+    path: &Path,
+    description: &str,
+) -> Vec<String> {
+    let workbook = document
+        .workbook
+        .as_ref()
+        .unwrap_or_else(|| panic!("{} {description} must lower to a workbook", path.display()));
+    semantics::workbook_semantics(workbook)
 }
 
 #[test]
@@ -226,6 +269,28 @@ fn invalid_conformance_diagnostics_cover_sidecars_deterministically() {
             path.display()
         );
     }
+}
+
+/// The corpus gate above is only as strong as the meanings its fixtures
+/// happen to carry, and no fixture currently declares a one-cell named range.
+/// That construct is the smallest one whose meaning lives entirely in a
+/// directive's spelling — `data!A1:A1` is a range that still yields `#VALUE!`
+/// in scalar position, while `data!A1` is a scalar cell (SPEC section 13.4) —
+/// so the semantic gate is pinned against it here rather than left to the
+/// corpus.
+#[test]
+fn canonicalization_preserves_the_kind_of_a_one_cell_named_range() {
+    let source = b"#!marksheet 0.1\n\
+                   @name one_range = data!A1:A1\n\
+                   @name one_cell = data!A1\n\
+                   \n\
+                   @sheet data \"Data\"\n\
+                   \n\
+                   @block A1 csv\n\
+                   Value\n\
+                   1\n\
+                   @end\n";
+    assert_canonicalizes_cleanly(Path::new("<one-cell named range>"), source);
 }
 
 #[test]

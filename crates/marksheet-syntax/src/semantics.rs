@@ -1,0 +1,210 @@
+//! The workbook-level meaning that a canonical rewrite must preserve.
+//!
+//! SPEC section 18 makes canonical serialization a spelling operation. It
+//! normalizes line endings, directive whitespace, identifier and scalar
+//! spelling, and — under `portable-a1@1` — formula bodies, while preserving
+//! authored order, authored `@book` properties, and every construct whose
+//! placement carries meaning. What it must never do is change what the
+//! document means.
+//!
+//! `Workbook`'s derived `PartialEq` cannot express that boundary. It compares
+//! `Origin` byte spans that a rewrite legitimately moves, and it compares
+//! formula bodies that section 18 deliberately respells, so it reports a
+//! difference for every faithful reformat. [`workbook_semantics`] renders the
+//! axis in between as an ordered fingerprint: each field a canonical rewrite
+//! must preserve, compared exactly, with the two rewrites section 18 licenses
+//! normalized identically on both sides — formula respelling under the
+//! portable profile (item 11) and CRLF normalization inside an opaque
+//! extension payload (item 12). Two fingerprints therefore differ precisely
+//! when canonicalization changed the workbook.
+//!
+//! One definition serves two callers so the gate inside the formatter and the
+//! gate over the fixture corpus cannot drift: `format::canonicalize`'s debug
+//! admission assertion, and `tests/conformance.rs`, which compiles this file
+//! directly by path rather than widening the crate's public API.
+
+use marksheet_calc::{
+    formula::{ParseLimits, format_formula, parse as parse_formula},
+    prepare::PORTABLE_A1_V1,
+};
+use marksheet_model::{Block, Extension, Sheet, SheetItem, Value, Workbook};
+
+/// Renders every workbook property a canonical rewrite must preserve as an
+/// ordered fingerprint.
+///
+/// Order is part of the axis: SPEC section 18 item 9 forbids reordering
+/// directives, properties, sheets, blocks, table rows, and style
+/// applications, so the fingerprint is a sequence rather than a set. The
+/// lowered `Workbook` keeps top-level styles, names, and extensions in
+/// separate collections, so cross-kind interleaving at the top level does
+/// not survive lowering and is outside what this axis can enforce.
+pub(crate) fn workbook_semantics(workbook: &Workbook) -> Vec<String> {
+    // Both sides of a comparison read their own profile. A rewrite that
+    // changed the profile is reported by the settings line below rather than
+    // by silently switching the formula axis underneath it.
+    let canonicalize_formulas = workbook.settings.formula_profile == PORTABLE_A1_V1;
+    let settings = &workbook.settings;
+    let mut lines = vec![format!(
+        "book locale={:?} timezone={:?} formula-profile={:?} authored={}",
+        settings.locale,
+        settings.timezone,
+        settings.formula_profile,
+        // SPEC section 18 item 10 keeps an authored `@book` directive even
+        // when every property holds its Draft 0.1 default, which is a
+        // difference no settings value can show.
+        workbook.book_origin.is_some(),
+    )];
+    for style in &workbook.styles {
+        lines.push(format!(
+            "style id={id} properties={properties:?} font-size-bits={font_size:?}",
+            id = style.id,
+            properties = style.properties,
+            font_size = style.properties.font_size.map(f64::to_bits),
+        ));
+    }
+    for name in &workbook.names {
+        // `NameTarget` is compared through `Debug` rather than `Display`:
+        // `Display for Range` collapses `sheet!A1:A1` to `sheet!A1`, which is
+        // exactly the kind change (SPEC section 13.4) this axis must catch.
+        lines.push(format!(
+            "name id={id} target={target:?}",
+            id = name.id,
+            target = name.target,
+        ));
+    }
+    for declaration in &workbook.extensions {
+        lines.push(format!(
+            "use capability={capability:?} required={required}",
+            capability = declaration.capability,
+            required = declaration.required,
+        ));
+    }
+    for extension in &workbook.extension_instances {
+        lines.push(extension_line("book-extension", extension));
+    }
+    for sheet in &workbook.sheets {
+        push_sheet(&mut lines, sheet, canonicalize_formulas);
+    }
+    lines
+}
+
+fn push_sheet(lines: &mut Vec<String>, sheet: &Sheet, canonicalize_formulas: bool) {
+    lines.push(format!(
+        "sheet id={id} label={label:?}",
+        id = sheet.id,
+        label = sheet.label,
+    ));
+    for item in &sheet.items {
+        match item {
+            SheetItem::Block(block) => {
+                lines.push(format!("  block anchor={}", block.anchor));
+                push_cells(lines, block, canonicalize_formulas);
+            }
+            SheetItem::Table(table) => {
+                lines.push(format!(
+                    "  table id={id} anchor={anchor}",
+                    id = table.id,
+                    anchor = table.block.anchor,
+                ));
+                push_cells(lines, &table.block, canonicalize_formulas);
+            }
+            SheetItem::Fill(fill) => lines.push(format!(
+                "  fill target={target:?} formula={formula:?}",
+                target = fill.target,
+                formula = canonical_formula(fill.formula.as_str(), canonicalize_formulas),
+            )),
+            SheetItem::Apply(apply) => lines.push(format!(
+                "  apply target={target:?} styles={styles:?}",
+                target = apply.target,
+                styles = apply.styles,
+            )),
+            SheetItem::ColumnGeometry(geometry) => lines.push(format!(
+                "  column columns={columns:?} width-bits={width:#018x}",
+                columns = geometry.columns,
+                width = geometry.width.to_bits(),
+            )),
+            SheetItem::RowGeometry(geometry) => lines.push(format!(
+                "  row rows={rows:?} height-bits={height:#018x}",
+                rows = geometry.rows,
+                height = geometry.height.to_bits(),
+            )),
+            SheetItem::Extension(extension) => {
+                lines.push(extension_line("  sheet-extension", extension));
+            }
+        }
+    }
+}
+
+fn push_cells(lines: &mut Vec<String>, block: &Block, canonicalize_formulas: bool) {
+    for (row, cells) in block.cells.iter().enumerate() {
+        for (column, cell) in cells.iter().enumerate() {
+            lines.push(format!(
+                "    cell r{row}c{column} {}",
+                value_image(&cell.value, canonicalize_formulas)
+            ));
+        }
+    }
+}
+
+fn extension_line(label: &str, extension: &Extension) -> String {
+    format!(
+        "{label} capability={capability:?} name={name:?} payload={payload:?}",
+        capability = extension.capability,
+        name = extension.name,
+        payload = canonical_payload(&extension.payload),
+    )
+}
+
+/// Renders one authored scalar by exact typed value, with the single rewrite
+/// SPEC section 18 permits — formula respelling — already applied.
+///
+/// `Value`'s derived `PartialEq` is not exact for two variants, and this
+/// predicate replicates the rule documented in
+/// `marksheet-edit/src/value_equality.rs` (SPEC section 13.3) rather than
+/// depending on it: `marksheet-edit` depends on this crate, so the dependency
+/// cannot be taken in this direction. A `Number` is compared by its binary64
+/// representation, keeping `-0` distinct from `0` (section 11.1), and a
+/// `DateTime` carries its stored UTC offset, so one instant spelled under two
+/// offsets stays two values.
+fn value_image(value: &Value, canonicalize_formulas: bool) -> String {
+    match value {
+        Value::Number(number) => format!("number {bits:#018x}", bits = number.to_bits()),
+        Value::DateTime(datetime) => format!(
+            "datetime {datetime:?} offset={offset:?}",
+            offset = datetime.offset(),
+        ),
+        Value::Formula(formula) => format!(
+            "formula {body:?}",
+            body = canonical_formula(formula.as_str(), canonicalize_formulas),
+        ),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Reduces a formula to the spelling SPEC section 18 requires canonical output
+/// to carry, so a faithful respelling compares equal and any other rewrite
+/// does not.
+///
+/// This mirrors `format::canonical_formula`, which this file cannot call
+/// because the conformance harness compiles it outside the crate. A malformed
+/// body keeps its source spelling for the same reason the formatter keeps it:
+/// a formula this crate cannot parse must be compared as authored rather than
+/// as a plausible reinterpretation.
+fn canonical_formula(source: &str, canonicalize_formulas: bool) -> String {
+    if !canonicalize_formulas {
+        return source.to_owned();
+    }
+    let Ok(formula) = parse_formula(source, &ParseLimits::default()) else {
+        return source.to_owned();
+    };
+    format_formula(&formula).unwrap_or_else(|_| source.to_owned())
+}
+
+/// Applies the one payload rewrite SPEC section 18 item 12 licenses.
+///
+/// Only CRLF is a line ending here. A lone carriage return is unknown payload
+/// data that section 17 requires to survive byte-for-byte, so it stays in the
+/// fingerprint on both sides.
+fn canonical_payload(payload: &str) -> String {
+    payload.replace("\r\n", "\n")
+}
