@@ -97,9 +97,13 @@ pub(crate) fn lower(
         _ => false,
     });
     if lowerer.workbook.sheets.is_empty() && !saw_sheet_directive {
+        // Naming the selected form (SPEC section 5) rather than assuming the
+        // author meant to write `@sheet` keeps this accurate for a bare CSV
+        // document whose unquoted first field starts with `#!marksheet` and
+        // was sniffed as extended syntax by `detect_source_form` (5.1).
         lowerer.diagnostics.push(error(
             "MS1101",
-            "a workbook requires at least one @sheet",
+            "a document selected as extended Marksheet syntax requires at least one @sheet",
             Span::new(source.len(), source.len()),
         ));
     }

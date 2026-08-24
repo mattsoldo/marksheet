@@ -1,0 +1,459 @@
+{
+  "schema": "marksheet.csv-differential-adversarial@1",
+  "case_count": 89,
+  "cases": [
+    {
+      "id": "escaped_quote_mid_field",
+      "description": "doubled quote unescapes to one literal quote",
+      "text": "z\"a\"\"b\",zc\n"
+    },
+    {
+      "id": "escaped_quote_leading",
+      "description": "quoted field opening with an escaped quote",
+      "text": "\"\"\"zabc\",zd\n"
+    },
+    {
+      "id": "escaped_quote_trailing",
+      "description": "quoted field closing with an escaped quote",
+      "text": "\"zabc\"\"\",zd\n"
+    },
+    {
+      "id": "escaped_quote_only",
+      "description": "a field that is only an escaped quote",
+      "text": "\"\"\"\",zd\n"
+    },
+    {
+      "id": "quoted_comma_and_quote",
+      "description": "quoted field mixing a comma and an escaped quote",
+      "text": "\"za,\"\"b\"\"c\",zd\n"
+    },
+    {
+      "id": "quoted_field_all_positions",
+      "description": "quoting used in first, middle, and last field",
+      "text": "\"za\",\"zb\",\"zc\"\n"
+    },
+    {
+      "id": "unquoted_next_to_quoted",
+      "description": "an unquoted field followed by a quoted field",
+      "text": "za,\"zb,zc\"\n"
+    },
+    {
+      "id": "quoted_field_identical_to_unquoted",
+      "description": "a quoted field with no special bytes inside",
+      "text": "\"zaaa\",zbbb\n"
+    },
+    {
+      "id": "unterminated_quote_eof",
+      "description": "quote opened and never closed before EOF",
+      "text": "za,\"zunterminated"
+    },
+    {
+      "id": "unterminated_quote_after_escape",
+      "description": "trailing escaped quote still leaves the field open",
+      "text": "za,\"zb\"\""
+    },
+    {
+      "id": "quote_then_junk_before_comma",
+      "description": "closing quote immediately followed by extra bytes",
+      "text": "\"za\"x,zb\n"
+    },
+    {
+      "id": "quote_then_junk_before_newline",
+      "description": "closing quote followed by junk then a newline",
+      "text": "za,\"zb\"y\n"
+    },
+    {
+      "id": "quote_then_junk_at_eof",
+      "description": "closing quote followed by junk with no terminator",
+      "text": "za,\"zb\"y"
+    },
+    {
+      "id": "quote_reopened_after_junk",
+      "description": "junk after a closing quote precedes another quote",
+      "text": "\"za\"b\"c\",zd\n"
+    },
+    {
+      "id": "unterminated_quote_empty_field",
+      "description": "an opened quote with nothing else in the file",
+      "text": "\""
+    },
+    {
+      "id": "unterminated_quote_second_record",
+      "description": "first record clean, second record unterminated",
+      "text": "za,zb\nzc,\"zd\n"
+    },
+    {
+      "id": "bare_quote_unquoted_start",
+      "description": "unquoted field beginning with a mid-field quote byte",
+      "text": "za\"bc,zd\n"
+    },
+    {
+      "id": "bare_quote_unquoted_middle",
+      "description": "a quote embedded mid-way through an unquoted field",
+      "text": "zab\"cd,ze\n"
+    },
+    {
+      "id": "bare_quote_unquoted_end",
+      "description": "an unquoted field ending in a bare quote byte",
+      "text": "zabc\",zd\n"
+    },
+    {
+      "id": "bare_quote_unquoted_repeated",
+      "description": "two separate bare quotes in one unquoted field",
+      "text": "za\"b\"c,zd\n"
+    },
+    {
+      "id": "bare_quote_unquoted_second_field",
+      "description": "the bare quote is not in the first field",
+      "text": "za,zb\"c\n"
+    },
+    {
+      "id": "bare_quote_unquoted_last_record",
+      "description": "bare quote in the final record with no trailing newline",
+      "text": "za,zb\nzc\"d,ze"
+    },
+    {
+      "id": "crlf_record_separators",
+      "description": "every record terminated with CRLF",
+      "text": "za,zb\r\nzc,zd\r\n"
+    },
+    {
+      "id": "lf_record_separators",
+      "description": "every record terminated with LF",
+      "text": "za,zb\nzc,zd\n"
+    },
+    {
+      "id": "mixed_crlf_then_lf",
+      "description": "first record CRLF, second record LF",
+      "text": "za,zb\r\nzc,zd\n"
+    },
+    {
+      "id": "mixed_lf_then_crlf",
+      "description": "first record LF, second record CRLF",
+      "text": "za,zb\nzc,zd\r\n"
+    },
+    {
+      "id": "crlf_inside_quotes_normalized",
+      "description": "a CRLF embedded in a quoted field",
+      "text": "za,\"zb\r\nzc\"\nzd,ze\n",
+      "class_hint": "quoted-crlf-normalization"
+    },
+    {
+      "id": "crlf_inside_quotes_two_lines",
+      "description": "two embedded CRLFs inside one quoted field",
+      "text": "za,\"zb\r\nzc\r\nzd\"\n"
+    },
+    {
+      "id": "bare_cr_record_terminator",
+      "description": "a lone CR terminates records outside quotes",
+      "text": "za,zb\rzc,zd\r"
+    },
+    {
+      "id": "bare_cr_inside_quotes",
+      "description": "a lone CR embedded inside a quoted field",
+      "text": "za,\"zb\rzc\"\nzd,ze\n"
+    },
+    {
+      "id": "bare_cr_then_lf_field_boundary",
+      "description": "a lone CR immediately followed by an LF-terminated field",
+      "text": "za,zb\rzc\nzd,ze\n"
+    },
+    {
+      "id": "bare_cr_at_eof",
+      "description": "a lone CR as the very last byte of the file",
+      "text": "za,zb\r"
+    },
+    {
+      "id": "crlf_and_bare_cr_mixed",
+      "description": "one record CRLF-terminated, the next by a lone CR",
+      "text": "za,zb\r\nzc,zd\r"
+    },
+    {
+      "id": "cr_cr_lf_sequence",
+      "description": "two CRs followed by an LF",
+      "text": "za,zb\r\r\nzc,zd\n"
+    },
+    {
+      "id": "nul_byte_in_field",
+      "description": "a NUL byte embedded in an unquoted field",
+      "text": "za\u0000b,zc\n"
+    },
+    {
+      "id": "nul_byte_in_quoted_field",
+      "description": "a NUL byte embedded in a quoted field",
+      "text": "\"za\u0000b\",zc\n"
+    },
+    {
+      "id": "control_bytes_bell_and_tab",
+      "description": "BEL and TAB control bytes inside a field",
+      "text": "za\u0007\tb,zc\n"
+    },
+    {
+      "id": "control_byte_vertical_tab",
+      "description": "a vertical tab control byte inside a field",
+      "text": "za\u000bb,zc\n"
+    },
+    {
+      "id": "control_byte_escape",
+      "description": "an ESC control byte inside a quoted field",
+      "text": "\"za\u001bb\",zc\n"
+    },
+    {
+      "id": "control_bytes_run",
+      "description": "a run of several distinct low control bytes",
+      "text": "za\u0001\u0002\u0003\u0004b,zc\n"
+    },
+    {
+      "id": "bom_alone",
+      "description": "a byte-order mark with no other content",
+      "text": "﻿"
+    },
+    {
+      "id": "bom_before_field",
+      "description": "a byte-order mark preceding an ordinary CSV field",
+      "text": "﻿za,zb\n"
+    },
+    {
+      "id": "bom_before_quoted_field",
+      "description": "a byte-order mark preceding a quoted field",
+      "text": "﻿\"za\",zb\n"
+    },
+    {
+      "id": "bom_multirecord",
+      "description": "a byte-order mark on a document with several records",
+      "text": "﻿za,zb\nzc,zd\n"
+    },
+    {
+      "id": "feff_mid_field_is_not_a_bom",
+      "description": "U+FEFF appearing mid-field must not be treated as a BOM",
+      "text": "za﻿b,zc\n"
+    },
+    {
+      "id": "invalid_utf8_lone_continuation",
+      "description": "a lone UTF-8 continuation byte",
+      "hex": "7a613a80622c7a630a"
+    },
+    {
+      "id": "invalid_utf8_overlong_encoding",
+      "description": "an overlong two-byte encoding of ASCII '/'",
+      "hex": "7a61c0af2c7a620a"
+    },
+    {
+      "id": "invalid_utf8_truncated_multibyte",
+      "description": "a truncated three-byte sequence at EOF",
+      "hex": "7a612c7ae2"
+    },
+    {
+      "id": "invalid_utf8_invalid_start_byte",
+      "description": "byte 0xFF, which is never valid UTF-8",
+      "hex": "7a61ff2c7a620a"
+    },
+    {
+      "id": "invalid_utf8_surrogate_encoding",
+      "description": "a CESU-8 style encoded surrogate half",
+      "hex": "7a61eda0802c7a620a"
+    },
+    {
+      "id": "invalid_utf8_after_valid_quote",
+      "description": "valid quoted text followed by an invalid byte",
+      "hex": "227a6122ff0a"
+    },
+    {
+      "id": "multibyte_box_drawing_unqualified",
+      "description": "a bare U+2502 with no flanking whitespace",
+      "text": "za│b,zc\n"
+    },
+    {
+      "id": "multibyte_box_drawing_flanked",
+      "description": "U+2502 flanked by spaces inside a field, mid-document",
+      "text": "za,zb │ zc\n"
+    },
+    {
+      "id": "multibyte_emoji_field",
+      "description": "an emoji codepoint outside the BMP inside a field",
+      "text": "za😀b,zc\n"
+    },
+    {
+      "id": "multibyte_emoji_quoted_with_comma",
+      "description": "an emoji plus a comma inside a quoted field",
+      "text": "\"za😀,zb\",zc\n"
+    },
+    {
+      "id": "multibyte_combining_accent",
+      "description": "a combining diacritic inside a field",
+      "text": "zcafé,zb\n"
+    },
+    {
+      "id": "multibyte_cjk_field",
+      "description": "CJK ideographs inside a field",
+      "text": "za中文b,zc\n"
+    },
+    {
+      "id": "space_before_quote",
+      "description": "a leading space before an opening quote",
+      "text": " \"za\",zb\n"
+    },
+    {
+      "id": "space_after_quote",
+      "description": "a trailing space after the closing quote",
+      "text": "\"za\" ,zb\n"
+    },
+    {
+      "id": "space_before_and_after_quote",
+      "description": "spaces on both sides of a quoted field",
+      "text": " \"za\" ,zb\n"
+    },
+    {
+      "id": "tab_before_quote",
+      "description": "a leading tab before an opening quote",
+      "text": "\t\"za\",zb\n"
+    },
+    {
+      "id": "space_inside_quotes_leading",
+      "description": "leading space preserved inside a quoted field",
+      "text": "\" za\",zb\n"
+    },
+    {
+      "id": "space_inside_quotes_trailing",
+      "description": "trailing space preserved inside a quoted field",
+      "text": "\"za \",zb\n"
+    },
+    {
+      "id": "ragged_short_second_row",
+      "description": "second record has fewer fields than the first",
+      "text": "za,zb,zc\nzd,ze\n"
+    },
+    {
+      "id": "ragged_long_second_row",
+      "description": "second record has more fields than the first",
+      "text": "za,zb\nzc,zd,ze\n"
+    },
+    {
+      "id": "ragged_short_first_row",
+      "description": "first record is narrower than a later record",
+      "text": "za\nzb,zc\n"
+    },
+    {
+      "id": "ragged_three_records_varying",
+      "description": "three records with three different widths",
+      "text": "za\nzb,zc\nzd,ze,zf\n"
+    },
+    {
+      "id": "ragged_single_wide_outlier",
+      "description": "one record much wider than the rest",
+      "text": "za,zb\nzc,zd\nze,zf,zg,zh\n"
+    },
+    {
+      "id": "ragged_last_record_narrower",
+      "description": "only the final record is narrower",
+      "text": "za,zb\nzc,zd\nze\n"
+    },
+    {
+      "id": "blank_interior_single_column",
+      "description": "a blank interior line in a single-column document",
+      "text": "za\n\nzb\n",
+      "class_hint": "blank-record-retention"
+    },
+    {
+      "id": "blank_trailing_single_column",
+      "description": "a blank trailing line in a single-column document",
+      "text": "za\nzb\n\n",
+      "class_hint": "blank-record-retention"
+    },
+    {
+      "id": "blank_leading_single_column",
+      "description": "a blank leading line in a single-column document",
+      "text": "\nza\nzb\n",
+      "class_hint": "blank-record-retention"
+    },
+    {
+      "id": "blank_multiple_consecutive_single_column",
+      "description": "two consecutive blank lines, single column",
+      "text": "za\n\n\nzb\n",
+      "class_hint": "blank-record-retention"
+    },
+    {
+      "id": "blank_interior_two_column",
+      "description": "a blank interior line where other records have two fields",
+      "text": "za,zb\n\nzc,zd\n"
+    },
+    {
+      "id": "blank_trailing_two_column",
+      "description": "a blank trailing line where the document is otherwise two columns",
+      "text": "za,zb\n\n"
+    },
+    {
+      "id": "blank_only_document",
+      "description": "a document that is a single blank line",
+      "text": "\n"
+    },
+    {
+      "id": "blank_only_document_crlf",
+      "description": "a document that is a single CRLF-terminated blank line",
+      "text": "\r\n"
+    },
+    {
+      "id": "empty_field_leading",
+      "description": "an empty first field",
+      "text": ",zb\n"
+    },
+    {
+      "id": "empty_field_trailing",
+      "description": "an empty last field",
+      "text": "za,\n"
+    },
+    {
+      "id": "empty_field_interior",
+      "description": "an empty field between two non-empty fields",
+      "text": "za,,zb\n"
+    },
+    {
+      "id": "empty_quoted_field",
+      "description": "an explicitly quoted empty field",
+      "text": "\"\",zb\n"
+    },
+    {
+      "id": "all_fields_empty",
+      "description": "every field on the record is empty",
+      "text": ",,\n"
+    },
+    {
+      "id": "no_trailing_newline_single_record",
+      "description": "a single record with no trailing newline",
+      "text": "za,zb"
+    },
+    {
+      "id": "no_trailing_newline_multi_record",
+      "description": "several records, no trailing newline on the last",
+      "text": "za,zb\nzc,zd"
+    },
+    {
+      "id": "trailing_newline_present",
+      "description": "the same content with a trailing newline present",
+      "text": "za,zb\nzc,zd\n"
+    },
+    {
+      "id": "no_trailing_newline_quoted_field",
+      "description": "no trailing newline after a closing quote",
+      "text": "za,\"zb\""
+    },
+    {
+      "id": "marker_prefixed_field_is_not_bare_csv",
+      "description": "a field beginning with the unquoted #!marksheet marker selects extended syntax, not bare CSV (SPEC 5.1)",
+      "text": "#!marksheet 0.1\n",
+      "class_hint": "source-form-selection"
+    },
+    {
+      "id": "markdown_table_signature_is_not_bare_csv",
+      "description": "single-field records that happen to form a Markdown header/delimiter pair select Markdown-table form, not bare CSV",
+      "text": "zheader1|zheader2\n---|---\n",
+      "class_hint": "source-form-selection"
+    },
+    {
+      "id": "aligned_grid_signature_is_not_bare_csv",
+      "description": "a single-field record using the qualified aligned-grid delimiter selects the aligned-grid form, not bare CSV",
+      "text": "za │ zb\nzc │ zd\n",
+      "class_hint": "source-form-selection"
+    }
+  ]
+}

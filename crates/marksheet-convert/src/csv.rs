@@ -769,6 +769,11 @@ fn is_markdown_alignment(token: &[u8]) -> bool {
     end >= start + 3 && token[start..end].iter().all(|byte| *byte == b'-')
 }
 
+/// Decodes RFC 4180 records without checking for a byte-order mark: the BOM
+/// gate is `import_csv_inner`'s responsibility, run before this function is
+/// reached. A second caller that skips that gate silently admits a marked
+/// document instead of rejecting it — fuzzing found that this function alone
+/// accepts `b"\xef\xbb\xbfa"` as a single `Text("\u{feff}a")` field.
 fn parse_csv(bytes: &[u8], limits: ConversionLimits) -> Result<Vec<Vec<Value>>, ConvertError> {
     let source = std::str::from_utf8(bytes).map_err(|_| invalid_csv("CSV must be valid UTF-8"))?;
     if source.is_empty() {

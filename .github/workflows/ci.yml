@@ -78,6 +78,11 @@ jobs:
           cargo build --release -p marksheet-cli --locked
           python3 test-corpus/gate.py ./target/release/marksheet
 
+      - name: Run independent Python differential oracles
+        # Reuses the release binary built for the corpus gate above; no new
+        # build cost.
+        run: bash tests/differential/validate.sh
+
       - name: Lint
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
@@ -140,9 +145,6 @@ jobs:
 
       - name: Validate formula fixtures
         run: bash tests/formula/validate.sh
-
-      - name: Run independent Python formula oracle
-        run: bash tests/differential/validate.sh
 
       - name: Validate edit fixtures
         run: bash tests/edit/validate.sh
