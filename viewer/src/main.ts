@@ -1,5 +1,6 @@
 import "./styles.css";
 import { ViewerApp } from "./app";
+import { IndexedDbRecentStore, MemoryRecentStore } from "./library";
 import { createBindingAdapter } from "./worker-adapter";
 
 async function main(): Promise<void> {
@@ -8,7 +9,8 @@ async function main(): Promise<void> {
 
   try {
     const adapter = createBindingAdapter();
-    const app = new ViewerApp(root, adapter);
+    const recents = typeof indexedDB === "undefined" ? new MemoryRecentStore() : new IndexedDbRecentStore();
+    const app = new ViewerApp(root, adapter, recents);
     window.addEventListener("beforeunload", () => app.dispose(), { once: true });
   } catch (error) {
     root.innerHTML = `<div class="empty-state"><div><h1>Marksheet Viewer</h1><p id="startup-error"></p></div></div>`;

@@ -96,6 +96,25 @@ export function applyResolvedStyle(
   if (properties.wrap === true) element.style.whiteSpace = "normal";
 }
 
+/**
+ * A dark or light text color that stays readable on an authored `#rgb` or
+ * `#rrggbb` fill, or `undefined` when the fill is not a hex color.
+ */
+export function contrastingTextColor(fill: string): string | undefined {
+  const match = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(fill.trim());
+  if (!match?.[1]) return undefined;
+  const hex = match[1].length === 3 ? [...match[1]].map((digit) => digit + digit).join("") : match[1];
+  const channels = [0, 2, 4].map((offset) => Number.parseInt(hex.slice(offset, offset + 2), 16) / 255);
+  const [red = 0, green = 0, blue = 0] = channels.map((channel) => (
+    channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4
+  ));
+  const luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+  // Choose whichever of near-black and near-white has the larger contrast ratio.
+  const dark = (luminance + 0.05) / (0.0137 + 0.05);
+  const light = (0.9216 + 0.05) / (luminance + 0.05);
+  return dark >= light ? "#1b1d21" : "#f5f6f8";
+}
+
 export function presentedValueKind(cell: PresentedCell): ScalarValue["kind"] | AuthoredValue["kind"] {
   if (cell.calculated) return cell.calculated.kind;
   if ("Authored" in cell.source) return cell.source.Authored.value.kind;

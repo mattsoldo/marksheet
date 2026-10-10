@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { ViewerApp } from "../src/app";
 import { LocalFileSession } from "../src/local-file";
+import { MemoryRecentStore } from "../src/library";
 import type {
   A1Range,
   AuthoredValue,
@@ -1103,5 +1104,168 @@ describe("viewer browser shell", () => {
     }));
     app.dispose();
     root.remove();
+  });
+});
+
+describe("viewer workbench chrome", () => {
+  async function openFixture(store = new MemoryRecentStore()) {
+    localStorage.clear();
+    const root = document.createElement("main");
+    document.body.append(root);
+    const adapter = new MockAdapter();
+    const app = new ViewerApp(root, adapter, store);
+    await app.openSource(encoder.encode("fixture"), "fixture.ms");
+    const cleanup = () => {
+      app.dispose();
+      root.remove();
+      localStorage.clear();
+      delete document.documentElement.dataset.theme;
+    };
+    return { root, adapter, app, store, cleanup };
+  }
+
+  it("records opened workbooks in the library and reopens the saved copy", async () => {
+    const { root, adapter, store, cleanup } = await openFixture();
+    await vi.waitFor(() => expect(root.querySelectorAll(".library-open")).toHaveLength(1));
+    const entry = root.querySelector(".library-item")!;
+    expect(entry.getAttribute("aria-current")).toBe("true");
+    expect(entry.textContent).toContain("fixture.ms");
+    expect(entry.textContent).toContain("2 sheets");
+    expect(entry.textContent).toContain("Saved copy");
+    const [recorded] = await store.list();
+    expect(new TextDecoder().decode(recorded!.source)).toBe("fixture");
+
+    adapter.lastAcceptedSource = undefined;
+    root.querySelector<HTMLButtonElement>(".library-open")!.click();
+    await vi.waitFor(() => expect(adapter.lastAcceptedSource).toBeDefined());
+    expect(new TextDecoder().decode(adapter.lastAcceptedSource)).toBe("fixture");
+    expect(await store.list()).toHaveLength(1);
+    cleanup();
+  });
+
+  it("filters and removes library entries without touching the open workbook", async () => {
+    const store = new MemoryRecentStore();
+    await store.put({ id: "old", name: "archive.csv", openedAt: 1, size: 3, sheetCount: 1, source: encoder.encode("a,b") });
+    const { root, cleanup } = await openFixture(store);
+    await vi.waitFor(() => expect(root.querySelectorAll(".library-open")).toHaveLength(2));
+    const filter = root.querySelector<HTMLInputElement>("#library-filter")!;
+    filter.value = "arch";
+    filter.dispatchEvent(new Event("input"));
+    expect([...root.querySelectorAll(".library-name")].map((name) => name.textContent)).toEqual(["archive.csv"]);
+    root.querySelector<HTMLButtonElement>(".library-remove")!.click();
+    await vi.waitFor(() => expect(root.querySelector("#status")?.textContent).toBe("Removed archive.csv from recent workbooks"));
+    expect((await store.list()).map((entry) => entry.name)).toEqual(["fixture.ms"]);
+    expect(root.querySelector("#file-name")?.textContent).toBe("fixture.ms");
+    cleanup();
+  });
+
+  it("switches layouts, hides the toolbar and side panel, and persists the choices", async () => {
+    const { root, cleanup } = await openFixture();
+    const shell = root.querySelector("#app-shell")!;
+    expect(shell.classList.contains("layout-split")).toBe(true);
+    root.querySelector<HTMLButtonElement>("[data-layout='grid']")!.click();
+    expect(shell.classList.contains("layout-grid")).toBe(true);
+    expect(root.querySelector("#inspector")?.getAttribute("aria-hidden")).toBe("true");
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", ctrlKey: true }));
+    expect(shell.classList.contains("layout-split")).toBe(true);
+    root.querySelector<HTMLButtonElement>("[data-layout='source']")!.click();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", ctrlKey: true }));
+    expect(shell.classList.contains("layout-split")).toBe(true);
+
+    root.querySelector<HTMLButtonElement>("#toggle-toolbar")!.click();
+    expect(shell.classList.contains("toolbar-hidden")).toBe(true);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "F1", ctrlKey: true }));
+    expect(shell.classList.contains("toolbar-hidden")).toBe(false);
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "b", ctrlKey: true }));
+    expect(shell.classList.contains("side-collapsed")).toBe(true);
+    root.querySelector<HTMLButtonElement>("[data-panel='outline']")!.click();
+    expect(shell.classList.contains("side-collapsed")).toBe(false);
+    expect(root.querySelector<HTMLElement>("[data-side-view='outline']")!.hidden).toBe(false);
+    expect(root.querySelector("#name-list")?.textContent).toContain("first_input");
+
+    root.querySelector<HTMLButtonElement>("[data-layout='grid']")!.click();
+    const saved = JSON.parse(localStorage.getItem("marksheet.viewer.preferences") ?? "{}");
+    expect(saved).toMatchObject({ layout: "grid", toolbar: true, sideOpen: true, sidePanel: "outline" });
+    cleanup();
+  });
+
+  it("applies and remembers the selected theme, defaulting to light", async () => {
+    const { root, cleanup } = await openFixture();
+    expect(document.documentElement.dataset.theme).toBe("light");
+    const select = root.querySelector<HTMLSelectElement>("#theme-select")!;
+    select.value = "nord";
+    select.dispatchEvent(new Event("change"));
+    expect(document.documentElement.dataset.theme).toBe("nord");
+    expect(JSON.parse(localStorage.getItem("marksheet.viewer.preferences") ?? "{}").theme).toBe("nord");
+    cleanup();
+  });
+
+  it("enters and leaves full view", async () => {
+    const { root, cleanup } = await openFixture();
+    const shell = root.querySelector("#app-shell")!;
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: ".", ctrlKey: true }));
+    expect(shell.classList.contains("full-view")).toBe(true);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(shell.classList.contains("full-view")).toBe(false);
+    root.querySelector<HTMLButtonElement>("#toggle-full-view")!.click();
+    root.querySelector<HTMLButtonElement>("#exit-full-view")!.click();
+    expect(shell.classList.contains("full-view")).toBe(false);
+    cleanup();
+  });
+
+  it("extends a range selection, summarizes it, and uses it as the edit target", async () => {
+    const { root, adapter, cleanup } = await openFixture();
+    root.querySelector<HTMLElement>("[data-coordinate='1:1']")!.click();
+    root.querySelector<HTMLElement>("[data-coordinate='2:3']")!.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true }));
+    expect((root.querySelector("#name-box") as HTMLInputElement).value).toBe("A1:B3");
+    expect(root.querySelectorAll(".cell-in-range")).toHaveLength(6);
+    expect(root.querySelector("#selection-summary")?.textContent).toBe("Average 2   Count 1   Sum 2");
+    expect(root.querySelector(".column-header[data-column='2']")?.classList.contains("header-active")).toBe(true);
+    expect(root.querySelector("#crumb-cell")?.textContent).toBe("A1:B3");
+
+    (root.querySelector("#style-id") as HTMLInputElement).value = "headline";
+    root.querySelector<HTMLButtonElement>("#apply-style")!.click();
+    await vi.waitFor(() => expect(adapter.edit).toHaveBeenCalled());
+    expect(JSON.stringify(adapter.edit.mock.calls.at(-1)?.[0])).toContain("\"end\":{\"column\":2,\"row\":3}");
+
+    root.querySelector<HTMLElement>("[data-coordinate='1:2']")!.click();
+    expect((root.querySelector("#name-box") as HTMLInputElement).value).toBe("A2");
+    expect(root.querySelector("#selection-summary")?.hasAttribute("hidden")).toBe(true);
+    cleanup();
+  });
+
+  it("navigates to sheet-qualified coordinates from the name box", async () => {
+    const { root, adapter, cleanup } = await openFixture();
+    const nameBox = root.querySelector("#name-box") as HTMLInputElement;
+    nameBox.value = "Summary!B4";
+    nameBox.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+    await vi.waitFor(() => expect(adapter.visibleRegion.mock.calls.at(-1)?.[0]).toBe("summary"));
+    await vi.waitFor(() => expect(nameBox.value).toBe("B4"));
+    expect(root.querySelector(".sheet-tab[aria-selected='true']")?.textContent).toBe("Summary");
+    expect(root.querySelector("#crumb-sheet")?.textContent).toBe("Summary");
+
+    nameBox.value = "nowhere!A1";
+    nameBox.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+    expect(root.querySelector("#status")?.textContent).toBe("Invalid sheet-qualified coordinate or range: nowhere!A1");
+    cleanup();
+  });
+
+  it("badges diagnostics on the problems rail button", async () => {
+    localStorage.clear();
+    const root = document.createElement("main");
+    document.body.append(root);
+    const adapter = new MockAdapter();
+    adapter.diagnostics = [diagnostic("E1", "formula cycle")];
+    const app = new ViewerApp(root, adapter);
+    await app.openSource(encoder.encode("fixture"), "fixture.ms");
+    const badge = root.querySelector<HTMLElement>("#problem-badge")!;
+    expect(badge.hidden).toBe(false);
+    expect(badge.textContent).toBe("1");
+    expect(badge.dataset.severity).toBe("error");
+    app.dispose();
+    root.remove();
+    localStorage.clear();
   });
 });

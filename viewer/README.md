@@ -12,17 +12,65 @@ Viewer types are re-exported directly from the binding's generated
 
 The viewer provides:
 
-- local `.ms`, bare `.csv`, and Markdown-table `.md` open, guarded File System
-  Access saves when a browser supplies a file handle, and an explicit download
-  fallback otherwise;
+- local `.ms`, bare `.csv`, and Markdown-table `.md` open (file picker,
+  keyboard shortcut, or drag and drop), guarded File System Access saves when a
+  browser supplies a file handle, and an explicit download fallback otherwise;
 - source-order sheet tabs and a finite 30×12 viewport with three-cell overscan;
 - separate authored, formula, calculated, virtual-fill, resolved-style, and
   geometry layers;
-- a formula bar, A1/range/declared-name box, semantic name/style/width/height controls;
-- source-linked cells and diagnostics plus an exact, synchronized source view;
+- a formula bar with a cell-kind badge, an A1/range/sheet-qualified/declared-name
+  box, range selection (drag, Shift+click, Shift+arrow) with Average/Count/Sum,
+  and a collapsible toolbar of semantic name/style/width/height controls;
+- source-linked cells and diagnostics plus an exact, synchronized source view
+  that can sit beside the grid, replace it, or be hidden, with a resizable
+  divider;
+- a side panel for the recent-workbook library, declared names and styles in
+  view, and problems, plus a command palette and a full view that shows only
+  the grid;
+- light (default), dark, solar, and nord themes;
 - stale-response suppression and worker-restart cancellation; and
 - view-only rendering when error-level formula diagnostics make transactional
   edits unsafe.
+
+### Workbench layout
+
+| Area | Contents |
+| --- | --- |
+| Left rail | Library, Names & styles, and Problems panels (with a problem-count badge); the command palette |
+| Side panel | The selected panel; click its rail button again or press Ctrl/⌘+B to hide it |
+| Top bar | File › sheet › selection, Save, the Grid/Split/Source layout switch, the toolbar toggle, and full view |
+| Toolbar | Viewport movement, apply/define style, set a declared name's target, column width and row height |
+| Status bar | Worker status, selection summary, viewport extent, and the theme picker |
+
+Keyboard shortcuts use Ctrl on Windows and Linux and ⌘ on macOS:
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl/⌘+K | Command palette: commands, `B4`, `summary!B4`, declared names, themes, recent files |
+| Ctrl/⌘+B | Show or hide the side panel |
+| Ctrl/⌘+J | Show or hide the source beside the grid |
+| Ctrl+F1 | Show or hide the toolbar |
+| Ctrl/⌘+. | Full view; Esc leaves it |
+| Ctrl/⌘+O, Ctrl/⌘+S | Open and save |
+
+Layout, panel, toolbar, source-width, and theme choices persist in this
+browser's `localStorage`; storage failures fall back to the defaults.
+
+### Recent-workbook library
+
+Every open and save records the workbook in IndexedDB on this device, keeping
+the 25 most recent. Each entry stores the exact bytes from that open or save.
+Where the browser can persist a File System Access handle, the entry is a
+*linked file*: reopening asks for permission and reopens the file in place, so
+Save keeps writing to it. Otherwise, or if the file has moved or permission is
+refused, the entry reopens from the saved copy and Save downloads a new file.
+Edits are not copied into the library until they are saved. Removing an entry
+only forgets it; the file itself is untouched. Nothing in the library leaves
+the browser.
+
+Authored fills are rendered exactly in every theme. When a style sets a fill
+but no text color, the viewer chooses near-black or near-white text for
+contrast, so light fills remain legible under dark themes.
 
 The grid never derives a dense allocation from the furthest authored cell.
 Jumping to a distant coordinate requests and realizes at most 648 cells.
@@ -83,10 +131,13 @@ for the full response, calculation-work, styling, and browser-number limits.
 
 `npm test` uses an in-memory protocol adapter in `happy-dom`. It covers bounded
 viewport realization, source-order tabs, focused semantic edits and patches,
-stale-response gating, and the external-change no-write invariant. Formula
+stale-response gating, the external-change no-write invariant, the library,
+layout and theme preferences, range selection, and sheet-qualified navigation.
+Formula
 diagnostic view-only behavior is covered across both the DOM adapter and Rust
 worker conformance tests. The viewer tests do not exercise an actual browser's File
-System Access write permission or writable stream.
+System Access write permission or writable stream, nor IndexedDB persistence of
+linked-file handles.
 
 Diagnostic rendering is deduplicated and capped at 100 DOM rows per refresh;
 the panel reports the total unique count and an overflow summary. This keeps a
@@ -104,8 +155,10 @@ Run `npm run dev`, open the displayed local URL in a browser, and choose
 `../examples/budget.ms`. Confirm the `Inputs` and `Summary` tabs remain in
 source order, select the declared name `tax_rate` using the name box, change
 `0.2` to `0.25`,
-then select `summary!B4` and confirm the calculated value is `1545`. The source
-view should show only the focused source change.
+then enter `summary!B4` in the name box and confirm the calculated value is
+`1545`. The source view should show only the focused source change. Reload the
+page and confirm `budget.ms` is listed in the library and the chosen theme and
+layout are kept.
 
 For the bare-form proof, open
 `../tests/conformance/valid/bare_csv.csv`. Confirm that it appears as `Sheet 1`

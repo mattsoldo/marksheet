@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import {
   applyResolvedStyle,
   columnTrackCss,
+  contrastingTextColor,
   emptyStyleProperties,
   formatPresentedCell,
   rowHeightCss,
@@ -92,5 +93,19 @@ describe("deterministic core presentation", () => {
     emptyText.source = { Authored: { value: { kind: "text", value: "" }, source_span: null } };
     expect(formatPresentedCell(blank, "en-US")).toBe("");
     expect(formatPresentedCell(emptyText, "en-US")).toBe('""');
+  });
+});
+
+describe("contrastingTextColor", () => {
+  it("chooses dark text on light fills and light text on dark fills", () => {
+    expect(contrastingTextColor("#e8eef7")).toBe("#1b1d21");
+    expect(contrastingTextColor("#FFF")).toBe("#1b1d21");
+    expect(contrastingTextColor("#1f2a44")).toBe("#f5f6f8");
+    expect(contrastingTextColor("#000000")).toBe("#f5f6f8");
+  });
+
+  it("ignores fills that are not hex colors", () => {
+    expect(contrastingTextColor("rebeccapurple")).toBeUndefined();
+    expect(contrastingTextColor("#12345")).toBeUndefined();
   });
 });

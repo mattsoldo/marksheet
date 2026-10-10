@@ -1,4 +1,23 @@
 import { formatCoordinate, parseRange } from "./a1";
+import {
+  MemoryRecentStore,
+  describeOpenedAt,
+  formatByteSize,
+  groupRecents,
+  recordRecent,
+  type PersistedFileHandle,
+  type RecentEntry,
+  type RecentStore,
+} from "./library";
+import {
+  THEMES,
+  loadPreferences,
+  savePreferences,
+  type Layout,
+  type SidePanel,
+  type Theme,
+  type ViewerPreferences,
+} from "./preferences";
 import { ExternalFileChangeError, LocalFileSession, downloadSource } from "./local-file";
 import type {
   A1Range,
@@ -14,6 +33,7 @@ import type {
 import {
   applyResolvedStyle,
   buildViewportStyleMap,
+  contrastingTextColor,
   columnTrackCss,
   formatPresentedCell,
   presentedValueKind,
@@ -60,17 +80,30 @@ export class ViewerApp {
   #source: Uint8Array<ArrayBufferLike> = new Uint8Array();
   #disposed = false;
   #mutationBusy = false;
+  /** The far corner of a range selection; `#selected` stays the active cell. */
+  #selectionEnd: Coordinate | undefined;
+  #dragSelecting = false;
+  #pointerHandled = false;
+  #preferences: ViewerPreferences = loadPreferences();
+  #recents: RecentEntry[] = [];
+  #recentId: string | undefined;
+  readonly #events = new AbortController();
 
   constructor(
     private readonly root: HTMLElement,
     private readonly adapter: WorkbenchAdapter,
+    private readonly recentStore: RecentStore = new MemoryRecentStore(),
   ) {
     this.renderShell();
     this.bindEvents();
+    this.bindWorkbenchChrome();
+    this.applyPreferences();
+    void this.loadRecents();
   }
 
   dispose(): void {
     this.#disposed = true;
+    this.#events.abort();
     this.#regionGate.invalidate();
     this.adapter.dispose();
   }
@@ -93,7 +126,10 @@ export class ViewerApp {
       this.#fileSession = session;
       this.#activeSheet = opened.snapshot.sheets[0]?.id;
       this.#selected = { column: 1, row: 1 };
+      this.#selectionEnd = undefined;
+      this.#recentId = undefined;
       this.updateWorkbookChrome();
+      void this.rememberRecent(source, session?.handle as PersistedFileHandle | undefined);
       const refreshed = await this.refreshVisibleRegion();
       if (refreshed) {
         const snapshot = this.#snapshot ?? opened.snapshot;
@@ -120,77 +156,166 @@ export class ViewerApp {
 
   private renderShell(): void {
     this.root.innerHTML = `
-      <div class="app-shell">
-        <header class="topbar">
-          <div class="brand"><span class="brand-mark" aria-hidden="true">M</span> Marksheet</div>
-          <span class="file-name" id="file-name">No workbook open</span>
-          <div class="topbar-actions">
-            <input class="sr-only" id="file-input" type="file" accept=".ms,.csv,.md,text/plain,text/markdown" />
-            <button id="open-file" type="button">Open local file</button>
-            <button id="save-file" class="primary" type="button" disabled>Save</button>
-            <button id="cancel-work" type="button" disabled>Cancel work</button>
+      <div class="app-shell" id="app-shell">
+        <nav class="rail" aria-label="Panels">
+          <span class="rail-logo" aria-hidden="true">M</span>
+          <button class="rail-button" type="button" data-panel="library" title="Library (Ctrl+B)" aria-label="Library">
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5h4l1.3 1.3H14v6.7H2z"/></svg>
+          </button>
+          <button class="rail-button" type="button" data-panel="outline" title="Names and styles" aria-label="Names and styles">
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h7M2.5 11.5h9"/></svg>
+          </button>
+          <button class="rail-button" type="button" data-panel="problems" title="Problems" aria-label="Problems">
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 5.2v3.3M8 10.9v.1"/></svg><span class="rail-badge" id="problem-badge" hidden></span>
+          </button>
+          <span class="rail-spacer"></span>
+          <button class="rail-button" type="button" id="open-palette" title="Command palette (Ctrl+K)" aria-label="Command palette">
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 2.5a2 2 0 1 0 0 4h5a2 2 0 1 0 0-4v11a2 2 0 1 0 0-4h-5a2 2 0 1 0 0 4z"/></svg>
+          </button>
+        </nav>
+
+        <aside class="side-panel" id="side-panel" aria-labelledby="side-title">
+          <div class="side-head">
+            <span class="side-title" id="side-title">Library</span>
+            <button class="icon-button" type="button" id="collapse-side" title="Hide panel (Ctrl+B)" aria-label="Hide panel"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m10 4-4 4 4 4"/></svg></button>
           </div>
-        </header>
-        <div class="toolbar" aria-label="Editing controls">
-          <button id="pan-up" type="button" title="Move viewport up">↑</button>
-          <button id="pan-left" type="button" title="Move viewport left">←</button>
-          <button id="pan-right" type="button" title="Move viewport right">→</button>
-          <button id="pan-down" type="button" title="Move viewport down">↓</button>
-          <label>Style <input id="style-id" size="9" placeholder="money" /></label>
-          <label><input id="style-bold" type="checkbox" /> Bold</label>
-          <label>Fill <input id="style-fill" type="color" value="#1f6feb" /></label>
-          <label>Number <select id="style-number"><option value="">Unspecified</option><option>General</option><option>Integer</option><option>Decimal</option><option>Percent</option><option>Currency</option><option>Date</option><option>DateTime</option></select></label>
-          <label>Currency <input id="style-currency" size="4" maxlength="3" value="USD" aria-label="ISO currency code" /></label>
-          <button id="define-style" type="button">Define</button>
-          <button id="apply-style" type="button">Apply</button>
-          <label>Name <input id="name-id" size="9" placeholder="tax_rate" /></label>
-          <button id="set-name" type="button">Set target</button>
-          <label>Width <input id="column-width" type="number" min="1" step="0.5" size="5" /></label>
-          <label>Height <input id="row-height" type="number" min="1" step="0.5" size="5" /></label>
-          <span class="toolbar-spacer"></span>
-          <button id="toggle-source" type="button" aria-pressed="true">Source</button>
-        </div>
-        <section class="workspace">
-          <section class="sheet-workspace" aria-label="Workbook">
-            <nav class="sheet-tabs" id="sheet-tabs" aria-label="Sheets"></nav>
-            <div class="formula-strip">
-              <label class="sr-only" for="name-box">Name box</label>
-              <input class="cell-address" id="name-box" value="A1" aria-label="Coordinate, range, or declared name" />
-              <label class="sr-only" for="formula-input">Formula or cell value</label>
-              <input id="formula-input" placeholder="Select an authored cell to edit" disabled />
-            </div>
-            <div class="grid-shell" id="grid-shell">
-              <div class="empty-state" id="grid-empty">Open a Marksheet or CSV file to inspect its sparse workbook.</div>
-              <div class="grid" id="grid" role="grid" aria-label="Workbook cells" hidden></div>
-            </div>
+          <section class="side-view library-view" data-side-view="library">
+            <input class="sr-only" id="file-input" type="file" accept=".ms,.csv,.md,text/plain,text/markdown" />
+            <button class="open-file" id="open-file" type="button"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg> Open file…</button>
+            <label class="side-filter"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.3"/><path d="m10.3 10.3 3.2 3.2"/></svg><span class="sr-only">Filter recent workbooks</span><input id="library-filter" type="search" placeholder="Filter recent" autocomplete="off" /></label>
+            <div class="library-list" id="library-list" role="list" aria-label="Recent workbooks"></div>
+            <p class="side-foot">Recent workbooks stay in this browser. Linked files reopen in place; others reopen from the copy saved here.</p>
           </section>
-          <aside class="inspector-panel" id="inspector">
-            <section class="source-panel">
-              <div class="panel-title" id="source-title">Exact source bytes</div>
-              <textarea id="source-view" readonly spellcheck="false" aria-label="Exact workbook source"></textarea>
+          <section class="side-view" data-side-view="outline" hidden>
+            <div class="side-heading">Declared names</div>
+            <div class="outline-list" id="name-list"></div>
+            <div class="side-heading">Styles in view</div>
+            <div class="outline-list" id="style-list"></div>
+          </section>
+          <section class="side-view diagnostics" data-side-view="problems" hidden aria-live="polite">
+            <div class="diagnostics-header"><span class="side-heading">Diagnostics</span><span class="count-pill" id="diagnostic-count">0</span></div>
+            <div id="diagnostic-list"><span class="muted-note">No diagnostics.</span></div>
+          </section>
+        </aside>
+
+        <main class="editor">
+          <header class="topbar">
+            <nav class="crumbs" aria-label="Location">
+              <span class="file-name" id="file-name">No workbook open</span>
+              <span class="crumb-sep" aria-hidden="true">›</span><span class="crumb" id="crumb-sheet"></span>
+              <span class="crumb-sep" aria-hidden="true">›</span><span class="crumb crumb-cell" id="crumb-cell"></span>
+            </nav>
+            <span class="topbar-spacer"></span>
+            <button class="ghost-button" id="cancel-work" type="button" disabled>Cancel work</button>
+            <button class="palette-hint" id="palette-hint" type="button">Commands <kbd>Ctrl K</kbd></button>
+            <div class="segmented" role="group" aria-label="Layout">
+              <button type="button" data-layout="grid" title="Grid only">Grid</button>
+              <button type="button" data-layout="split" title="Grid and source (Ctrl+J)">Split</button>
+              <button type="button" data-layout="source" title="Source only">Source</button>
+            </div>
+            <button class="icon-button" id="toggle-toolbar" type="button" title="Show or hide toolbar (Ctrl+F1)" aria-label="Toolbar"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 10 4-4 4 4"/></svg></button>
+            <button class="icon-button" id="toggle-full-view" type="button" title="Full view (Ctrl+.)" aria-label="Full view"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10"/></svg></button>
+            <button class="primary" id="save-file" type="button" disabled>Save</button>
+          </header>
+
+          <div class="toolbar-wrap" id="toolbar-wrap">
+            <div class="toolbar" id="toolbar" role="toolbar" aria-label="Editing controls">
+              <div class="tool-group" aria-label="Move viewport">
+                <button class="tool-button" id="pan-left" type="button" title="Move viewport left" aria-label="Move viewport left"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8H3M7 4 3 8l4 4"/></svg></button>
+                <button class="tool-button" id="pan-up" type="button" title="Move viewport up" aria-label="Move viewport up"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M4 7l4-4 4 4"/></svg></button>
+                <button class="tool-button" id="pan-down" type="button" title="Move viewport down" aria-label="Move viewport down"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M4 9l4 4 4-4"/></svg></button>
+                <button class="tool-button" id="pan-right" type="button" title="Move viewport right" aria-label="Move viewport right"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4"/></svg></button>
+              </div>
+              <div class="tool-group" aria-label="Style">
+                <label class="tool-field"><span class="tool-label">Style</span><input id="style-id" size="9" placeholder="money" list="style-options" autocomplete="off" /></label>
+                <datalist id="style-options"></datalist>
+                <button class="tool-button text" id="apply-style" type="button" title="Apply the named style to the selection">Apply</button>
+              </div>
+              <div class="tool-group" aria-label="Define style">
+                <label class="tool-toggle" title="Bold"><input id="style-bold" type="checkbox" /><span aria-hidden="true">B</span><span class="sr-only">Bold</span></label>
+                <label class="tool-color" title="Fill"><span class="sr-only">Fill</span><input id="style-fill" type="color" value="#e8eef7" /></label>
+                <label class="tool-field"><span class="sr-only">Number</span><select id="style-number" aria-label="Number format"><option value="">Number…</option><option>General</option><option>Integer</option><option>Decimal</option><option>Percent</option><option>Currency</option><option>Date</option><option>DateTime</option></select></label>
+                <label class="tool-field"><span class="sr-only">Currency</span><input id="style-currency" size="4" maxlength="3" value="USD" aria-label="ISO currency code" /></label>
+                <button class="tool-button text" id="define-style" type="button" title="Define the named style from these settings">Define</button>
+              </div>
+              <div class="tool-group" aria-label="Name">
+                <label class="tool-field"><span class="tool-label">#</span><input id="name-id" size="9" placeholder="tax_rate" aria-label="Declared name" autocomplete="off" /></label>
+                <button class="tool-button text" id="set-name" type="button" title="Point the name at the selection">Set target</button>
+              </div>
+              <div class="tool-group" aria-label="Geometry">
+                <label class="tool-field"><span class="tool-label">Width</span><input id="column-width" type="number" min="1" step="0.5" size="5" /><span class="tool-unit">ch</span></label>
+                <label class="tool-field"><span class="tool-label">Height</span><input id="row-height" type="number" min="1" step="0.5" size="5" /><span class="tool-unit">pt</span></label>
+              </div>
+            </div>
+          </div>
+
+          <div class="formula-strip">
+            <label class="sr-only" for="name-box">Name box</label>
+            <input class="cell-address" id="name-box" value="A1" aria-label="Coordinate, range, or declared name" autocomplete="off" spellcheck="false" />
+            <span class="fx" aria-hidden="true">fx</span>
+            <label class="sr-only" for="formula-input">Formula or cell value</label>
+            <input id="formula-input" placeholder="Select an authored cell to edit" disabled autocomplete="off" spellcheck="false" />
+            <span class="cell-kind" id="cell-kind" hidden></span>
+          </div>
+
+          <section class="workspace" id="workspace" aria-label="Workbook">
+            <div class="grid-shell" id="grid-shell">
+              <div class="empty-state" id="grid-empty">
+                <div class="empty-card">
+                  <div class="empty-mark" aria-hidden="true">M</div>
+                  <h1>Open a workbook</h1>
+                  <p>Marksheet <code>.ms</code>, CSV, or Markdown-table files. Everything stays on this device.</p>
+                  <button class="primary" id="empty-open" type="button">Open file…</button>
+                  <p class="muted-note">or drop a file anywhere in this window</p>
+                </div>
+              </div>
+              <div class="grid" id="grid" role="grid" aria-label="Workbook cells" aria-multiselectable="true" hidden></div>
+            </div>
+            <div class="pane-divider" id="source-divider" role="separator" aria-orientation="vertical" aria-label="Resize source pane" aria-controls="inspector" tabindex="0" title="Drag to resize · double-click to reset"></div>
+            <section class="source-pane" id="inspector" aria-label="Source">
+              <div class="source-head"><span class="source-title" id="source-title">Exact source bytes</span><span class="source-meta" id="source-meta"></span></div>
+              <div class="source-code">
+                <div class="source-gutter" id="source-gutter" aria-hidden="true"></div>
+                <div class="source-scroll">
+                  <div class="source-line-highlight" id="source-highlight" hidden></div>
+                  <textarea id="source-view" readonly wrap="off" spellcheck="false" aria-label="Exact workbook source"></textarea>
+                </div>
+              </div>
             </section>
-            <section class="diagnostics" aria-live="polite">
-              <div class="diagnostics-header"><span class="panel-title">Diagnostics</span><span id="diagnostic-count">0</span></div>
-              <div id="diagnostic-list"><span class="file-name">No diagnostics.</span></div>
-            </section>
-          </aside>
-        </section>
+          </section>
+
+          <div class="sheet-bar">
+            <nav class="sheet-tabs" id="sheet-tabs" role="tablist" aria-label="Sheets"></nav>
+            <span class="topbar-spacer"></span>
+            <button class="ghost-button exit-full-view" id="exit-full-view" type="button">Exit full view <kbd>Esc</kbd></button>
+          </div>
+        </main>
+
         <footer class="statusbar" aria-live="polite">
           <span id="status" class="status-ok">Ready</span>
+          <span class="status-spacer"></span>
+          <span class="selection-summary" id="selection-summary" hidden></span>
           <span id="viewport-status">No viewport</span>
+          <label class="theme-picker"><span>Theme</span><select id="theme-select" aria-label="Theme"><option value="light">Light</option><option value="dark">Dark</option><option value="solar">Solar</option><option value="nord">Nord</option></select></label>
         </footer>
+
+        <dialog class="palette" id="command-palette" aria-label="Command palette">
+          <input id="palette-input" placeholder="Type a command, a cell such as B4, a declared name, or a recent file…" autocomplete="off" spellcheck="false" />
+          <div class="palette-list" id="palette-list" role="listbox" aria-label="Commands"></div>
+        </dialog>
+        <div class="drop-overlay" id="drop-overlay" hidden><div>Drop to open</div></div>
       </div>`;
   }
 
   private bindEvents(): void {
     this.byId("open-file").addEventListener("click", () => void this.pickFile());
+    this.byId("empty-open").addEventListener("click", () => void this.pickFile());
     this.byId<HTMLInputElement>("file-input").addEventListener("change", (event) => {
       const file = (event.currentTarget as HTMLInputElement).files?.[0];
       if (file) void this.openBrowserFile(file);
     });
     this.byId("save-file").addEventListener("click", () => void this.save());
     this.byId("cancel-work").addEventListener("click", () => void this.cancelWork());
-    this.byId("toggle-source").addEventListener("click", () => this.toggleSource());
     this.byId("pan-up").addEventListener("click", () => void this.pan(0, -20));
     this.byId("pan-down").addEventListener("click", () => void this.pan(0, 20));
     this.byId("pan-left").addEventListener("click", () => void this.pan(-8, 0));
@@ -293,12 +418,14 @@ export class ViewerApp {
         this.#source = this.#fileSession.baseSource;
         this.updateSourceView();
         this.setStatus(result === "saved" ? "Saved focused source patches" : "No changes to save", "ok");
+        void this.rememberRecent(this.#source, this.#fileSession.handle as PersistedFileHandle);
       } else {
         const payload = responsePayload(await this.adapter.sourceBytes(), "source_bytes");
         const source = Uint8Array.from(payload.source);
         downloadSource(source, this.#fileName);
         this.#source = source;
         this.setStatus(`Downloaded ${this.#fileName}`, "ok");
+        void this.rememberRecent(source);
       }
     } catch (error) {
       if (error instanceof ExternalFileChangeError) {
@@ -435,9 +562,27 @@ export class ViewerApp {
   }
 
   private async navigate(target: string): Promise<void> {
+    const qualified = /^(?:'([^']+)'|([^!]+))!(.+)$/.exec(target.trim());
+    if (qualified) {
+      const sheetText = qualified[1] ?? qualified[2] ?? "";
+      const sheet = this.#snapshot?.sheets.find((candidate) => candidate.id === sheetText)
+        ?? this.#snapshot?.sheets.find((candidate) => candidate.label.toLowerCase() === sheetText.toLowerCase());
+      const range = parseRange(qualified[3] ?? "");
+      if (!sheet || !range) {
+        this.setStatus(`Invalid sheet-qualified coordinate or range: ${target}`, "error");
+        return;
+      }
+      this.#activeSheet = sheet.id;
+      this.#selected = range.start;
+      this.#selectionEnd = sameCoordinate(range.start, range.end) ? undefined : range.end;
+      this.updateWorkbookChrome();
+      await this.refreshVisibleRegion();
+      return;
+    }
     const parsed = parseRange(target);
     if (parsed) {
       this.#selected = parsed.start;
+      this.#selectionEnd = sameCoordinate(parsed.start, parsed.end) ? undefined : parsed.end;
       await this.refreshVisibleRegion();
       return;
     }
@@ -460,6 +605,7 @@ export class ViewerApp {
     }
     this.#activeSheet = resolved.sheet;
     this.#selected = resolved.range.start;
+    this.#selectionEnd = sameCoordinate(resolved.range.start, resolved.range.end) ? undefined : resolved.range.end;
     this.updateWorkbookChrome();
     await this.refreshVisibleRegion();
   }
@@ -469,6 +615,7 @@ export class ViewerApp {
       column: Math.max(1, this.#selected.column + columns),
       row: Math.max(1, this.#selected.row + rows),
     };
+    this.#selectionEnd = undefined;
     this.byId<HTMLInputElement>("name-box").value = formatCoordinate(this.#selected);
     await this.refreshVisibleRegion();
   }
@@ -485,14 +632,19 @@ export class ViewerApp {
       button.textContent = sheet.label;
       button.title = `${sheet.id} · ${sheet.authored_cell_count} authored cells`;
       button.setAttribute("aria-selected", String(sheet.id === this.#activeSheet));
+      button.setAttribute("role", "tab");
       button.addEventListener("click", () => {
         this.#activeSheet = sheet.id;
         this.#selected = { column: 1, row: 1 };
+        this.#selectionEnd = undefined;
         this.updateWorkbookChrome();
         void this.refreshVisibleRegion();
       });
       tabs.append(button);
     }
+    this.byId("crumb-sheet").textContent = this.#snapshot?.sheets.find((sheet) => sheet.id === this.#activeSheet)?.label ?? "";
+    this.root.querySelector(".app-shell")?.classList.toggle("has-workbook", Boolean(this.#snapshot));
+    this.renderOutline();
     this.updateSourceView();
   }
 
@@ -535,6 +687,7 @@ export class ViewerApp {
     headerRow.append(corner);
     for (const [columnIndex, column] of columns.entries()) {
       const header = this.gridElement("div", "column-header", columnName(column), undefined, "columnheader");
+      header.dataset.column = String(column);
       header.setAttribute("aria-colindex", String(columnIndex + 2));
       headerRow.append(header);
     }
@@ -547,6 +700,7 @@ export class ViewerApp {
       const gridRow = this.gridElement("div", "grid-row", "", undefined, "row");
       gridRow.setAttribute("aria-rowindex", String(rowIndex + 2));
       const header = this.gridElement("div", "row-header", String(row), undefined, "rowheader");
+      header.dataset.row = String(row);
       header.style.height = height;
       header.setAttribute("aria-colindex", "1");
       gridRow.append(header);
@@ -568,6 +722,7 @@ export class ViewerApp {
       grid.append(gridRow);
     }
     this.updateSelectionChrome();
+    this.renderStyleOptions(region);
     this.byId("viewport-status").textContent = `${region.sheet.label} · ${formatCoordinate(region.range.start)}:${formatCoordinate(region.range.end)} · ${region.cells.length} sparse / ${viewportCellCount(region.range)} rendered`;
   }
 
@@ -585,8 +740,37 @@ export class ViewerApp {
     if (role) element.setAttribute("role", role);
     if (coordinate) {
       element.dataset.coordinate = coordinateKey(coordinate);
-      element.addEventListener("click", () => {
-        this.#selected = coordinate;
+      element.addEventListener("pointerdown", (rawEvent) => {
+        const event = rawEvent as PointerEvent;
+        if (event.button !== 0) return;
+        if (event.shiftKey) {
+          this.#selectionEnd = sameCoordinate(coordinate, this.#selected) ? undefined : coordinate;
+        } else {
+          this.#selected = coordinate;
+          this.#selectionEnd = undefined;
+        }
+        this.#dragSelecting = true;
+        this.#pointerHandled = true;
+        this.updateSelectionChrome();
+      });
+      element.addEventListener("pointerenter", () => {
+        if (!this.#dragSelecting) return;
+        this.#selectionEnd = sameCoordinate(coordinate, this.#selected) ? undefined : coordinate;
+        this.updateSelectionChrome();
+      });
+      element.addEventListener("click", (event) => {
+        // A real pointer press already selected (and possibly dragged); clicks
+        // without one come from the keyboard or assistive technology.
+        if (this.#pointerHandled) {
+          this.#pointerHandled = false;
+          return;
+        }
+        if ((event as MouseEvent).shiftKey) {
+          this.#selectionEnd = sameCoordinate(coordinate, this.#selected) ? undefined : coordinate;
+        } else {
+          this.#selected = coordinate;
+          this.#selectionEnd = undefined;
+        }
         this.updateSelectionChrome();
       });
       element.addEventListener("dblclick", () => this.byId<HTMLInputElement>("formula-input").focus());
@@ -594,7 +778,8 @@ export class ViewerApp {
         const keyboard = event as KeyboardEvent;
         if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(keyboard.key)) {
           keyboard.preventDefault();
-          void this.moveGridSelection(coordinate, keyboard.key);
+          if (keyboard.shiftKey) this.extendSelection(keyboard.key);
+          else void this.moveGridSelection(coordinate, keyboard.key);
         }
       });
     }
@@ -608,6 +793,7 @@ export class ViewerApp {
         element.title = `Un-authored blank\nStyle layers: ${style.layers.map((layer) => layer.id).join(", ") || "resolved region"}`;
         element.setAttribute("aria-label", "Un-authored blank with resolved style");
         applyResolvedStyle(element, style.properties, "blank");
+        applyFillContrast(element, style.properties);
       }
       return;
     }
@@ -622,6 +808,7 @@ export class ViewerApp {
     element.setAttribute("aria-label", `${formatCoordinate(cell.coordinate)}: ${semanticCellLabel(cell)}`);
     element.dataset.layer = isVirtual ? "virtual" : "authored";
     applyResolvedStyle(element, cell.style.properties, presentedValueKind(cell));
+    applyFillContrast(element, cell.style.properties);
   }
 
   private async moveGridSelection(origin: Coordinate, key: string): Promise<void> {
@@ -638,6 +825,7 @@ export class ViewerApp {
     };
     if (next.column === origin.column && next.row === origin.row) return;
     this.#selected = next;
+    this.#selectionEnd = undefined;
     const range = this.#region?.range;
     const inViewport = range
       && next.column >= range.start.column
@@ -651,11 +839,28 @@ export class ViewerApp {
 
   private updateSelectionChrome(): void {
     const key = coordinateKey(this.#selected);
+    const bounds = this.selectionBounds();
     for (const element of this.root.querySelectorAll<HTMLElement>(".grid-cell")) {
+      const [column = 0, row = 0] = (element.dataset.coordinate ?? "").split(":").map(Number);
+      const inRange = this.#selectionEnd !== undefined && within(bounds, { column, row });
       element.classList.toggle("cell-selected", element.dataset.coordinate === key);
+      element.classList.toggle("cell-in-range", inRange);
+      element.setAttribute("aria-selected", String(inRange || element.dataset.coordinate === key));
       element.tabIndex = element.dataset.coordinate === key ? 0 : -1;
     }
-    this.byId<HTMLInputElement>("name-box").value = formatCoordinate(this.#selected);
+    for (const header of this.root.querySelectorAll<HTMLElement>(".column-header[data-column]")) {
+      const column = Number(header.dataset.column);
+      header.classList.toggle("header-active", column >= bounds.start.column && column <= bounds.end.column);
+    }
+    for (const header of this.root.querySelectorAll<HTMLElement>(".row-header[data-row]")) {
+      const row = Number(header.dataset.row);
+      header.classList.toggle("header-active", row >= bounds.start.row && row <= bounds.end.row);
+    }
+    const label = this.selectionLabel();
+    this.byId<HTMLInputElement>("name-box").value = label;
+    this.byId("crumb-cell").textContent = this.#snapshot ? label : "";
+    this.updateCellKind();
+    this.updateSelectionSummary();
     const selected = this.selectedCell();
     const formula = this.byId<HTMLInputElement>("formula-input");
     formula.value = sourceText(selected);
@@ -678,11 +883,18 @@ export class ViewerApp {
       : unique.length > rendered.length
         ? `${rendered.length} of ${unique.length}`
         : String(unique.length);
+    const badge = this.byId("problem-badge");
+    const problemCount = unique.length + truncatedScopes.reduce((total, [, count]) => total + count, 0);
+    badge.textContent = problemCount > 99 ? "99+" : String(problemCount);
+    badge.hidden = problemCount === 0;
+    badge.dataset.severity = unique.some((diagnostic) => diagnostic.severity === "error") || truncatedScopes.length > 0
+      ? "error"
+      : unique.some((diagnostic) => diagnostic.severity === "warning") ? "warning" : "info";
     const list = this.byId("diagnostic-list");
     list.replaceChildren();
     if (rendered.length === 0 && truncatedScopes.length === 0) {
       const empty = document.createElement("span");
-      empty.className = "file-name";
+      empty.className = "muted-note";
       empty.textContent = "No diagnostics in this viewport.";
       list.append(empty);
       return;
@@ -725,7 +937,11 @@ export class ViewerApp {
       source.dataset.encoding === "hex" ? "hex" : "utf8",
     );
     source.setSelectionRange(offsets.start, offsets.end);
-    if (focus) source.focus();
+    this.highlightSourceLine(offsets.start, true);
+    if (focus) {
+      if (this.#preferences.layout === "grid") this.setLayout("split");
+      source.focus();
+    }
   }
 
   private updateSourceView(): void {
@@ -733,22 +949,698 @@ export class ViewerApp {
     const view = this.byId<HTMLTextAreaElement>("source-view");
     view.value = formatted.text;
     view.dataset.encoding = formatted.encoding;
+    this.renderSourceGutter(formatted.text);
+    this.byId("source-highlight").hidden = true;
+    this.byId("source-meta").textContent = this.#snapshot || this.#source.length > 0
+      ? `${formatted.text.split("\n").length} lines · ${formatByteSize(this.#source.byteLength)}`
+      : "";
     this.byId("source-title").textContent = formatted.encoding === "utf8"
       ? "Exact source bytes"
       : "Exact source bytes (hex; invalid UTF-8)";
   }
 
   private toggleSource(): void {
-    const inspector = this.byId("inspector");
-    const button = this.byId("toggle-source");
-    const hidden = inspector.hidden;
-    inspector.hidden = !hidden;
-    button.setAttribute("aria-pressed", String(hidden));
+    // Split hides the source; grid-only and source-only both return to split.
+    this.setLayout(this.#preferences.layout === "split" ? "grid" : "split");
+  }
+
+
+  // ---------------------------------------------------------------------------
+  // Workbench chrome: panels, layout, themes, library, palette, and resizing.
+
+  private bindWorkbenchChrome(): void {
+    const signal = this.#events.signal;
+    for (const button of this.root.querySelectorAll<HTMLButtonElement>("[data-panel]")) {
+      button.addEventListener("click", () => {
+        const panel = button.dataset.panel as SidePanel;
+        if (this.#preferences.sideOpen && this.#preferences.sidePanel === panel) this.setSideOpen(false);
+        else this.setSidePanel(panel);
+      });
+    }
+    this.byId("collapse-side").addEventListener("click", () => this.setSideOpen(false));
+    for (const button of this.root.querySelectorAll<HTMLButtonElement>("[data-layout]")) {
+      button.addEventListener("click", () => this.setLayout(button.dataset.layout as Layout));
+    }
+    this.byId("toggle-toolbar").addEventListener("click", () => this.setToolbar(!this.#preferences.toolbar));
+    this.byId("toggle-full-view").addEventListener("click", () => this.setFullView(true));
+    this.byId("exit-full-view").addEventListener("click", () => this.setFullView(false));
+    this.byId<HTMLSelectElement>("theme-select").addEventListener("change", (event) => {
+      this.setTheme((event.currentTarget as HTMLSelectElement).value as Theme);
+    });
+    this.byId("library-filter").addEventListener("input", () => this.renderLibrary());
+    this.byId("open-palette").addEventListener("click", () => this.openPalette());
+    this.byId("palette-hint").addEventListener("click", () => this.openPalette());
+    this.bindPalette();
+    this.bindSourceDivider();
+    this.bindFileDrop();
+
+    const source = this.byId<HTMLTextAreaElement>("source-view");
+    source.addEventListener("scroll", () => {
+      this.byId("source-gutter").style.transform = `translateY(${-source.scrollTop}px)`;
+      this.positionSourceHighlight();
+    });
+
+    window.addEventListener("pointerup", () => {
+      this.#dragSelecting = false;
+      setTimeout(() => { this.#pointerHandled = false; }, 0);
+    }, { signal });
+    window.addEventListener("keydown", (event) => this.handleShortcut(event), { signal });
+  }
+
+  private handleShortcut(event: KeyboardEvent): void {
+    const command = event.ctrlKey || event.metaKey;
+    const key = event.key.toLowerCase();
+    if (event.key === "Escape" && this.root.querySelector(".app-shell")?.classList.contains("full-view")) {
+      event.preventDefault();
+      this.setFullView(false);
+    } else if (event.ctrlKey && event.key === "F1") {
+      event.preventDefault();
+      this.setToolbar(!this.#preferences.toolbar);
+    } else if (!command || event.altKey) {
+      return;
+    } else if (key === "b") {
+      event.preventDefault();
+      this.setSideOpen(!this.#preferences.sideOpen);
+    } else if (key === "j") {
+      event.preventDefault();
+      this.toggleSource();
+    } else if (key === ".") {
+      event.preventDefault();
+      this.setFullView(!this.root.querySelector(".app-shell")?.classList.contains("full-view"));
+    } else if (key === "k") {
+      event.preventDefault();
+      this.openPalette();
+    } else if (key === "o") {
+      event.preventDefault();
+      void this.pickFile();
+    } else if (key === "s" && this.#snapshot) {
+      event.preventDefault();
+      void this.save();
+    }
+  }
+
+  private applyPreferences(): void {
+    this.setTheme(this.#preferences.theme, false);
+    this.setLayout(this.#preferences.layout, false);
+    this.setSidePanel(this.#preferences.sidePanel, false);
+    this.setSideOpen(this.#preferences.sideOpen, false);
+    this.setToolbar(this.#preferences.toolbar, false);
+    this.setSourceWidth(this.#preferences.sourceWidth, false);
+  }
+
+  private updatePreferences(patch: Partial<ViewerPreferences>, persist = true): void {
+    this.#preferences = { ...this.#preferences, ...patch };
+    if (persist) savePreferences(this.#preferences);
+  }
+
+  private shell(): HTMLElement {
+    return this.byId("app-shell");
+  }
+
+  private setTheme(theme: Theme, persist = true): void {
+    const resolved = THEMES.includes(theme) ? theme : "light";
+    document.documentElement.dataset.theme = resolved;
+    this.byId<HTMLSelectElement>("theme-select").value = resolved;
+    this.updatePreferences({ theme: resolved }, persist);
+  }
+
+  private setLayout(layout: Layout, persist = true): void {
+    const shell = this.shell();
+    shell.classList.remove("layout-grid", "layout-split", "layout-source");
+    shell.classList.add(`layout-${layout}`);
+    for (const button of this.root.querySelectorAll<HTMLButtonElement>("[data-layout]")) {
+      button.setAttribute("aria-pressed", String(button.dataset.layout === layout));
+    }
+    this.byId("inspector").setAttribute("aria-hidden", String(layout === "grid"));
+    this.updatePreferences({ layout }, persist);
+    if (layout !== "grid") this.positionSourceHighlight();
+  }
+
+  private setSidePanel(panel: SidePanel, persist = true): void {
+    for (const view of this.root.querySelectorAll<HTMLElement>("[data-side-view]")) {
+      view.hidden = view.dataset.sideView !== panel;
+    }
+    for (const button of this.root.querySelectorAll<HTMLButtonElement>("[data-panel]")) {
+      button.setAttribute("aria-current", String(button.dataset.panel === panel));
+    }
+    this.byId("side-title").textContent = panel === "library" ? "Library" : panel === "outline" ? "Names & styles" : "Problems";
+    this.updatePreferences({ sidePanel: panel }, persist);
+    this.setSideOpen(true, persist);
+  }
+
+  private setSideOpen(open: boolean, persist = true): void {
+    this.shell().classList.toggle("side-collapsed", !open);
+    for (const button of this.root.querySelectorAll<HTMLButtonElement>("[data-panel]")) {
+      button.setAttribute("aria-expanded", String(open && button.dataset.panel === this.#preferences.sidePanel));
+    }
+    this.updatePreferences({ sideOpen: open }, persist);
+  }
+
+  private setToolbar(visible: boolean, persist = true): void {
+    this.shell().classList.toggle("toolbar-hidden", !visible);
+    const button = this.byId("toggle-toolbar");
+    button.setAttribute("aria-pressed", String(visible));
+    button.setAttribute("aria-expanded", String(visible));
+    this.byId("toolbar").inert = !visible;
+    this.updatePreferences({ toolbar: visible }, persist);
+  }
+
+  private setFullView(on: boolean): void {
+    this.shell().classList.toggle("full-view", on);
+    this.byId("toggle-full-view").setAttribute("aria-pressed", String(on));
+    if (on) this.root.querySelector<HTMLElement>(".grid-cell.cell-selected")?.focus();
+  }
+
+  // -- Source pane --------------------------------------------------------------
+
+  private setSourceWidth(width: number | null, persist = true): void {
+    const workspace = this.byId("workspace");
+    if (width === null) workspace.style.removeProperty("--source-width");
+    else workspace.style.setProperty("--source-width", `${Math.round(width)}px`);
+    this.byId("source-divider").setAttribute("aria-valuenow", String(width === null ? 0 : Math.round(width)));
+    this.updatePreferences({ sourceWidth: width === null ? null : Math.round(width) }, persist);
+  }
+
+  private clampSourceWidth(width: number): number {
+    const available = this.byId("workspace").getBoundingClientRect().width;
+    const max = available > 0 ? Math.max(240, available - 320) : width;
+    return Math.max(240, Math.min(max, width));
+  }
+
+  private bindSourceDivider(): void {
+    const divider = this.byId("source-divider");
+    divider.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      divider.setPointerCapture?.(event.pointerId);
+      divider.classList.add("dragging");
+      this.shell().classList.add("resizing");
+      const right = this.byId("workspace").getBoundingClientRect().right;
+      const move = (moveEvent: PointerEvent) => this.setSourceWidth(this.clampSourceWidth(right - moveEvent.clientX), false);
+      const end = (endEvent: PointerEvent) => {
+        divider.releasePointerCapture?.(endEvent.pointerId);
+        divider.removeEventListener("pointermove", move);
+        divider.removeEventListener("pointerup", end);
+        divider.removeEventListener("pointercancel", end);
+        divider.classList.remove("dragging");
+        this.shell().classList.remove("resizing");
+        this.setSourceWidth(this.clampSourceWidth(right - endEvent.clientX));
+      };
+      divider.addEventListener("pointermove", move);
+      divider.addEventListener("pointerup", end);
+      divider.addEventListener("pointercancel", end);
+    });
+    divider.addEventListener("dblclick", () => this.setSourceWidth(null));
+    divider.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      const current = this.byId("inspector").getBoundingClientRect().width;
+      const step = (event.shiftKey ? 64 : 16) * (event.key === "ArrowLeft" ? 1 : -1);
+      this.setSourceWidth(this.clampSourceWidth(current + step));
+    });
+  }
+
+  private renderSourceGutter(text: string): void {
+    const lines = text.length === 0 ? 0 : text.split("\n").length;
+    const gutter = this.byId("source-gutter");
+    gutter.textContent = Array.from({ length: lines }, (_, index) => String(index + 1)).join("\n");
+    gutter.style.minWidth = `${Math.max(2, String(lines).length) + 2}ch`;
+  }
+
+  #highlightedLine: number | undefined;
+
+  private highlightSourceLine(offset: number, reveal: boolean): void {
+    const view = this.byId<HTMLTextAreaElement>("source-view");
+    if (view.dataset.encoding === "hex") {
+      this.#highlightedLine = undefined;
+      this.byId("source-highlight").hidden = true;
+      return;
+    }
+    const line = view.value.slice(0, offset).split("\n").length - 1;
+    this.#highlightedLine = line;
+    if (reveal) {
+      const lineHeight = sourceLineHeight(view);
+      const top = line * lineHeight;
+      if (top < view.scrollTop || top + lineHeight > view.scrollTop + view.clientHeight) {
+        view.scrollTop = Math.max(0, top - view.clientHeight / 3);
+      }
+    }
+    this.positionSourceHighlight();
+  }
+
+  private positionSourceHighlight(): void {
+    const highlight = this.byId("source-highlight");
+    if (this.#highlightedLine === undefined) {
+      highlight.hidden = true;
+      return;
+    }
+    const view = this.byId<HTMLTextAreaElement>("source-view");
+    const lineHeight = sourceLineHeight(view);
+    highlight.hidden = false;
+    highlight.style.height = `${lineHeight}px`;
+    highlight.style.transform = `translateY(${this.#highlightedLine * lineHeight - view.scrollTop}px)`;
+  }
+
+  // -- Selection details -----------------------------------------------------
+
+  private updateCellKind(): void {
+    const badge = this.byId("cell-kind");
+    const cell = this.selectedCell();
+    if (!this.#snapshot) {
+      badge.hidden = true;
+      return;
+    }
+    badge.hidden = false;
+    let kind: string;
+    if (!cell) kind = "blank";
+    else if ("VirtualFill" in cell.source) kind = "fill";
+    else kind = cell.source.Authored.value.kind;
+    const labels: Record<string, string> = {
+      blank: "Blank", fill: "Fill", formula: "Formula", number: "Number", text: "Text",
+      boolean: "Boolean", date: "Date", date_time: "Date-time", error: "Error",
+    };
+    const styles = cell?.style.layers.map((layer) => layer.id).filter(Boolean) ?? [];
+    badge.dataset.kind = kind;
+    badge.textContent = [labels[kind] ?? kind, ...styles].join(" · ");
+    badge.title = kind === "fill"
+      ? "Virtual cell produced by an @fill rule; edit the rule in the source"
+      : `Cell kind${styles.length > 0 ? ` and style layers: ${styles.join(", ")}` : ""}`;
+  }
+
+  private updateSelectionSummary(): void {
+    const summary = this.byId("selection-summary");
+    if (!this.#selectionEnd || !this.#region) {
+      summary.hidden = true;
+      return;
+    }
+    const bounds = this.selectionBounds();
+    const cells = this.#region.cells.filter((cell) => within(bounds, cell.coordinate));
+    const numbers = cells.map(numericValue).filter((value): value is number => value !== undefined);
+    const parts: string[] = [];
+    if (numbers.length > 0) {
+      const sum = numbers.reduce((total, value) => total + value, 0);
+      parts.push(`Average ${formatSummaryNumber(sum / numbers.length)}`);
+      parts.push(`Count ${cells.length}`);
+      parts.push(`Sum ${formatSummaryNumber(sum)}`);
+    } else {
+      parts.push(`Count ${cells.length}`);
+    }
+    summary.textContent = parts.join("   ");
+    summary.hidden = false;
+  }
+
+  // -- Outline: names and styles -----------------------------------------------
+
+  private renderOutline(): void {
+    const names = this.byId("name-list");
+    names.replaceChildren();
+    const declared = this.#snapshot?.names ?? [];
+    if (declared.length === 0) {
+      names.append(mutedNote(this.#snapshot ? "No declared names." : "Open a workbook to see its names."));
+    }
+    for (const name of declared) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "outline-item";
+      const id = document.createElement("span");
+      id.className = "outline-id";
+      id.textContent = name.id;
+      const target = document.createElement("span");
+      target.className = "outline-detail";
+      target.textContent = describeNameTarget(name.target, name.resolved);
+      button.append(id, target);
+      button.addEventListener("click", () => {
+        void this.navigate(name.id);
+        if (name.source_span) this.selectSourceSpan(name.source_span, false);
+      });
+      names.append(button);
+    }
+  }
+
+  private renderStyleOptions(region: VisibleRegion): void {
+    const ids = new Set<string>();
+    for (const cell of region.cells) for (const layer of cell.style.layers) if (layer.id) ids.add(layer.id);
+    for (const styled of region.style_regions) for (const layer of styled.style.layers) if (layer.id) ids.add(layer.id);
+    const sorted = [...ids].sort();
+    const options = this.byId("style-options");
+    options.replaceChildren(...sorted.map((id) => Object.assign(document.createElement("option"), { value: id })));
+    const list = this.byId("style-list");
+    list.replaceChildren();
+    if (sorted.length === 0) list.append(mutedNote("No styles in the visible region."));
+    for (const id of sorted) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "outline-item";
+      button.title = "Use this style in the toolbar";
+      const label = document.createElement("span");
+      label.className = "outline-id";
+      label.textContent = id;
+      button.append(label);
+      button.addEventListener("click", () => {
+        this.byId<HTMLInputElement>("style-id").value = id;
+        this.setToolbar(true);
+        this.byId("style-id").focus();
+      });
+      list.append(button);
+    }
+  }
+
+  // -- Library -------------------------------------------------------------
+
+  private async loadRecents(): Promise<void> {
+    try {
+      this.#recents = await this.recentStore.list();
+    } catch {
+      this.#recents = [];
+    }
+    if (!this.#disposed) this.renderLibrary();
+  }
+
+  private async rememberRecent(source: Uint8Array, handle?: PersistedFileHandle): Promise<void> {
+    try {
+      const entry = await recordRecent(this.recentStore, {
+        name: this.#fileName,
+        source,
+        sheetCount: this.#snapshot?.sheets.length ?? 0,
+        ...(handle ? { handle } : {}),
+      });
+      this.#recentId = entry.id;
+      await this.loadRecents();
+    } catch {
+      // The library is a convenience; failing to record never blocks the workbook.
+    }
+  }
+
+  private renderLibrary(): void {
+    const list = this.byId("library-list");
+    const filter = this.byId<HTMLInputElement>("library-filter").value.trim().toLowerCase();
+    const entries = this.#recents.filter((entry) => entry.name.toLowerCase().includes(filter));
+    list.replaceChildren();
+    if (entries.length === 0) {
+      list.append(mutedNote(this.#recents.length === 0
+        ? "Workbooks you open appear here."
+        : "No recent workbooks match."));
+      return;
+    }
+    const now = Date.now();
+    for (const { group, entries: grouped } of groupRecents(entries, now)) {
+      const heading = document.createElement("div");
+      heading.className = "library-group";
+      heading.textContent = group;
+      list.append(heading);
+      for (const entry of grouped) list.append(this.libraryItem(entry, now));
+    }
+  }
+
+  private libraryItem(entry: RecentEntry, now: number): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "library-item";
+    row.setAttribute("role", "listitem");
+    row.setAttribute("aria-current", String(entry.id === this.#recentId));
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "library-open";
+    open.dataset.recentId = entry.id;
+    const name = document.createElement("span");
+    name.className = "library-name";
+    name.textContent = entry.name;
+    const meta = document.createElement("span");
+    meta.className = "library-meta";
+    meta.textContent = [
+      describeOpenedAt(entry.openedAt, now),
+      `${entry.sheetCount} sheet${entry.sheetCount === 1 ? "" : "s"}`,
+      formatByteSize(entry.size),
+    ].join(" · ");
+    const mode = document.createElement("span");
+    mode.className = "library-mode";
+    mode.textContent = entry.handle ? "Linked file" : "Saved copy";
+    open.title = entry.handle
+      ? `${entry.name}\nReopens the original file in place`
+      : `${entry.name}\nReopens the copy saved in this browser; Save downloads a new file`;
+    open.append(name, meta, mode);
+    open.addEventListener("click", () => void this.openRecent(entry));
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "library-remove";
+    remove.title = "Remove from recent workbooks (the file itself is not deleted)";
+    remove.setAttribute("aria-label", `Remove ${entry.name} from recent workbooks`);
+    remove.textContent = "×";
+    remove.addEventListener("click", () => void this.removeRecent(entry));
+    row.append(open, remove);
+    return row;
+  }
+
+  private async openRecent(entry: RecentEntry): Promise<void> {
+    if (this.#mutationBusy) {
+      this.setStatus("Another open, save, or edit is already in progress", "warning");
+      return;
+    }
+    try {
+      if (entry.handle) {
+        const linked = await this.readLinkedFile(entry.handle);
+        if (linked) {
+          await this.openSource(linked, entry.handle.name || entry.name, new LocalFileSession(entry.handle, linked));
+          return;
+        }
+        await this.openSource(entry.source, entry.name);
+        this.setStatus(`Opened the copy of ${entry.name} saved in this browser; the original file is unavailable`, "warning");
+        return;
+      }
+      await this.openSource(entry.source, entry.name);
+    } catch {
+      // `openSource` already presents the structured worker error.
+    }
+  }
+
+  /** Reads a linked file if the browser grants access; `undefined` means fall back to the snapshot. */
+  private async readLinkedFile(handle: PersistedFileHandle): Promise<Uint8Array | undefined> {
+    try {
+      const descriptor = { mode: "readwrite" as const };
+      let permission = await handle.queryPermission?.(descriptor) ?? "granted";
+      if (permission !== "granted") permission = await handle.requestPermission?.(descriptor) ?? "denied";
+      if (permission !== "granted") return undefined;
+      return new Uint8Array(await (await handle.getFile()).arrayBuffer());
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async removeRecent(entry: RecentEntry): Promise<void> {
+    try {
+      await this.recentStore.remove(entry.id);
+      if (this.#recentId === entry.id) this.#recentId = undefined;
+      await this.loadRecents();
+      this.setStatus(`Removed ${entry.name} from recent workbooks`, "ok");
+    } catch (error) {
+      this.setError(error);
+    }
+  }
+
+  // -- File drop ---------------------------------------------------------------
+
+  private bindFileDrop(): void {
+    const shell = this.shell();
+    const overlay = this.byId("drop-overlay");
+    let depth = 0;
+    const hasFiles = (event: DragEvent) => [...(event.dataTransfer?.types ?? [])].includes("Files");
+    shell.addEventListener("dragenter", (event) => {
+      if (!hasFiles(event)) return;
+      depth += 1;
+      overlay.hidden = false;
+    });
+    shell.addEventListener("dragleave", () => {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) overlay.hidden = true;
+    });
+    shell.addEventListener("dragover", (event) => {
+      if (hasFiles(event)) event.preventDefault();
+    });
+    shell.addEventListener("drop", (event) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      depth = 0;
+      overlay.hidden = true;
+      void this.openDroppedFile(event.dataTransfer);
+    });
+  }
+
+  private async openDroppedFile(transfer: DataTransfer | null): Promise<void> {
+    const item = [...(transfer?.items ?? [])].find((candidate) => candidate.kind === "file");
+    const withHandle = item as (DataTransferItem & { getAsFileSystemHandle?: () => Promise<unknown> }) | undefined;
+    try {
+      const handle = await withHandle?.getAsFileSystemHandle?.() as (PersistedFileHandle & { kind?: string }) | null | undefined;
+      if (handle && handle.kind === "file" && typeof handle.createWritable === "function") {
+        const bytes = new Uint8Array(await (await handle.getFile()).arrayBuffer());
+        await this.openSource(bytes, handle.name, new LocalFileSession(handle, bytes));
+        return;
+      }
+    } catch {
+      // Fall back to the dropped File below.
+    }
+    const file = transfer?.files[0];
+    if (file) await this.openBrowserFile(file);
+  }
+
+  // -- Command palette ---------------------------------------------------------
+
+  #paletteItems: PaletteItem[] = [];
+  #paletteIndex = 0;
+
+  private bindPalette(): void {
+    const dialog = this.byId<HTMLDialogElement>("command-palette");
+    const input = this.byId<HTMLInputElement>("palette-input");
+    input.addEventListener("input", () => {
+      this.#paletteIndex = 0;
+      this.renderPalette();
+    });
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const count = this.#paletteItems.length;
+        if (count === 0) return;
+        this.#paletteIndex = (this.#paletteIndex + (event.key === "ArrowDown" ? 1 : -1) + count) % count;
+        this.renderPalette();
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        const item = this.#paletteItems[this.#paletteIndex];
+        if (item) this.runPaletteItem(item);
+      }
+    });
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog) this.closePalette();
+    });
+  }
+
+  private openPalette(): void {
+    const dialog = this.byId<HTMLDialogElement>("command-palette");
+    const input = this.byId<HTMLInputElement>("palette-input");
+    input.value = "";
+    this.#paletteIndex = 0;
+    this.renderPalette();
+    if (!dialog.open) {
+      if (typeof dialog.showModal === "function") dialog.showModal();
+      else dialog.setAttribute("open", "");
+    }
+    input.focus();
+  }
+
+  private closePalette(): void {
+    const dialog = this.byId<HTMLDialogElement>("command-palette");
+    if (typeof dialog.close === "function") dialog.close();
+    else dialog.removeAttribute("open");
+  }
+
+  private paletteCandidates(query: string): PaletteItem[] {
+    const items: PaletteItem[] = [];
+    const trimmed = query.trim();
+    if (trimmed && this.#snapshot && (parseRange(trimmed) || /^[A-Za-z_][\w.]*$/.test(trimmed) || trimmed.includes("!"))) {
+      items.push({ group: "Go to", label: `Go to ${trimmed}`, run: () => void this.navigate(trimmed) });
+    }
+    for (const name of this.#snapshot?.names ?? []) {
+      items.push({
+        group: "Names",
+        label: name.id,
+        detail: describeNameTarget(name.target, name.resolved),
+        run: () => void this.navigate(name.id),
+      });
+    }
+    const commands: Array<[string, string | undefined, () => void]> = [
+      ["Open file…", "Ctrl+O", () => void this.pickFile()],
+      ["Save", "Ctrl+S", () => void this.save()],
+      ["Layout: grid only", undefined, () => this.setLayout("grid")],
+      ["Layout: grid and source", "Ctrl+J", () => this.setLayout("split")],
+      ["Layout: source only", undefined, () => this.setLayout("source")],
+      ["Toggle side panel", "Ctrl+B", () => this.setSideOpen(!this.#preferences.sideOpen)],
+      ["Toggle toolbar", "Ctrl+F1", () => this.setToolbar(!this.#preferences.toolbar)],
+      ["Full view", "Ctrl+.", () => this.setFullView(true)],
+      ["Show names and styles", undefined, () => this.setSidePanel("outline")],
+      ["Show problems", undefined, () => this.setSidePanel("problems")],
+    ];
+    for (const [label, detail, run] of commands) items.push({ group: "Commands", label, ...(detail ? { detail } : {}), run });
+    for (const theme of THEMES) {
+      items.push({ group: "Theme", label: `Theme: ${theme[0]?.toUpperCase()}${theme.slice(1)}`, run: () => this.setTheme(theme) });
+    }
+    for (const entry of this.#recents) {
+      items.push({ group: "Recent", label: entry.name, detail: entry.handle ? "Linked file" : "Saved copy", run: () => void this.openRecent(entry) });
+    }
+    const needle = trimmed.toLowerCase();
+    return needle
+      ? items.filter((item) => item.group === "Go to" || `${item.label} ${item.detail ?? ""}`.toLowerCase().includes(needle))
+      : items;
+  }
+
+  private renderPalette(): void {
+    const query = this.byId<HTMLInputElement>("palette-input").value;
+    this.#paletteItems = this.paletteCandidates(query).slice(0, 60);
+    const list = this.byId("palette-list");
+    list.replaceChildren();
+    let group: string | undefined;
+    for (const [index, item] of this.#paletteItems.entries()) {
+      if (item.group !== group) {
+        group = item.group;
+        const heading = document.createElement("div");
+        heading.className = "palette-group";
+        heading.textContent = group;
+        list.append(heading);
+      }
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "palette-item";
+      button.setAttribute("role", "option");
+      button.setAttribute("aria-selected", String(index === this.#paletteIndex));
+      const label = document.createElement("span");
+      label.textContent = item.label;
+      button.append(label);
+      if (item.detail) {
+        const detail = document.createElement("span");
+        detail.className = "palette-detail";
+        detail.textContent = item.detail;
+        button.append(detail);
+      }
+      button.addEventListener("click", () => this.runPaletteItem(item));
+      list.append(button);
+      if (index === this.#paletteIndex) button.scrollIntoView?.({ block: "nearest" });
+    }
+    if (this.#paletteItems.length === 0) list.append(mutedNote("No matching commands."));
+  }
+
+  private runPaletteItem(item: PaletteItem): void {
+    this.closePalette();
+    item.run();
   }
 
   private selectionRange(): A1Range {
     const text = this.byId<HTMLInputElement>("name-box").value;
-    return parseRange(text) ?? { start: this.#selected, end: this.#selected };
+    return parseRange(text) ?? this.selectionBounds();
+  }
+
+  /** The normalized selection rectangle, from the active cell to the range end. */
+  private selectionBounds(): A1Range {
+    const end = this.#selectionEnd ?? this.#selected;
+    return {
+      start: { column: Math.min(this.#selected.column, end.column), row: Math.min(this.#selected.row, end.row) },
+      end: { column: Math.max(this.#selected.column, end.column), row: Math.max(this.#selected.row, end.row) },
+    };
+  }
+
+  private selectionLabel(): string {
+    const bounds = this.selectionBounds();
+    return sameCoordinate(bounds.start, bounds.end)
+      ? formatCoordinate(bounds.start)
+      : `${formatCoordinate(bounds.start)}:${formatCoordinate(bounds.end)}`;
+  }
+
+  private extendSelection(key: string): void {
+    const end = this.#selectionEnd ?? this.#selected;
+    const next = {
+      column: Math.max(1, end.column + (key === "ArrowLeft" ? -1 : key === "ArrowRight" ? 1 : 0)),
+      row: Math.max(1, end.row + (key === "ArrowUp" ? -1 : key === "ArrowDown" ? 1 : 0)),
+    };
+    const range = this.#region?.range;
+    if (!range || !within(range, next)) return;
+    this.#selectionEnd = sameCoordinate(next, this.#selected) ? undefined : next;
+    this.updateSelectionChrome();
+    this.root.querySelector<HTMLElement>(`.grid-cell[data-coordinate="${coordinateKey(next)}"]`)?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }
 
   private selectedCell(): PresentedCell | undefined {
@@ -797,6 +1689,7 @@ export class ViewerApp {
     const status = this.byId("status");
     status.textContent = message;
     status.className = `status-${kind}`;
+    status.title = message;
   }
 
   private setError(error: unknown): void {
@@ -815,6 +1708,69 @@ export class ViewerApp {
 
 function coordinateKey(coordinate: Coordinate): string {
   return `${coordinate.column}:${coordinate.row}`;
+}
+
+interface PaletteItem {
+  group: string;
+  label: string;
+  detail?: string;
+  run: () => void;
+}
+
+function mutedNote(text: string): HTMLElement {
+  const note = document.createElement("p");
+  note.className = "muted-note";
+  note.textContent = text;
+  return note;
+}
+
+function describeNameTarget(target: NameTarget, resolved?: { sheet: string; range: A1Range } | null): string {
+  if ("Cell" in target) return `${target.Cell.sheet}!${formatCoordinate(target.Cell.coordinate)}`;
+  if ("Range" in target) {
+    return `${target.Range.sheet}!${formatCoordinate(target.Range.range.start)}:${formatCoordinate(target.Range.range.end)}`;
+  }
+  if (resolved) return `${resolved.sheet}!${formatCoordinate(resolved.range.start)}:${formatCoordinate(resolved.range.end)}`;
+  return Object.keys(target)[0]?.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase() ?? "target";
+}
+
+function sourceLineHeight(view: HTMLElement): number {
+  const parsed = Number.parseFloat(getComputedStyle(view).lineHeight);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 20;
+}
+
+function sameCoordinate(left: Coordinate, right: Coordinate): boolean {
+  return left.column === right.column && left.row === right.row;
+}
+
+function within(range: A1Range, coordinate: Coordinate): boolean {
+  return coordinate.column >= range.start.column
+    && coordinate.column <= range.end.column
+    && coordinate.row >= range.start.row
+    && coordinate.row <= range.end.row;
+}
+
+/**
+ * Authored fills are shown exactly in every theme. When the workbook does not
+ * also set a text color, pick a readable one so a light fill stays legible
+ * under a dark theme's default text.
+ */
+function applyFillContrast(element: HTMLElement, properties: ResolvedStyle["properties"]): void {
+  if (typeof properties.fill !== "string" || typeof properties.text_color === "string") return;
+  const color = contrastingTextColor(properties.fill);
+  if (color) element.style.color = color;
+}
+
+function numericValue(cell: PresentedCell): number | undefined {
+  if (cell.calculated?.kind === "number") return cell.calculated.value;
+  if (!cell.calculated && "Authored" in cell.source && cell.source.Authored.value.kind === "number") {
+    return cell.source.Authored.value.value;
+  }
+  return undefined;
+}
+
+function formatSummaryNumber(value: number): string {
+  const rounded = Math.round(value * 1e6) / 1e6;
+  return rounded.toLocaleString("en-US", { maximumFractionDigits: 6 });
 }
 
 function nameTargetRange(target: NameTarget): { sheet: string; range: A1Range } | undefined {
