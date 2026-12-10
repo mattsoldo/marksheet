@@ -259,6 +259,27 @@ pub(crate) fn project(
                 continue;
             };
             let target = resolve_apply_target(&apply.target, prepared_sheet)?;
+            let mut layer = StyleProperties::default();
+            for style_id in &apply.styles {
+                let properties = style_definitions.get(style_id).ok_or_else(|| {
+                    ConvertError::new(
+                        ConvertErrorCode::InvalidWorkbook,
+                        format!("unresolved style {style_id}"),
+                    )
+                })?;
+                merge_style(&mut layer, properties);
+            }
+            let Some(target) = target else {
+                total_apply_visits = total_apply_visits
+                    .checked_add(1)
+                    .ok_or_else(|| limit("aggregate style application work overflow"))?;
+                if total_apply_visits > limits.max_cells {
+                    return Err(limit(
+                        "aggregate style application work exceeds the configured cell limit",
+                    ));
+                }
+                continue;
+            };
             check_xlsx_range(target)?;
             let target_width = target
                 .width()
@@ -276,16 +297,6 @@ pub(crate) fn project(
                 return Err(limit(
                     "aggregate style application work exceeds the configured cell limit",
                 ));
-            }
-            let mut layer = StyleProperties::default();
-            for style_id in &apply.styles {
-                let properties = style_definitions.get(style_id).ok_or_else(|| {
-                    ConvertError::new(
-                        ConvertErrorCode::InvalidWorkbook,
-                        format!("unresolved style {style_id}"),
-                    )
-                })?;
-                merge_style(&mut layer, properties);
             }
             for_each_coordinate(target, limits.max_cells, |coordinate| {
                 let resolved = styles.entry(coordinate).or_default();
@@ -360,27 +371,28 @@ pub(crate) fn project(
 fn resolve_apply_target(
     target: &ApplyTarget,
     sheet: &marksheet_calc::prepare::PreparedSheet,
-) -> Result<Range, ConvertError> {
+) -> Result<Option<Range>, ConvertError> {
     match target {
-        ApplyTarget::Range(range) => Ok(*range),
+        ApplyTarget::Range(range) => Ok(Some(*range)),
         ApplyTarget::Table { table, region } => {
             let table = sheet.tables.get(table).ok_or_else(|| {
                 invalid("style application refers to a table on another or missing sheet")
             })?;
             match region {
-                TableRegion::Headers => Ok(Range {
+                TableRegion::Headers => Ok(Some(Range {
                     start: table.footprint.start,
                     end: Coordinate {
                         column: table.footprint.end.column,
                         row: table.footprint.start.row,
                     },
-                }),
-                TableRegion::Data => table
-                    .data_range
-                    .ok_or_else(|| invalid("header-only table has no data style region")),
-                TableRegion::Column { header } => table
-                    .data_column(header)
-                    .ok_or_else(|| invalid("table style refers to an unknown or empty column")),
+                })),
+                TableRegion::Data => Ok(table.data_range),
+                TableRegion::Column { header } => {
+                    if !table.headers.contains_key(header) {
+                        return Err(invalid("table style refers to an unknown column"));
+                    }
+                    Ok(table.data_column(header))
+                }
             }
         }
     }

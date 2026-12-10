@@ -12,8 +12,9 @@ use marksheet_calc::formula::{
     parse as parse_formula,
 };
 use marksheet_model::{
-    CellError, Color, Coordinate, FillTarget, HorizontalAlignment, NameTarget, NumberFormat,
-    SheetItem, StyleProperties, TableId, Value, VerticalAlignment, Workbook, canonical_number,
+    ApplyTarget, CellError, Color, Coordinate, FillTarget, HorizontalAlignment, NameTarget,
+    NumberFormat, SheetItem, StyleProperties, TableId, TableRegion, Value, VerticalAlignment,
+    Workbook, canonical_number,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
@@ -172,7 +173,7 @@ fn export_xlsx_inner(
     }
 
     record_exact_features(workbook, &projected, &table_names, &mut report);
-    record_omissions(workbook, &mut report);
+    record_omissions(workbook, &projected, &mut report);
     let bytes = write_zip(parts, limits)?;
     Ok(Conversion {
         value: bytes,
@@ -1652,7 +1653,11 @@ fn record_exact_features(
             );
         }
     }
-    if !source.styles.is_empty() {
+    if projected
+        .sheets
+        .iter()
+        .any(|sheet| !sheet.styles.is_empty())
+    {
         report.exact_event(ConversionEvent::new(
             ConversionFeature::Style,
             "resolved core style properties were represented as cell formats",
@@ -1673,7 +1678,44 @@ fn record_exact_features(
     }
 }
 
-fn record_omissions(source: &Workbook, report: &mut ConversionReport) {
+fn record_omissions(
+    source: &Workbook,
+    projected: &ProjectedWorkbook,
+    report: &mut ConversionReport,
+) {
+    for (source_sheet, projected_sheet) in source.sheets.iter().zip(&projected.sheets) {
+        for item in &source_sheet.items {
+            let SheetItem::Apply(apply) = item else {
+                continue;
+            };
+            let ApplyTarget::Table { table, region } = &apply.target else {
+                continue;
+            };
+            if !matches!(region, TableRegion::Data | TableRegion::Column { .. }) {
+                continue;
+            }
+            let Some(projected_table) = projected_sheet
+                .tables
+                .iter()
+                .find(|candidate| &candidate.id == table)
+            else {
+                continue;
+            };
+            if projected_table.range.start.row != projected_table.range.end.row {
+                continue;
+            }
+            report.omit(
+                ConversionEvent::new(
+                    ConversionFeature::Style,
+                    "header-only table data style has no current cells; XLSX omitted the future-data style application",
+                )
+                .at(apply.origin.map_or_else(
+                    || ConversionLocation::table_on_sheet(source_sheet.id.clone(), table.clone()),
+                    |origin| ConversionLocation::source_span(origin.span),
+                )),
+            );
+        }
+    }
     for declaration in &source.extensions {
         let directive = if declaration.required {
             "@require"
@@ -1902,8 +1944,9 @@ mod tests {
     use marksheet_model::{
         Apply, ApplyTarget, Block, Cell, ExtensionDeclaration, ExtensionId, Fill, FormulaSource,
         Name, NameId, Range, RowGeometry, RowRange, Sheet, SheetCoordinate, SheetId, SheetRange,
-        Style, StyleId, Table, TableId,
+        Style, StyleId, Table, TableId, TableRegion,
     };
+    use marksheet_syntax::parse;
     use std::io::{Cursor, Read};
     use time::{Date, Month, PrimitiveDateTime, Time, UtcOffset};
     use zip::ZipArchive;
@@ -1927,6 +1970,12 @@ mod tests {
             }],
             ..Workbook::default()
         }
+    }
+
+    fn parsed_workbook(source: &str) -> Workbook {
+        let parsed = parse(source.as_bytes());
+        assert!(!parsed.has_errors(), "{:?}", parsed.diagnostics);
+        parsed.workbook.expect("valid source lowers to a workbook")
     }
 
     fn package_text(bytes: &[u8], name: &str) -> String {
@@ -2805,6 +2854,160 @@ mod tests {
             export_xlsx(&source, limits).unwrap_err().error.code,
             ConvertErrorCode::ResourceLimit
         );
+    }
+
+    #[test]
+    fn header_only_table_data_applications_are_nonfatal_style_omissions() {
+        for target in ["orders[Order Date]", "orders[#Data]"] {
+            let source = format!(
+                "#!marksheet 0.1\n\
+                 @book locale=\"en-US\" timezone=\"UTC\" formula-profile=\"portable-a1@1\"\n\n\
+                 @style date number=date align=right\n\n\
+                 @sheet orders \"Orders\"\n\
+                 @table orders A1 csv\n\
+                 Order ID,Order Date\n\
+                 @end\n\
+                 @apply {target} date\n"
+            );
+            let conversion = export_xlsx(&parsed_workbook(&source), ConversionLimits::default())
+                .unwrap_or_else(|failure| panic!("{target}: {failure:?}"));
+
+            assert_eq!(conversion.report.fidelity(), crate::Fidelity::Lossy);
+            let style_outcomes = conversion
+                .report
+                .outcomes()
+                .iter()
+                .filter(|event| event.feature == "core_styles")
+                .collect::<Vec<_>>();
+            assert_eq!(style_outcomes.len(), 1, "{target}: {style_outcomes:?}");
+            assert_eq!(
+                style_outcomes[0].outcome,
+                crate::FeatureOutcome::Omitted,
+                "{target}: {style_outcomes:?}"
+            );
+            assert!(
+                matches!(
+                    style_outcomes[0].locations.as_slice(),
+                    [crate::ConversionLocation::Source { source }] if source.starts_with("bytes:")
+                ),
+                "{target}: {style_outcomes:?}"
+            );
+            let style_diagnostics = conversion
+                .report
+                .diagnostics()
+                .iter()
+                .filter(|diagnostic| diagnostic.code == "MS4102")
+                .collect::<Vec<_>>();
+            assert_eq!(
+                style_diagnostics.len(),
+                1,
+                "{target}: {style_diagnostics:?}"
+            );
+            assert_eq!(
+                style_diagnostics[0].locations, style_outcomes[0].locations,
+                "{target}: {style_diagnostics:?}"
+            );
+
+            let table = package_text(&conversion.value, "xl/tables/table1.xml");
+            assert!(table.contains("ref=\"A1:B1\""), "{target}: {table}");
+            let worksheet = package_text(&conversion.value, "xl/worksheets/sheet1.xml");
+            assert!(!worksheet.contains("r=\"A2\""), "{target}: {worksheet}");
+            assert!(!worksheet.contains("r=\"B2\""), "{target}: {worksheet}");
+            crate::import_xlsx(&conversion.value, ConversionLimits::default())
+                .unwrap_or_else(|failure| panic!("{target}: {failure:?}"));
+        }
+    }
+
+    #[test]
+    fn header_only_table_data_applications_obey_the_style_work_limit() {
+        let source = parsed_workbook(
+            "#!marksheet 0.1\n\
+             @style date number=date\n\n\
+             @sheet orders \"Orders\"\n\
+             @table orders A1 csv\n\
+             Order ID,Order Date\n\
+             @end\n\
+             @apply orders[#Data] date\n\
+             @apply orders[#Data] date\n\
+             @apply orders[Order Date] date\n",
+        );
+        let limits = ConversionLimits {
+            max_cells: 2,
+            ..ConversionLimits::default()
+        };
+
+        let failure = export_xlsx(&source, limits)
+            .expect_err("empty style applications must consume bounded projection work");
+        assert_eq!(failure.error.code, ConvertErrorCode::ResourceLimit);
+        assert!(failure.error.message.contains("style application work"));
+    }
+
+    #[test]
+    fn header_only_table_header_application_is_still_projected_exactly() {
+        let source = parsed_workbook(
+            "#!marksheet 0.1\n\
+             @style header bold=true\n\n\
+             @sheet orders \"Orders\"\n\
+             @table orders A1 csv\n\
+             Order ID,Order Date\n\
+             @end\n\
+             @apply orders[#Headers] header\n",
+        );
+        let conversion = export_xlsx(&source, ConversionLimits::default()).unwrap();
+
+        assert!(conversion.report.is_lossless());
+        assert!(conversion.report.outcomes().iter().any(|event| {
+            event.feature == "core_styles" && event.outcome == crate::FeatureOutcome::Exact
+        }));
+        let worksheet = package_text(&conversion.value, "xl/worksheets/sheet1.xml");
+        assert!(worksheet.contains("<c r=\"A1\" s=\"1\""), "{worksheet}");
+        assert!(worksheet.contains("<c r=\"B1\" s=\"1\""), "{worksheet}");
+    }
+
+    #[test]
+    fn header_only_table_unknown_column_remains_invalid() {
+        let mut source = parsed_workbook(
+            "#!marksheet 0.1\n\
+             @style date number=date\n\n\
+             @sheet orders \"Orders\"\n\
+             @table orders A1 csv\n\
+             Order ID,Order Date\n\
+             @end\n\
+             @apply orders[Order Date] date\n",
+        );
+        let SheetItem::Apply(apply) = source.sheets[0].items.last_mut().unwrap() else {
+            panic!("fixture ends with an apply directive");
+        };
+        apply.target = ApplyTarget::Table {
+            table: TableId::parse("orders").unwrap(),
+            region: TableRegion::Column {
+                header: "Missing".to_owned(),
+            },
+        };
+
+        let failure = export_xlsx(&source, ConversionLimits::default())
+            .expect_err("a missing header is not an empty valid data column");
+        assert_eq!(failure.error.code, ConvertErrorCode::InvalidWorkbook);
+        assert!(failure.error.message.contains("unknown"));
+    }
+
+    #[test]
+    fn header_only_table_empty_target_still_requires_a_declared_style() {
+        let mut source = parsed_workbook(
+            "#!marksheet 0.1\n\
+             @style date number=date\n\n\
+             @sheet orders \"Orders\"\n\
+             @table orders A1 csv\n\
+             Order ID,Order Date\n\
+             @end\n\
+             @apply orders[Order Date] date\n",
+        );
+        source.styles.clear();
+
+        let failure = export_xlsx(&source, ConversionLimits::default())
+            .expect_err("an empty target must not bypass style-reference validation");
+        assert_eq!(failure.error.code, ConvertErrorCode::InvalidWorkbook);
+        assert!(failure.error.message.contains("unresolved style date"));
     }
 
     #[test]
