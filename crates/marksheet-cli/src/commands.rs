@@ -71,7 +71,7 @@ pub(crate) fn convert(path: &Path, options: &ConvertOptions<'_>) -> Result<ExitC
             options.target.descriptor(),
             "resource_limit.input_bytes",
         );
-        print_conversion_report(&report)?;
+        print_conversion_report(&report, options.output == Some(Path::new("-")))?;
         return Ok(ExitCode::from(1));
     }
     if !supported_conversion_pair(source_format, options.target) {
@@ -84,40 +84,54 @@ pub(crate) fn convert(path: &Path, options: &ConvertOptions<'_>) -> Result<ExitC
             options.target.descriptor(),
             "conversion",
         );
-        print_conversion_report(&report)?;
+        print_conversion_report(&report, options.output == Some(Path::new("-")))?;
         return Ok(ExitCode::from(1));
     }
-    let output = options.output.map_or_else(
-        || default_conversion_output(path, source_format, options.target),
-        Path::to_owned,
-    );
-    if same_conversion_target(&output, path) {
-        return Err(CliError::OutputEqualsInput(output));
-    }
-    reject_destination_symlink(&output)?;
+    let write_to_stdout = options.output == Some(Path::new("-"));
+    let output = if write_to_stdout {
+        None
+    } else {
+        let resolved = options.output.map_or_else(
+            || default_conversion_output(path, source_format, options.target),
+            Path::to_owned,
+        );
+        if path != Path::new("-") && same_conversion_target(&resolved, path) {
+            return Err(CliError::OutputEqualsInput(resolved));
+        }
+        reject_destination_symlink(&resolved)?;
+        Some(resolved)
+    };
 
     let conversion = perform_conversion(source_format, &source.bytes, options);
     let conversion = match conversion {
         Ok(conversion) => conversion,
         Err(failure) => {
-            print_conversion_report(&failure.report)?;
+            print_conversion_report(&failure.report, write_to_stdout)?;
             return Ok(ExitCode::from(1));
         }
     };
 
     if conversion.report.fidelity() == marksheet_convert::Fidelity::Unsupported {
-        print_conversion_report(&conversion.report)?;
+        print_conversion_report(&conversion.report, write_to_stdout)?;
         return Ok(ExitCode::from(1));
     }
     // `--strict` refuses to write anything the report already admits is not an
     // exact carry-over. The report is unchanged so the caller can still see
     // precisely which features would have been approximated or omitted.
     if options.strict && conversion.report.fidelity() != marksheet_convert::Fidelity::Lossless {
-        print_conversion_report(&conversion.report)?;
+        print_conversion_report(&conversion.report, write_to_stdout)?;
         return Ok(ExitCode::from(1));
     }
-    replace_atomically(&output, &conversion.value)?;
-    print_conversion_report(&conversion.report)?;
+    if let Some(output) = output {
+        replace_atomically(&output, &conversion.value)?;
+        print_conversion_report(&conversion.report, false)?;
+    } else {
+        let mut stdout = io::stdout().lock();
+        stdout
+            .write_all(&conversion.value)
+            .map_err(CliError::Render)?;
+        print_conversion_report(&conversion.report, true)?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1225,9 +1239,16 @@ fn has_complete_csv_import_target(options: &ConvertOptions<'_>) -> bool {
         )
 }
 
-fn print_conversion_report(report: &marksheet_convert::ConversionReport) -> Result<(), CliError> {
+fn print_conversion_report(
+    report: &marksheet_convert::ConversionReport,
+    to_stderr: bool,
+) -> Result<(), CliError> {
     let output = serde_json::to_string_pretty(report).map_err(CliError::Serialize)?;
-    crate::render::print_stdout(&format!("{output}\n")).map_err(CliError::Render)
+    if to_stderr {
+        crate::render::print_stderr(&output).map_err(CliError::Render)
+    } else {
+        crate::render::print_stdout(&format!("{output}\n")).map_err(CliError::Render)
+    }
 }
 
 impl SourceFormat {
@@ -1318,19 +1339,30 @@ const fn is_zip_package(source: &[u8]) -> bool {
 }
 
 fn read_conversion_source(path: &Path, max_bytes: u64) -> Result<ConversionSource, CliError> {
-    let file = fs::File::open(path).map_err(|source| CliError::Read {
-        path: path.to_owned(),
-        source,
-    })?;
     let read_limit = max_bytes.saturating_add(1);
     let initial_capacity = usize::try_from(max_bytes.min(64 * 1024)).unwrap_or(64 * 1024);
     let mut bytes = Vec::with_capacity(initial_capacity);
-    file.take(read_limit)
-        .read_to_end(&mut bytes)
-        .map_err(|source| CliError::Read {
+    if path == Path::new("-") {
+        io::stdin()
+            .lock()
+            .take(read_limit)
+            .read_to_end(&mut bytes)
+            .map_err(|source| CliError::Read {
+                path: path.to_owned(),
+                source,
+            })?;
+    } else {
+        let file = fs::File::open(path).map_err(|source| CliError::Read {
             path: path.to_owned(),
             source,
         })?;
+        file.take(read_limit)
+            .read_to_end(&mut bytes)
+            .map_err(|source| CliError::Read {
+                path: path.to_owned(),
+                source,
+            })?;
+    }
     let exceeds_limit = u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes;
     Ok(ConversionSource {
         bytes,
@@ -1877,6 +1909,23 @@ pub(crate) fn read_source(path: &Path) -> Result<Vec<u8>, CliError> {
 /// path as any other parser limit instead of becoming an unstructured I/O
 /// refusal. Accepted sources are returned byte-for-byte unchanged.
 fn read_source_prefix(path: &Path, maximum_bytes: usize) -> Result<Vec<u8>, CliError> {
+    let read_limit = u64::try_from(maximum_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let initial_capacity = maximum_bytes.saturating_add(1).min(64 * 1024);
+    let mut contents = Vec::with_capacity(initial_capacity);
+    if path == Path::new("-") {
+        io::stdin()
+            .lock()
+            .take(read_limit)
+            .read_to_end(&mut contents)
+            .map_err(|source| CliError::Read {
+                path: path.to_owned(),
+                source,
+            })?;
+        return Ok(contents);
+    }
+
     let file = fs::File::open(path).map_err(|source| CliError::Read {
         path: path.to_owned(),
         source,
@@ -1889,11 +1938,6 @@ fn read_source_prefix(path: &Path, maximum_bytes: usize) -> Result<Vec<u8>, CliE
         return Err(CliError::NonRegularFile(path.to_owned()));
     }
 
-    let read_limit = u64::try_from(maximum_bytes)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    let initial_capacity = maximum_bytes.saturating_add(1).min(64 * 1024);
-    let mut contents = Vec::with_capacity(initial_capacity);
     file.take(read_limit)
         .read_to_end(&mut contents)
         .map_err(|source| CliError::Read {
@@ -1903,7 +1947,8 @@ fn read_source_prefix(path: &Path, maximum_bytes: usize) -> Result<Vec<u8>, CliE
     Ok(contents)
 }
 
-/// Reads a regular source file only when it fits within `maximum_bytes`.
+/// Reads a regular source file (or standard input when `path` is `-`) only
+/// when it fits within `maximum_bytes`.
 ///
 /// Returning `None` lets automation commands report a structured resource
 /// refusal without first retaining an oversized source in memory.
@@ -1911,6 +1956,18 @@ pub(crate) fn read_source_bounded(
     path: &Path,
     maximum_bytes: usize,
 ) -> Result<Option<Vec<u8>>, CliError> {
+    if path == Path::new("-") {
+        let mut contents = Vec::with_capacity(maximum_bytes.min(64 * 1024));
+        io::stdin()
+            .lock()
+            .take(maximum_bytes as u64 + 1)
+            .read_to_end(&mut contents)
+            .map_err(|source| CliError::Read {
+                path: path.to_owned(),
+                source,
+            })?;
+        return Ok((contents.len() <= maximum_bytes).then_some(contents));
+    }
     let file = fs::File::open(path).map_err(|source| CliError::Read {
         path: path.to_owned(),
         source,
@@ -2018,7 +2075,7 @@ fn reject_destination_symlink(path: &Path) -> Result<(), CliError> {
     }
 }
 
-fn exit_for_diagnostics(diagnostics: &[marksheet_model::Diagnostic]) -> ExitCode {
+pub(crate) fn exit_for_diagnostics(diagnostics: &[marksheet_model::Diagnostic]) -> ExitCode {
     if diagnostics
         .iter()
         .any(|diagnostic| diagnostic.severity == Severity::Error)
@@ -2155,6 +2212,8 @@ pub(crate) enum CliError {
     OutputEqualsInput(PathBuf),
     MissingWorkbook,
     InvalidRange(Range),
+    InvalidUsage(String),
+    FileExists(PathBuf),
     Serialize(serde_json::Error),
 }
 
@@ -2203,6 +2262,12 @@ impl fmt::Display for CliError {
                 formatter.write_str("parsed document did not contain a workbook")
             }
             Self::InvalidRange(range) => write!(formatter, "invalid calculation range {range}"),
+            Self::InvalidUsage(message) => formatter.write_str(message),
+            Self::FileExists(path) => write!(
+                formatter,
+                "{} already exists; pass --force to overwrite",
+                path.display()
+            ),
             Self::Serialize(source) => write!(formatter, "could not serialize output: {source}"),
         }
     }

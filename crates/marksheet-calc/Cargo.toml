@@ -1,18 +1,24 @@
 [package]
 name = "marksheet-calc"
+description = "Deterministic portable-a1@1 formula parser, dependency graph, and calculation engine for Marksheet"
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-marksheet-model = { path = "../marksheet-model" }
+marksheet-model = { version = "0.1.0", path = "../marksheet-model" }
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
 
 [dev-dependencies]
+# Omit `version` to break the publish-time dev-dependency cycle with `marksheet-syntax`.
 marksheet-syntax = { path = "../marksheet-syntax" }
 
 [lints]

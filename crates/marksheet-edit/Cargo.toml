@@ -1,15 +1,20 @@
 [package]
 name = "marksheet-edit"
+description = "Source-preserving transactional editing, reference rewriting, and semantic diffing for Marksheet"
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-marksheet-calc = { path = "../marksheet-calc" }
-marksheet-model = { path = "../marksheet-model" }
-marksheet-syntax = { path = "../marksheet-syntax" }
+marksheet-calc = { version = "0.1.0", path = "../marksheet-calc" }
+marksheet-model = { version = "0.1.0", path = "../marksheet-model" }
+marksheet-syntax = { version = "0.1.0", path = "../marksheet-syntax" }
 serde.workspace = true
 time.workspace = true
 

@@ -21,9 +21,9 @@ Marksheet workspace's Rust 1.85 minimum.
 Verification run:
 
 ```text
-cargo +stable fmt --manifest-path crates/marksheet-calc-formualizer/Cargo.toml --check
-cargo +stable test --manifest-path crates/marksheet-calc-formualizer/Cargo.toml --features calc-link
-cargo +stable clippy --manifest-path crates/marksheet-calc-formualizer/Cargo.toml --all-targets --features calc-link -- -D warnings
+cargo +stable fmt --manifest-path experiments/marksheet-calc-formualizer/Cargo.toml --check
+cargo +stable test --manifest-path experiments/marksheet-calc-formualizer/Cargo.toml --features calc-link
+cargo +stable clippy --manifest-path experiments/marksheet-calc-formualizer/Cargo.toml --all-targets --features calc-link -- -D warnings
 
 8 passed; 0 failed
 ```

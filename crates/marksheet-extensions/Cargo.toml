@@ -1,19 +1,23 @@
 [package]
 name = "marksheet-extensions"
-description = "Trusted, bounded extension registry and assertions host for Marksheet"
+description = "Trusted, bounded extension registry and assertions@1 host for Marksheet workbooks"
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-marksheet-calc = { path = "../marksheet-calc" }
-marksheet-model = { path = "../marksheet-model" }
+marksheet-calc = { version = "0.1.0", path = "../marksheet-calc" }
+marksheet-model = { version = "0.1.0", path = "../marksheet-model" }
 serde_json.workspace = true
 
 [dev-dependencies]
-marksheet-syntax = { path = "../marksheet-syntax" }
+marksheet-syntax = { version = "0.1.0", path = "../marksheet-syntax" }
 
 [lints]
 workspace = true

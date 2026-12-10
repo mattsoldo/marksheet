@@ -201,6 +201,7 @@ dependencies = [
  "marksheet-extensions",
  "marksheet-model",
  "marksheet-syntax",
+ "marksheet-view",
  "serde",
  "serde_json",
 ]

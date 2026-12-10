@@ -34,17 +34,17 @@ production MSRV increase.
 Run the probe without changing the root workspace or lockfile:
 
 ```sh
-cargo +stable test --manifest-path crates/marksheet-calc-formualizer/Cargo.toml --features calc-link
-cargo +stable clippy --manifest-path crates/marksheet-calc-formualizer/Cargo.toml \
+cargo +stable test --manifest-path experiments/marksheet-calc-formualizer/Cargo.toml --features calc-link
+cargo +stable clippy --manifest-path experiments/marksheet-calc-formualizer/Cargo.toml \
   --all-targets --features calc-link -- -D warnings
-cargo +stable tree --manifest-path crates/marksheet-calc-formualizer/Cargo.toml -e features
+cargo +stable tree --manifest-path experiments/marksheet-calc-formualizer/Cargo.toml -e features
 ```
 
 Once `marksheet-calc` exposes a buildable integration boundary, also verify the
 path dependency explicitly:
 
 ```sh
-cargo +stable check --manifest-path crates/marksheet-calc-formualizer/Cargo.toml --features calc-link
+cargo +stable check --manifest-path experiments/marksheet-calc-formualizer/Cargo.toml --features calc-link
 ```
 
 ## Findings and adoption constraints

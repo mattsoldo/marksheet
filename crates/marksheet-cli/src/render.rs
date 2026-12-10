@@ -93,7 +93,7 @@ pub(crate) fn format_calculation(
                 .map(|output| format!("{output}\n"))
         }
         CalcOutputFormat::Csv => Ok(format_csv(request, result)),
-        CalcOutputFormat::Text => Ok(format_text(request, result)),
+        CalcOutputFormat::Text | CalcOutputFormat::Table => Ok(format_text(request, result)),
     }
 }
 

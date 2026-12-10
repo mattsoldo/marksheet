@@ -1,6 +1,6 @@
 //! Stable automation-facing workbook inspection and focused edit commands.
 
-use std::{collections::BTreeMap, fs, path::Path, process::ExitCode};
+use std::{collections::BTreeMap, fmt::Write as _, fs, path::Path, process::ExitCode};
 
 use marksheet_calc::{
     CalcEngine, CalcLimits, CalculationRequest, ReferenceCalcEngine,
@@ -22,8 +22,11 @@ const MAX_GET_CELLS: u64 = 1_000_000;
 const MAX_AUTOMATION_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FORMAT_REPLACEMENT_JSON_BYTES: usize = 31 * 1024 * 1024;
 
-/// Runs `marksheet inspect` and always emits one versioned JSON document.
-pub(crate) fn inspect(path: &Path) -> Result<ExitCode, commands::CliError> {
+/// Runs `marksheet inspect` in JSON (default) or human-readable format.
+pub(crate) fn inspect(
+    path: &Path,
+    format: crate::OutputFormat,
+) -> Result<ExitCode, commands::CliError> {
     let Some(source) = commands::read_source_bounded(path, MAX_AUTOMATION_SOURCE_BYTES)? else {
         return print_inspect_resource_failure(path);
     };
@@ -49,16 +52,21 @@ pub(crate) fn inspect(path: &Path) -> Result<ExitCode, commands::CliError> {
     }
 
     let status = status(&diagnostics, document.capabilities_complete);
+    let inspected = document
+        .parsed
+        .workbook
+        .as_ref()
+        .map(|workbook| inspect_workbook(workbook, prepared.as_ref()));
+    if format == crate::OutputFormat::Human {
+        return render_inspect_human(path, &source, status, inspected.as_ref(), &diagnostics);
+    }
+
     let output = InspectOutput {
         version: "marksheet-inspect@1",
         profile: "portable-a1@1",
         status,
         source: SourceVersion::new(&source),
-        workbook: document
-            .parsed
-            .workbook
-            .as_ref()
-            .map(|workbook| inspect_workbook(workbook, prepared.as_ref())),
+        workbook: inspected,
         diagnostics: json_diagnostics(&source, &diagnostics),
         error: None,
     };
@@ -71,6 +79,7 @@ pub(crate) fn get(
     path: &Path,
     target: &str,
     calculated: bool,
+    format: crate::OutputFormat,
 ) -> Result<ExitCode, commands::CliError> {
     let Some(source) = commands::read_source_bounded(path, MAX_AUTOMATION_SOURCE_BYTES)? else {
         return print_get_resource_failure(path, target, calculated);
@@ -155,6 +164,9 @@ pub(crate) fn get(
     let cells = get_cells(&prepared, &resolved, &calculated_cells)?;
 
     let status = status(&diagnostics, true);
+    if format == crate::OutputFormat::Human {
+        return render_get_human(path, &source, status, &resolved, &cells, &diagnostics);
+    }
     let output = GetOutput {
         version: "marksheet-get@1",
         profile: "portable-a1@1",
@@ -777,7 +789,10 @@ fn execute_edit(
     }
 }
 
-fn resolve_target(prepared: &PreparedWorkbook, target: &str) -> Result<ResolvedTarget, String> {
+pub(crate) fn resolve_target(
+    prepared: &PreparedWorkbook,
+    target: &str,
+) -> Result<ResolvedTarget, String> {
     if let Some((sheet_text, range_text)) = target.split_once('!') {
         if sheet_text.is_empty() || range_text.is_empty() || range_text.contains('!') {
             return Err(format!("invalid explicit target {target:?}"));
@@ -1446,12 +1461,140 @@ enum TargetKind {
     Table,
 }
 
-struct ResolvedTarget {
+pub(crate) struct ResolvedTarget {
     kind: TargetKind,
     id: Option<String>,
-    sheet: SheetId,
-    range: Range,
+    pub(crate) sheet: SheetId,
+    pub(crate) range: Range,
     settable: bool,
+}
+
+fn render_inspect_human(
+    path: &Path,
+    source: &[u8],
+    status: &'static str,
+    inspected: Option<&InspectWorkbook>,
+    diagnostics: &[Diagnostic],
+) -> Result<ExitCode, commands::CliError> {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Workbook: {} (status: {status}, profile: portable-a1@1)",
+        path.display()
+    );
+    if let Some(wb) = inspected {
+        let _ = writeln!(out, "Sheets ({}):", wb.sheets.len());
+        for sheet in &wb.sheets {
+            let _ = write!(
+                out,
+                "  - {} ({:?}): {} authored, {} virtual, {} fill(s)",
+                sheet.id,
+                sheet.label,
+                sheet.authored_cell_count,
+                sheet.virtual_cell_count,
+                sheet.fill_count
+            );
+            if !sheet.tables.is_empty() {
+                let table_ids: Vec<&str> = sheet.tables.iter().map(|t| t.id.as_str()).collect();
+                let _ = write!(out, ", tables: [{}]", table_ids.join(", "));
+            }
+            out.push('\n');
+        }
+        if !wb.names.is_empty() {
+            let _ = writeln!(out, "Names ({}):", wb.names.len());
+            for name in &wb.names {
+                if let Some(resolved) = &name.resolved {
+                    let _ = writeln!(
+                        out,
+                        "  - {} -> {}!{}",
+                        name.id, resolved.sheet, resolved.range
+                    );
+                } else {
+                    let _ = writeln!(out, "  - {}", name.id);
+                }
+            }
+        }
+        if !wb.extensions.is_empty() {
+            out.push_str("Extensions:\n");
+            for ext in &wb.extensions {
+                let kind = if ext.required { "required" } else { "optional" };
+                let _ = writeln!(out, "  - {} ({kind})", ext.id);
+            }
+        }
+    }
+    render::print_stdout(&out).map_err(commands::CliError::Render)?;
+    if !diagnostics.is_empty() {
+        render::render_human(path, source, diagnostics).map_err(commands::CliError::Render)?;
+    }
+    Ok(exit_for_status(status))
+}
+
+fn render_get_human(
+    path: &Path,
+    source: &[u8],
+    status: &'static str,
+    resolved: &ResolvedTarget,
+    cells: &[GetCell],
+    diagnostics: &[Diagnostic],
+) -> Result<ExitCode, commands::CliError> {
+    let mut out = format!("{}!{}\n", resolved.sheet, resolved.range);
+    for cell in cells {
+        let formula_note = match (&cell.authored, &cell.virtual_formula) {
+            (Some(Value::Formula(formula)), _) => Some(formula.as_str().to_owned()),
+            (_, Some(virtual_formula)) => Some(virtual_formula.clone()),
+            _ => None,
+        };
+        if let Some(calc) = &cell.calculated {
+            let calc_str = format_calc_human(calc);
+            if let Some(formula) = formula_note {
+                let _ = writeln!(out, "  {} = {}  ({formula})", cell.coordinate, calc_str);
+            } else {
+                let _ = writeln!(out, "  {} = {}", cell.coordinate, calc_str);
+            }
+        } else {
+            let authored = cell
+                .authored
+                .as_ref()
+                .map_or_else(|| "<absent>".to_owned(), format_value_human);
+            let _ = writeln!(out, "  {} = {authored}", cell.coordinate);
+        }
+    }
+    render::print_stdout(&out).map_err(commands::CliError::Render)?;
+    if !diagnostics.is_empty() {
+        render::render_human(path, source, diagnostics).map_err(commands::CliError::Render)?;
+    }
+    Ok(exit_for_status(status))
+}
+
+fn format_calc_human(value: &CalcValue) -> String {
+    match value {
+        CalcValue::Blank => "<blank>".to_owned(),
+        CalcValue::Text(text) => text.clone(),
+        CalcValue::Number(number) => {
+            marksheet_model::canonical_number(*number).unwrap_or_else(|_| number.to_string())
+        }
+        CalcValue::Boolean(true) => "TRUE".to_owned(),
+        CalcValue::Boolean(false) => "FALSE".to_owned(),
+        CalcValue::Date(date) => date.to_string(),
+        CalcValue::DateTime(dt) => dt.to_string(),
+        CalcValue::Error(error) => error.to_string(),
+    }
+}
+
+fn format_value_human(value: &Value) -> String {
+    match value {
+        Value::Blank => "<blank>".to_owned(),
+        Value::Text(text) => text.clone(),
+        Value::Number(number) => {
+            marksheet_model::canonical_number(*number).unwrap_or_else(|_| number.to_string())
+        }
+        Value::Boolean(true) => "TRUE".to_owned(),
+        Value::Boolean(false) => "FALSE".to_owned(),
+        Value::Date(date) => date.to_string(),
+        Value::DateTime(dt) => dt.to_string(),
+        Value::Error(error) => error.to_string(),
+        Value::Formula(formula) => formula.as_str().to_owned(),
+    }
 }
 
 #[derive(Serialize)]

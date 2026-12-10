@@ -22,8 +22,8 @@ default = []
 calc-link = ["dep:marksheet-calc"]
 
 [dependencies]
-marksheet-calc = { path = "../marksheet-calc", optional = true }
-marksheet-model = { path = "../marksheet-model" }
+marksheet-calc = { path = "../../crates/marksheet-calc", optional = true }
+marksheet-model = { path = "../../crates/marksheet-model" }
 # `portable-wasm` is Formualizer's documented full evaluation profile without
 # its ambient `system-clock` or `js-runtime` features.
 formualizer = { version = "=0.8.4", default-features = false, features = ["portable-wasm"] }
