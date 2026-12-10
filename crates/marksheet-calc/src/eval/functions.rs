@@ -1,17 +1,22 @@
-//! Function implementations, split out of [`super`] to keep evaluator
-//! dispatch and function bodies separately navigable.
+//! Core aggregation, logic, and inspection functions plus shared helpers used
+//! across the domain-specific function modules.
 
 use super::{
-    CalcValue, CellError, Date, EvaluationContext, EvaluationError, Evaluator, FunctionCall, Month,
-    RuntimeValue, equal_values, exact_mode, finite_or_error, logical_coercion, number_result,
-    numeric_coercion, positive_index, strict_integer, text_coercion,
+    CalcValue, CellError, EvaluationContext, EvaluationError, Evaluator, FunctionCall,
+    RuntimeValue, equal_values, finite_or_error, logical_coercion, number_result, numeric_coercion,
 };
+use crate::formula::Expr;
 
 impl<C: EvaluationContext + ?Sized> Evaluator<'_, C> {
     pub(super) fn aggregate(
         &mut self,
         call: &FunctionCall,
     ) -> Result<RuntimeValue, EvaluationError> {
+        match call.name.as_str() {
+            "COUNTBLANK" => return self.function_countblank(call),
+            "SUMPRODUCT" => return self.function_sumproduct(call),
+            _ => {}
+        }
         if call.arguments.is_empty() {
             return Ok(error_value(CellError::Value));
         }
@@ -52,6 +57,7 @@ impl<C: EvaluationContext + ?Sized> Evaluator<'_, C> {
             "COUNTA" => count_result(counta),
             "COUNT" => count_result(numbers.len()),
             "SUM" => sum_numbers(&numbers),
+            "PRODUCT" => product_numbers(&numbers),
             "AVERAGE" if numbers.is_empty() => CalcValue::Error(CellError::DivisionByZero),
             "AVERAGE" => match sum_numbers(&numbers) {
                 #[allow(clippy::cast_precision_loss)]
@@ -76,6 +82,79 @@ impl<C: EvaluationContext + ?Sized> Evaluator<'_, C> {
             _ => unreachable!("aggregate dispatcher validates the function name"),
         };
         Ok(RuntimeValue::Scalar(value))
+    }
+
+    fn function_countblank(
+        &mut self,
+        call: &FunctionCall,
+    ) -> Result<RuntimeValue, EvaluationError> {
+        if call.arguments.len() != 1 {
+            return Ok(error_value(CellError::Value));
+        }
+        let mut blanks = 0usize;
+        match self.evaluated_argument(&call.arguments[0])? {
+            RuntimeValue::Scalar(CalcValue::Blank) => blanks = 1,
+            RuntimeValue::Scalar(_) => {}
+            RuntimeValue::Range(range) => {
+                for value in range.values() {
+                    self.range_cell()?;
+                    if matches!(value, CalcValue::Blank) {
+                        blanks = blanks.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Ok(RuntimeValue::Scalar(count_result(blanks)))
+    }
+
+    fn function_sumproduct(
+        &mut self,
+        call: &FunctionCall,
+    ) -> Result<RuntimeValue, EvaluationError> {
+        if call.arguments.is_empty() {
+            return Ok(error_value(CellError::Value));
+        }
+        let mut arrays: Vec<(usize, usize, Vec<CalcValue>)> =
+            Vec::with_capacity(call.arguments.len());
+        let mut expected_dims = None;
+        for argument in &call.arguments {
+            let (rows, cols, values) = match self.evaluated_argument(argument)? {
+                RuntimeValue::Scalar(scalar) => (1, 1, vec![finite_or_error(scalar)]),
+                RuntimeValue::Range(range) => {
+                    (range.rows(), range.columns(), range.values().to_vec())
+                }
+            };
+            match expected_dims {
+                None => expected_dims = Some((rows, cols)),
+                Some(dims) if dims != (rows, cols) => return Ok(error_value(CellError::Value)),
+                Some(_) => {}
+            }
+            arrays.push((rows, cols, values));
+        }
+
+        let len = arrays[0].2.len();
+        let mut sum = 0.0_f64;
+        for index in 0..len {
+            let mut product = 1.0_f64;
+            for (_, _, values) in &arrays {
+                self.range_cell()?;
+                let factor = match &values[index] {
+                    CalcValue::Number(value) if value.is_finite() => *value,
+                    CalcValue::Number(_) => return Ok(error_value(CellError::Number)),
+                    CalcValue::Error(error) => return Ok(error_value(*error)),
+                    _ => 0.0,
+                };
+                product *= factor;
+                if !product.is_finite() {
+                    return Ok(error_value(CellError::Number));
+                }
+            }
+            sum += product;
+            if !sum.is_finite() {
+                return Ok(error_value(CellError::Number));
+            }
+        }
+        Ok(RuntimeValue::Scalar(number_result(sum)))
     }
 
     pub(super) fn function_if(
@@ -107,6 +186,74 @@ impl<C: EvaluationContext + ?Sized> Evaluator<'_, C> {
             Ok(RuntimeValue::Scalar(fallback))
         } else {
             Ok(RuntimeValue::Scalar(value))
+        }
+    }
+
+    pub(super) fn function_ifna(
+        &mut self,
+        call: &FunctionCall,
+    ) -> Result<RuntimeValue, EvaluationError> {
+        if call.arguments.len() != 2 {
+            return Ok(error_value(CellError::Value));
+        }
+        let value = self.scalar(&call.arguments[0])?;
+        if matches!(value, CalcValue::Error(CellError::NotAvailable)) {
+            let fallback = self.scalar(&call.arguments[1])?;
+            Ok(RuntimeValue::Scalar(fallback))
+        } else {
+            Ok(RuntimeValue::Scalar(value))
+        }
+    }
+
+    pub(super) fn function_ifs(
+        &mut self,
+        call: &FunctionCall,
+    ) -> Result<RuntimeValue, EvaluationError> {
+        if call.arguments.len() < 2 || call.arguments.len() % 2 != 0 {
+            return Ok(error_value(CellError::Value));
+        }
+        for pair in call.arguments.chunks_exact(2) {
+            let condition = self.scalar(&pair[0])?;
+            let matched = match logical_coercion(&condition) {
+                Ok(value) => value,
+                Err(error) => return Ok(error_value(error)),
+            };
+            if matched {
+                let value = self.scalar(&pair[1])?;
+                return Ok(RuntimeValue::Scalar(value));
+            }
+        }
+        Ok(error_value(CellError::NotAvailable))
+    }
+
+    pub(super) fn function_switch(
+        &mut self,
+        call: &FunctionCall,
+    ) -> Result<RuntimeValue, EvaluationError> {
+        if call.arguments.len() < 3 {
+            return Ok(error_value(CellError::Value));
+        }
+        let target = self.scalar(&call.arguments[0])?;
+        if let Some(error) = target.as_error() {
+            return Ok(error_value(error));
+        }
+        let rest = &call.arguments[1..];
+        let pair_count = rest.len() / 2;
+        for i in 0..pair_count {
+            let candidate = self.scalar(&rest[i * 2])?;
+            if let Some(error) = candidate.as_error() {
+                return Ok(error_value(error));
+            }
+            if equal_values(&target, &candidate) {
+                let value = self.scalar(&rest[i * 2 + 1])?;
+                return Ok(RuntimeValue::Scalar(value));
+            }
+        }
+        if rest.len() % 2 == 1 {
+            let default_value = self.scalar(&rest[rest.len() - 1])?;
+            Ok(RuntimeValue::Scalar(default_value))
+        } else {
+            Ok(error_value(CellError::NotAvailable))
         }
     }
 
@@ -147,6 +294,38 @@ impl<C: EvaluationContext + ?Sized> Evaluator<'_, C> {
         Ok(RuntimeValue::Scalar(CalcValue::Boolean(!is_or)))
     }
 
+    pub(super) fn function_xor(
+        &mut self,
+        call: &FunctionCall,
+    ) -> Result<RuntimeValue, EvaluationError> {
+        if call.arguments.is_empty() {
+            return Ok(error_value(CellError::Value));
+        }
+        let mut parity = false;
+        for argument in &call.arguments {
+            match self.expression(argument)? {
+                RuntimeValue::Scalar(value) => {
+                    let logical = match logical_coercion(&finite_or_error(value)) {
+                        Ok(value) => value,
+                        Err(error) => return Ok(error_value(error)),
+                    };
+                    parity ^= logical;
+                }
+                RuntimeValue::Range(range) => {
+                    for value in range.values() {
+                        self.range_cell()?;
+                        let logical = match logical_coercion(value) {
+                            Ok(value) => value,
+                            Err(error) => return Ok(error_value(error)),
+                        };
+                        parity ^= logical;
+                    }
+                }
+            }
+        }
+        Ok(RuntimeValue::Scalar(CalcValue::Boolean(parity)))
+    }
+
     pub(super) fn function_not(
         &mut self,
         call: &FunctionCall,
@@ -161,385 +340,66 @@ impl<C: EvaluationContext + ?Sized> Evaluator<'_, C> {
         }))
     }
 
-    pub(super) fn numeric_function(
-        &mut self,
-        call: &FunctionCall,
-    ) -> Result<RuntimeValue, EvaluationError> {
-        let expected = match call.name.as_str() {
-            "ABS" | "INT" => 1,
-            "MOD" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" => 2,
-            _ => unreachable!("numeric dispatcher validates the function name"),
-        };
-        if call.arguments.len() != expected {
-            return Ok(error_value(CellError::Value));
-        }
-        let first = self.scalar(&call.arguments[0])?;
-        if let Some(error) = first.as_error() {
-            return Ok(error_value(error));
-        }
-        let first = match numeric_coercion(&first) {
-            Ok(value) => value,
-            Err(error) => return Ok(error_value(error)),
-        };
-
-        let value = match call.name.as_str() {
-            "ABS" => number_result(first.abs()),
-            "INT" => number_result(first.floor()),
-            "MOD" => {
-                let divisor = self.scalar(&call.arguments[1])?;
-                if let Some(error) = divisor.as_error() {
-                    return Ok(error_value(error));
-                }
-                let divisor = match numeric_coercion(&divisor) {
-                    Ok(value) => value,
-                    Err(error) => return Ok(error_value(error)),
-                };
-                if divisor == 0.0 {
-                    CalcValue::Error(CellError::DivisionByZero)
-                } else {
-                    number_result(first - divisor * (first / divisor).floor())
-                }
-            }
-            "ROUND" | "ROUNDUP" | "ROUNDDOWN" => {
-                let digits = self.scalar(&call.arguments[1])?;
-                if let Some(error) = digits.as_error() {
-                    return Ok(error_value(error));
-                }
-                let digits = match strict_integer(&digits) {
-                    Ok(value @ -308..=308) => value,
-                    Ok(_) | Err(CellError::Number) => {
-                        return Ok(error_value(CellError::Number));
-                    }
-                    Err(error) => return Ok(error_value(error)),
-                };
-                round_decimal(first, digits, call.name.as_str())
-            }
-            _ => unreachable!("numeric dispatcher validates the function name"),
-        };
-        Ok(RuntimeValue::Scalar(value))
-    }
-
-    pub(super) fn text_function(
-        &mut self,
-        call: &FunctionCall,
-    ) -> Result<RuntimeValue, EvaluationError> {
-        if call.name == "CONCAT" {
-            return self.function_concat(call);
-        }
-        let valid_arity = match call.name.as_str() {
-            "LEFT" | "RIGHT" => matches!(call.arguments.len(), 1 | 2),
-            "MID" => call.arguments.len() == 3,
-            "LEN" | "LOWER" | "UPPER" | "TRIM" => call.arguments.len() == 1,
-            _ => false,
-        };
-        if !valid_arity {
-            return Ok(error_value(CellError::Value));
-        }
-
-        let input = self.scalar(&call.arguments[0])?;
-        if let Some(error) = input.as_error() {
-            return Ok(error_value(error));
-        }
-        let input = match text_coercion(&input) {
-            Ok(value) => value,
-            Err(error) => return Ok(error_value(error)),
-        };
-
-        let value = match call.name.as_str() {
-            "LEN" => count_result(input.chars().count()),
-            "LOWER" => {
-                let output = input.to_ascii_lowercase();
-                self.text(output.len())?;
-                CalcValue::Text(output)
-            }
-            "UPPER" => {
-                let output = input.to_ascii_uppercase();
-                self.text(output.len())?;
-                CalcValue::Text(output)
-            }
-            "TRIM" => {
-                let output = trim_ascii_spaces(&input);
-                self.text(output.len())?;
-                CalcValue::Text(output)
-            }
-            "LEFT" | "RIGHT" => {
-                let count = if call.arguments.len() == 1 {
-                    1
-                } else {
-                    let value = self.scalar(&call.arguments[1])?;
-                    if let Some(error) = value.as_error() {
-                        return Ok(error_value(error));
-                    }
-                    match nonnegative_count(&value) {
-                        Ok(value) => value,
-                        Err(error) => return Ok(error_value(error)),
-                    }
-                };
-                let output = if call.name == "LEFT" {
-                    input.chars().take(count).collect::<String>()
-                } else {
-                    let length = input.chars().count();
-                    input
-                        .chars()
-                        .skip(length.saturating_sub(count))
-                        .collect::<String>()
-                };
-                self.text(output.len())?;
-                CalcValue::Text(output)
-            }
-            "MID" => {
-                let start = self.scalar(&call.arguments[1])?;
-                if let Some(error) = start.as_error() {
-                    return Ok(error_value(error));
-                }
-                let start = match positive_index(&start) {
-                    Ok(value) => value,
-                    Err(error) => return Ok(error_value(error)),
-                };
-                let count = self.scalar(&call.arguments[2])?;
-                if let Some(error) = count.as_error() {
-                    return Ok(error_value(error));
-                }
-                let count = match nonnegative_count(&count) {
-                    Ok(value) => value,
-                    Err(error) => return Ok(error_value(error)),
-                };
-                let output = input
-                    .chars()
-                    .skip(start - 1)
-                    .take(count)
-                    .collect::<String>();
-                self.text(output.len())?;
-                CalcValue::Text(output)
-            }
-            _ => unreachable!("text dispatcher validates the function name"),
-        };
-        Ok(RuntimeValue::Scalar(value))
-    }
-
-    fn function_concat(&mut self, call: &FunctionCall) -> Result<RuntimeValue, EvaluationError> {
-        if call.arguments.is_empty() {
-            return Ok(error_value(CellError::Value));
-        }
-        let mut output = String::new();
-        for argument in &call.arguments {
-            let value = self.expression(argument)?;
-            match value {
-                RuntimeValue::Scalar(value) => {
-                    if let Err(error) = self.append_text(&mut output, &finite_or_error(value)) {
-                        return match error {
-                            AppendTextError::Cell(error) => Ok(error_value(error)),
-                            AppendTextError::Operational(error) => Err(error),
-                        };
-                    }
-                }
-                RuntimeValue::Range(range) => {
-                    for value in range.values() {
-                        self.range_cell()?;
-                        if let Err(error) =
-                            self.append_text(&mut output, &finite_or_error(value.clone()))
-                        {
-                            return match error {
-                                AppendTextError::Cell(error) => Ok(error_value(error)),
-                                AppendTextError::Operational(error) => Err(error),
-                            };
-                        }
-                    }
-                }
-            }
-        }
-        Ok(RuntimeValue::Scalar(CalcValue::Text(output)))
-    }
-
-    fn append_text(
-        &mut self,
-        output: &mut String,
-        value: &CalcValue,
-    ) -> Result<(), AppendTextError> {
-        let value = text_coercion(value).map_err(AppendTextError::Cell)?;
-        self.text(value.len())
-            .map_err(AppendTextError::Operational)?;
-        output.push_str(&value);
-        Ok(())
-    }
-
-    pub(super) fn lookup_function(
-        &mut self,
-        call: &FunctionCall,
-    ) -> Result<RuntimeValue, EvaluationError> {
-        match call.name.as_str() {
-            "INDEX" => self.function_index(call),
-            "MATCH" => self.function_match(call),
-            _ => unreachable!("lookup dispatcher validates the function name"),
-        }
-    }
-
-    fn function_index(&mut self, call: &FunctionCall) -> Result<RuntimeValue, EvaluationError> {
-        if !matches!(call.arguments.len(), 2 | 3) {
-            return Ok(error_value(CellError::Value));
-        }
-        let array = self.expression(&call.arguments[0])?;
-        let range = match array {
-            RuntimeValue::Range(range) => range,
-            RuntimeValue::Scalar(CalcValue::Error(error)) => return Ok(error_value(error)),
-            RuntimeValue::Scalar(_) => return Ok(error_value(CellError::Value)),
-        };
-        let row_or_position = self.scalar(&call.arguments[1])?;
-        if let Some(error) = row_or_position.as_error() {
-            return Ok(error_value(error));
-        }
-        let row_or_position = match positive_index(&row_or_position) {
-            Ok(value) => value,
-            Err(error) => return Ok(error_value(error)),
-        };
-
-        let (rows, columns, values) = (range.rows(), range.columns(), range.values());
-        let position = if call.arguments.len() == 2 {
-            if rows != 1 && columns != 1 {
-                return Ok(error_value(CellError::Value));
-            }
-            row_or_position.checked_sub(1)
-        } else {
-            let column = self.scalar(&call.arguments[2])?;
-            if let Some(error) = column.as_error() {
-                return Ok(error_value(error));
-            }
-            let column = match positive_index(&column) {
-                Ok(value) => value,
-                Err(error) => return Ok(error_value(error)),
-            };
-            if row_or_position > rows || column > columns {
-                return Ok(error_value(CellError::Reference));
-            }
-            (row_or_position - 1)
-                .checked_mul(columns)
-                .and_then(|offset| offset.checked_add(column - 1))
-        };
-        let Some(position) = position.filter(|position| *position < values.len()) else {
-            return Ok(error_value(CellError::Reference));
-        };
-        self.range_cell()?;
-        let value = finite_or_error(values[position].clone());
-        if let CalcValue::Text(text) = &value {
-            self.text(text.len())?;
-        }
-        Ok(RuntimeValue::Scalar(value))
-    }
-
-    fn function_match(&mut self, call: &FunctionCall) -> Result<RuntimeValue, EvaluationError> {
-        if !matches!(call.arguments.len(), 2 | 3) {
-            return Ok(error_value(CellError::Value));
-        }
-        let needle = self.scalar(&call.arguments[0])?;
-        if let Some(error) = needle.as_error() {
-            return Ok(error_value(error));
-        }
-        let array = self.expression(&call.arguments[1])?;
-        let range = match array {
-            RuntimeValue::Range(range) => range,
-            RuntimeValue::Scalar(CalcValue::Error(error)) => return Ok(error_value(error)),
-            RuntimeValue::Scalar(_) => return Ok(error_value(CellError::Value)),
-        };
-        if call.arguments.len() == 3 {
-            let mode = self.scalar(&call.arguments[2])?;
-            if let Some(error) = mode.as_error() {
-                return Ok(error_value(error));
-            }
-            if let Err(error) = exact_mode(&mode) {
-                return Ok(error_value(error));
-            }
-        }
-
-        let (rows, columns, values) = (range.rows(), range.columns(), range.values());
-        if rows != 1 && columns != 1 {
-            return Ok(error_value(CellError::Value));
-        }
-        for (position, value) in values.iter().enumerate() {
-            self.range_cell()?;
-            if let CalcValue::Error(error) = value {
-                return Ok(error_value(*error));
-            }
-            if matches!(value, CalcValue::Number(number) if !number.is_finite()) {
-                return Ok(error_value(CellError::Number));
-            }
-            if equal_values(&needle, value) {
-                return Ok(RuntimeValue::Scalar(count_result(position + 1)));
-            }
-        }
-        Ok(error_value(CellError::NotAvailable))
-    }
-
-    pub(super) fn date_function(
-        &mut self,
-        call: &FunctionCall,
-    ) -> Result<RuntimeValue, EvaluationError> {
-        let expected = if call.name == "DATE" { 3 } else { 1 };
-        if call.arguments.len() != expected {
-            return Ok(error_value(CellError::Value));
-        }
-        if call.name == "DATE" {
-            let mut components = [0_i32; 3];
-            for (target, argument) in components.iter_mut().zip(&call.arguments) {
-                let value = self.scalar(argument)?;
-                if let Some(error) = value.as_error() {
-                    return Ok(error_value(error));
-                }
-                *target = match strict_integer(&value) {
-                    Ok(value) => value,
-                    Err(error) => return Ok(error_value(error)),
-                };
-            }
-            let [year, month, day] = components;
-            let date = u8::try_from(month)
-                .ok()
-                .and_then(|month| Month::try_from(month).ok())
-                .and_then(|month| {
-                    u8::try_from(day)
-                        .ok()
-                        .and_then(|day| Date::from_calendar_date(year, month, day).ok())
-                });
-            return Ok(RuntimeValue::Scalar(match date {
-                Some(date) if (1..=9999).contains(&year) => CalcValue::Date(date),
-                _ => CalcValue::Error(CellError::Number),
-            }));
-        }
-
-        let input = self.scalar(&call.arguments[0])?;
-        if let Some(error) = input.as_error() {
-            return Ok(error_value(error));
-        }
-        let component = match (&input, call.name.as_str()) {
-            (CalcValue::Date(value), "YEAR") => value.year(),
-            (CalcValue::DateTime(value), "YEAR") => value.year(),
-            (CalcValue::Date(value), "MONTH") => i32::from(u8::from(value.month())),
-            (CalcValue::DateTime(value), "MONTH") => i32::from(u8::from(value.month())),
-            (CalcValue::Date(value), "DAY") => i32::from(value.day()),
-            (CalcValue::DateTime(value), "DAY") => i32::from(value.day()),
-            _ => return Ok(error_value(CellError::Value)),
-        };
-        Ok(RuntimeValue::Scalar(CalcValue::Number(f64::from(
-            component,
-        ))))
-    }
-
     pub(super) fn inspection_function(
         &mut self,
         call: &FunctionCall,
     ) -> Result<RuntimeValue, EvaluationError> {
+        if call.name == "NA" {
+            if !call.arguments.is_empty() {
+                return Ok(error_value(CellError::Value));
+            }
+            return Ok(error_value(CellError::NotAvailable));
+        }
         if call.arguments.len() != 1 {
             return Ok(error_value(CellError::Value));
         }
         let value = self.expression(&call.arguments[0])?;
+
+        if call.name == "TYPE" {
+            let code = match value {
+                RuntimeValue::Range(_) => 64.0,
+                RuntimeValue::Scalar(CalcValue::Error(_)) => 16.0,
+                RuntimeValue::Scalar(CalcValue::Number(n)) if !n.is_finite() => 16.0,
+                RuntimeValue::Scalar(CalcValue::Boolean(_)) => 4.0,
+                RuntimeValue::Scalar(CalcValue::Text(_)) => 2.0,
+                RuntimeValue::Scalar(
+                    CalcValue::Number(_)
+                    | CalcValue::Blank
+                    | CalcValue::Date(_)
+                    | CalcValue::DateTime(_),
+                ) => 1.0,
+            };
+            return Ok(RuntimeValue::Scalar(CalcValue::Number(code)));
+        }
+
         let RuntimeValue::Scalar(value) = value else {
             return Ok(error_value(CellError::Value));
         };
+        if call.name == "N" {
+            let output = match value {
+                CalcValue::Number(n) => number_result(n),
+                CalcValue::Boolean(b) => CalcValue::Number(if b { 1.0 } else { 0.0 }),
+                CalcValue::Error(error) => CalcValue::Error(error),
+                CalcValue::Blank
+                | CalcValue::Text(_)
+                | CalcValue::Date(_)
+                | CalcValue::DateTime(_) => CalcValue::Number(0.0),
+            };
+            return Ok(RuntimeValue::Scalar(output));
+        }
+
+        let is_nonfinite = matches!(value, CalcValue::Number(n) if !n.is_finite());
         let result = match call.name.as_str() {
             "ISBLANK" => matches!(value, CalcValue::Blank),
             "ISNUMBER" => matches!(value, CalcValue::Number(number) if number.is_finite()),
             "ISTEXT" => matches!(value, CalcValue::Text(_)),
-            "ISERROR" => {
-                matches!(value, CalcValue::Error(_))
-                    || matches!(value, CalcValue::Number(number) if !number.is_finite())
+            "ISLOGICAL" => matches!(value, CalcValue::Boolean(_)),
+            "ISNONTEXT" => !matches!(value, CalcValue::Text(_)),
+            "ISERROR" => matches!(value, CalcValue::Error(_)) || is_nonfinite,
+            "ISNA" => matches!(value, CalcValue::Error(CellError::NotAvailable)),
+            "ISERR" => {
+                (matches!(value, CalcValue::Error(error) if error != CellError::NotAvailable))
+                    || is_nonfinite
             }
             _ => unreachable!("inspection dispatcher validates the function name"),
         };
@@ -547,13 +407,47 @@ impl<C: EvaluationContext + ?Sized> Evaluator<'_, C> {
     }
 }
 
-enum AppendTextError {
-    Cell(CellError),
-    Operational(EvaluationError),
+pub(super) fn error_value(error: CellError) -> RuntimeValue {
+    RuntimeValue::Scalar(CalcValue::Error(error))
 }
 
-fn error_value(error: CellError) -> RuntimeValue {
-    RuntimeValue::Scalar(CalcValue::Error(error))
+pub(super) fn scalar_number<C: EvaluationContext + ?Sized>(
+    evaluator: &mut Evaluator<'_, C>,
+    expression: &Expr,
+) -> Result<Result<f64, CellError>, EvaluationError> {
+    let value = evaluator.scalar(expression)?;
+    if let Some(error) = value.as_error() {
+        return Ok(Err(error));
+    }
+    Ok(numeric_coercion(&value))
+}
+
+pub(super) fn collect_numeric_args<C: EvaluationContext + ?Sized>(
+    evaluator: &mut Evaluator<'_, C>,
+    arguments: &[Expr],
+) -> Result<Result<Vec<f64>, CellError>, EvaluationError> {
+    let mut numbers = Vec::new();
+    for argument in arguments {
+        match evaluator.evaluated_argument(argument)? {
+            RuntimeValue::Scalar(value) => match finite_or_error(value) {
+                CalcValue::Number(n) => numbers.push(n),
+                CalcValue::Error(error) => return Ok(Err(error)),
+                _ => {}
+            },
+            RuntimeValue::Range(range) => {
+                for value in range.values() {
+                    evaluator.range_cell()?;
+                    match value {
+                        CalcValue::Number(n) if n.is_finite() => numbers.push(*n),
+                        CalcValue::Number(_) => return Ok(Err(CellError::Number)),
+                        CalcValue::Error(error) => return Ok(Err(*error)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(Ok(numbers))
 }
 
 fn collect_aggregate_value(
@@ -582,12 +476,12 @@ fn collect_aggregate_value(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn count_result(count: usize) -> CalcValue {
+pub(super) fn count_result(count: usize) -> CalcValue {
     let value = count as f64;
     number_result(value)
 }
 
-fn sum_numbers(numbers: &[f64]) -> CalcValue {
+pub(super) fn sum_numbers(numbers: &[f64]) -> CalcValue {
     let mut sum = 0.0;
     for number in numbers {
         sum += number;
@@ -598,87 +492,22 @@ fn sum_numbers(numbers: &[f64]) -> CalcValue {
     CalcValue::Number(sum)
 }
 
-/// Every finite binary64 magnitude is an exact multiple of `2^-1074`, so a
-/// fixed-precision spelling with this many fractional digits is the exact
-/// value rather than a rounded approximation of it.
-const EXACT_FRACTION_DIGITS: usize = 1074;
-
-/// Rounds the exact binary64 value in decimal-digit space. Scaling by a
-/// power of ten in binary64 would round twice and report the rounding of a
-/// nearby decimal literal instead of the stored value.
-fn round_decimal(value: f64, digits: i32, mode: &str) -> CalcValue {
-    if !value.is_finite() {
-        return CalcValue::Error(CellError::Number);
+fn product_numbers(numbers: &[f64]) -> CalcValue {
+    if numbers.is_empty() {
+        return CalcValue::Number(0.0);
     }
-    let exact = format!("{:.*}", EXACT_FRACTION_DIGITS, value.abs());
-    let (integer, fraction) = exact
-        .split_once('.')
-        .expect("fixed-precision formatting emits a fractional part");
-    // Digits kept from the left of the expansion. Negative `digits` can move
-    // the rounding place above the leading digit, so pad with zeroes to leave
-    // one retained digit for a carry to land in.
-    let retained = i64::try_from(integer.len())
-        .unwrap_or(i64::MAX)
-        .saturating_add(i64::from(digits));
-    let padding = usize::try_from(1 - retained).unwrap_or(0);
-    let retained = usize::try_from(retained).unwrap_or(0).max(1);
-    let mut expansion = vec![b'0'; padding];
-    expansion.extend_from_slice(integer.as_bytes());
-    expansion.extend_from_slice(fraction.as_bytes());
-    let mut point = integer.len() + padding;
-
-    let away_from_zero = match mode {
-        "ROUND" => expansion.get(retained).is_some_and(|digit| *digit >= b'5'),
-        "ROUNDUP" => expansion[retained..].iter().any(|digit| *digit != b'0'),
-        "ROUNDDOWN" => false,
-        _ => unreachable!("rounding dispatcher validates the function name"),
-    };
-    expansion.truncate(retained);
-    if away_from_zero {
-        carry_one(&mut expansion, &mut point);
-    }
-
-    let mut literal = String::with_capacity(expansion.len() + point + 2);
-    if value.is_sign_negative() {
-        literal.push('-');
-    }
-    let kept = String::from_utf8(expansion).expect("expansion holds ASCII digits");
-    if let Some(fraction) = kept.get(point..) {
-        literal.push_str(&kept[..point]);
-        if !fraction.is_empty() {
-            literal.push('.');
-            literal.push_str(fraction);
-        }
-    } else {
-        literal.push_str(&kept);
-        for _ in kept.len()..point {
-            literal.push('0');
+    let mut product = 1.0_f64;
+    for number in numbers {
+        product *= number;
+        if !product.is_finite() {
+            return CalcValue::Error(CellError::Number);
         }
     }
-    number_result(
-        literal
-            .parse::<f64>()
-            .expect("rounded literal is decimal syntax"),
-    )
-}
-
-/// Adds one unit in the last place of a decimal digit string, growing it by a
-/// leading digit when the carry runs off the front.
-fn carry_one(expansion: &mut Vec<u8>, point: &mut usize) {
-    for index in (0..expansion.len()).rev() {
-        if expansion[index] == b'9' {
-            expansion[index] = b'0';
-        } else {
-            expansion[index] += 1;
-            return;
-        }
-    }
-    expansion.insert(0, b'1');
-    *point += 1;
+    CalcValue::Number(product)
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn nonnegative_count(value: &CalcValue) -> Result<usize, CellError> {
+pub(super) fn nonnegative_count(value: &CalcValue) -> Result<usize, CellError> {
     match value {
         CalcValue::Number(number)
             if number.is_finite()
@@ -693,21 +522,4 @@ fn nonnegative_count(value: &CalcValue) -> Result<usize, CellError> {
         CalcValue::Error(error) => Err(*error),
         _ => Err(CellError::Value),
     }
-}
-
-fn trim_ascii_spaces(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut pending_space = false;
-    for character in input.trim_matches(' ').chars() {
-        if character == ' ' {
-            pending_space = true;
-        } else {
-            if pending_space && !output.is_empty() {
-                output.push(' ');
-            }
-            output.push(character);
-            pending_space = false;
-        }
-    }
-    output
 }

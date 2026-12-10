@@ -464,6 +464,37 @@ fn scan_word_or_cell(source: &str, cursor: &mut usize) -> Result<TokenKind, Form
     {
         *cursor += 1;
     }
+    // Modern spreadsheet functions include dotted names such as `STDEV.S` and
+    // `CEILING.MATH`. Only accept dotted segments when followed (after optional
+    // formula whitespace) by `(`, keeping dots illegal in bare names, sheets,
+    // and references.
+    if bytes.get(*cursor) == Some(&b'.') {
+        let mut probe = *cursor;
+        let mut valid_dotted = true;
+        while bytes.get(probe) == Some(&b'.') {
+            probe += 1;
+            if !bytes.get(probe).is_some_and(u8::is_ascii_alphabetic) {
+                valid_dotted = false;
+                break;
+            }
+            while bytes
+                .get(probe)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            {
+                probe += 1;
+            }
+        }
+        if valid_dotted
+            && bytes[probe..]
+                .iter()
+                .copied()
+                .find(|byte| !is_formula_space(*byte))
+                == Some(b'(')
+        {
+            *cursor = probe;
+            return Ok(TokenKind::Word(source[start..*cursor].to_owned()));
+        }
+    }
     let word = &source[start..*cursor];
     // A following `(` makes this spelling a function identifier even when it
     // would otherwise be a valid or overflowing A1 address. Formula
@@ -622,6 +653,30 @@ mod tests {
         for source in ["=$A0", "=A$0"] {
             let error = lex(source).expect_err("zero rows remain invalid in $ references");
             assert_eq!(error.kind, FormulaErrorKind::InvalidReference);
+        }
+    }
+
+    #[test]
+    fn lexer_accepts_dotted_function_names_only_before_call_parenthesis() {
+        for source in [
+            "=STDEV.S(A1:A5)",
+            "=ceiling.math (2.5, 1)",
+            "=NORM.S.DIST(0)",
+        ] {
+            let tokens = lex(source).expect("dotted function name is valid");
+            assert!(
+                matches!(&tokens[0].kind, TokenKind::Word(word) if word.contains('.')),
+                "{source}"
+            );
+        }
+
+        for source in ["=foo.bar", "=STDEV.S", "=STDEV.(1)", "=STDEV.1(1)"] {
+            let error = lex(source).expect_err("non-call dotted names stay invalid");
+            assert_eq!(
+                error.kind,
+                FormulaErrorKind::UnexpectedCharacter,
+                "{source}"
+            );
         }
     }
 }

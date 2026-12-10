@@ -869,30 +869,48 @@ The initial function set is deliberately compact:
 
 | Category | Functions |
 | --- | --- |
-| Aggregation | `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA` |
-| Logic | `IF`, `AND`, `OR`, `NOT`, `IFERROR` |
-| Numeric | `ABS`, `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `INT`, `MOD` |
-| Text | `CONCAT`, `LEFT`, `RIGHT`, `MID`, `LEN`, `LOWER`, `UPPER`, `TRIM` |
-| Lookup | `INDEX`, `MATCH` |
-| Date | `DATE`, `YEAR`, `MONTH`, `DAY` |
-| Inspection | `ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR` |
+| Aggregation & Conditional | `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `COUNTBLANK`, `PRODUCT`, `SUMPRODUCT`, `COUNTIF`, `SUMIF`, `AVERAGEIF`, `COUNTIFS`, `SUMIFS`, `AVERAGEIFS` |
+| Statistics | `MEDIAN`, `LARGE`, `SMALL`, `RANK`, `RANK.EQ`, `RANK.AVG`, `VAR`, `VAR.S`, `VARP`, `VAR.P`, `STDEV`, `STDEV.S`, `STDEVP`, `STDEV.P`, `PERCENTILE`, `PERCENTILE.INC`, `PERCENTILE.EXC`, `QUARTILE`, `QUARTILE.INC`, `QUARTILE.EXC` |
+| Logic | `IF`, `AND`, `OR`, `XOR`, `NOT`, `IFERROR`, `IFNA`, `IFS`, `SWITCH` |
+| Math & Trig | `ABS`, `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `TRUNC`, `INT`, `MOD`, `SQRT`, `SQRTPI`, `POWER`, `SIGN`, `CEILING`, `CEILING.MATH`, `FLOOR`, `FLOOR.MATH`, `MROUND`, `EVEN`, `ODD`, `QUOTIENT`, `PI`, `EXP`, `LN`, `LOG`, `LOG10`, `SIN`, `COS`, `TAN`, `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `DEGREES`, `RADIANS`, `FACT`, `GCD`, `LCM`, `COMBIN`, `PERMUT` |
+| Text | `CONCAT`, `CONCATENATE`, `TEXTJOIN`, `LEFT`, `RIGHT`, `MID`, `LEN`, `LOWER`, `UPPER`, `PROPER`, `TRIM`, `CLEAN`, `SUBSTITUTE`, `REPLACE`, `FIND`, `SEARCH`, `EXACT`, `REPT`, `VALUE`, `NUMBERVALUE`, `T`, `CHAR`, `CODE` |
+| Lookup & Reference | `INDEX`, `MATCH`, `VLOOKUP`, `HLOOKUP`, `XLOOKUP`, `LOOKUP`, `CHOOSE`, `ROWS`, `COLUMNS` |
+| Pure Dates | `DATE`, `YEAR`, `MONTH`, `DAY`, `DAYS`, `DATEDIF`, `EDATE`, `EOMONTH`, `WEEKDAY`, `WEEKNUM`, `ISOWEEKNUM`, `NETWORKDAYS`, `WORKDAY`, `DATEVALUE` |
+| Financial | `PMT`, `PV`, `FV`, `NPV`, `IRR`, `NPER`, `RATE`, `SLN`, `DB` |
+| Inspection | `ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`, `ISNA`, `ISERR`, `ISLOGICAL`, `ISNONTEXT`, `TYPE`, `N`, `NA` |
+
+Function names are matched ASCII case-insensitively and may contain dotted
+namespace segments (such as `STDEV.S` or `CEILING.MATH`) when immediately
+followed (ignoring formula whitespace) by `(`. Dots remain invalid in bare
+workbook names, sheet IDs, and cell references.
 
 Except where stated otherwise, an arity mismatch returns `#VALUE!`, a required
 scalar receiving a range returns `#VALUE!`, and an evaluated Error propagates.
 
-#### 13.6.1 Aggregation
+#### 13.6.1 Aggregation, conditional aggregation, and statistics
 
 The aggregation functions take one or more scalar or range arguments and
-flatten ranges row-major. `SUM`, `AVERAGE`, `MIN`, and `MAX` use Number values,
-ignore Blank, Text, Boolean, Date, and DateTime values, and propagate Error.
-`SUM` returns `0` if there are no numbers; `AVERAGE` returns `#DIV/0!`; and
-`MIN` and `MAX` return `#VALUE!`. Accumulation that becomes non-finite returns
-`#NUM!`.
+flatten ranges row-major. `SUM`, `AVERAGE`, `MIN`, `MAX`, `PRODUCT`, and the
+statistical functions use Number values, ignore Blank, Text, Boolean, Date, and
+DateTime values, and propagate Error. `SUM` and `PRODUCT` return `0` if there
+are no numbers; `AVERAGE` returns `#DIV/0!`; `MIN` and `MAX` return `#VALUE!`;
+and `MEDIAN`, `PERCENTILE*`, `QUARTILE*`, `LARGE`, and `SMALL` return `#NUM!`
+when no numbers are available. `VAR`/`VAR.S` and `STDEV`/`STDEV.S` require at
+least 2 numbers (`#DIV/0!` otherwise); `VARP`/`VAR.P` and `STDEVP`/`STDEV.P`
+require at least 1 (`#DIV/0!` otherwise). Accumulation that becomes non-finite
+returns `#NUM!`.
 
 `COUNT` counts Number values, ignores non-error values of every other type, and
 propagates Error. `COUNTA` counts every non-Blank value, including empty Text
-and Error; it therefore does not propagate an error merely because it counts
-one.
+and Error; `COUNTBLANK` counts Blank cells without propagating errors.
+`SUMPRODUCT` multiplies corresponding elements of equal-shaped ranges (treating
+non-numbers as `0` and propagating Error) and sums the products.
+
+`COUNTIF`, `SUMIF`, `AVERAGEIF`, `COUNTIFS`, `SUMIFS`, and `AVERAGEIFS` accept
+equal-shaped criteria and target ranges. Criteria support typed equality,
+comparison prefixes (`=`, `<>`, `<`, `<=`, `>`, `>=`), and ASCII
+case-insensitive wildcards (`*`, `?`, and `~`-escaped literals) evaluated in
+bounded time without backtracking blowup.
 
 #### 13.6.2 Logic
 
@@ -902,48 +920,62 @@ a scalar position return `#VALUE!`.
 
 `IF(condition, when_true, when_false)` evaluates the condition and exactly one
 branch. `IFERROR(value, fallback)` returns `fallback` only when `value`
-evaluates to any Error; its unused expression is not evaluated. `NOT` accepts
-exactly one scalar.
+evaluates to any Error; `IFNA(value, fallback)` catches only `#N/A`; unused
+branches are not evaluated. `IFS(cond1, val1, ...)` and
+`SWITCH(expr, case1, val1, ...[, default])` evaluate branches lazily and return
+`#N/A` if no branch matches. `NOT` accepts exactly one scalar.
 
-`AND` and `OR` accept one or more scalar or range arguments and traverse them
-left-to-right and row-major. They apply logical coercion to each value. `AND`
-returns immediately on false and `OR` immediately on true, so an error after a
-decisive value is not evaluated. An error encountered first propagates.
+`AND`, `OR`, and `XOR` accept one or more scalar or range arguments and traverse
+them left-to-right and row-major, applying logical coercion to each value. `AND`
+short-circuits on false and `OR` on true; `XOR` evaluates all elements and
+returns true when an odd number are true. An error encountered first propagates.
 
-#### 13.6.3 Numeric
+#### 13.6.3 Math and trigonometry
 
-`ABS(value)` and `INT(value)` accept one numerically coercible scalar. `INT`
-rounds toward negative infinity. `MOD(number, divisor)` uses
-`number - divisor * floor(number / divisor)` and therefore has the divisor's
-sign; a zero divisor returns `#DIV/0!`.
+`ABS(value)`, `INT(value)`, `SIGN(value)`, `SQRT(value)`, `SQRTPI(value)`,
+`EVEN(value)`, `ODD(value)`, `EXP(value)`, `LN(value)`, `LOG10(value)`,
+`SIN`, `COS`, `TAN`, `ASIN`, `ACOS`, `ATAN`, `DEGREES`, `RADIANS`, and
+`FACT(n)` accept one numerically coercible scalar (`PI()` takes zero
+arguments). `INT` rounds toward negative infinity; `MOD(number, divisor)` uses
+`number - divisor * floor(number / divisor)` (`#DIV/0!` on zero divisor);
+`QUOTIENT(n, d)` truncates toward zero; `POWER(a, b)` matches `^`; `ATAN2(x, y)`
+uses spreadsheet `(x, y)` argument order; `LOG(x[, base])` defaults `base` to
+`10`. `CEILING`, `FLOOR`, `MROUND`, `CEILING.MATH`, and `FLOOR.MATH` round to
+multiples of significance. `GCD`, `LCM`, `COMBIN`, and `PERMUT` operate on
+truncated non-negative integers within exact IEEE 754 integer range.
 
-`ROUND(number, digits)`, `ROUNDUP(number, digits)`, and
-`ROUNDDOWN(number, digits)` require exactly two arguments. The first is
-numerically coercible. `digits` MUST be an integral Number from `-308` through
+`ROUND(number, digits)`, `ROUNDUP(number, digits)`, `ROUNDDOWN(number, digits)`,
+and `TRUNC(number[, digits])` (`digits` defaulting to `0` for `TRUNC`) use
+decimal-digit rounding. `digits` MUST be an integral Number from `-308` through
 `308`; otherwise the result is `#NUM!`. Positive digits select decimal places
 and negative digits select places to the left of the decimal point. `ROUND`
 breaks exact halfway cases away from zero, `ROUNDUP` moves away from zero, and
-`ROUNDDOWN` moves toward zero. These operations start with the exact binary64
-input value and return the nearest representable finite binary64 result; a
-non-finite intermediate or result is `#NUM!`.
+`ROUNDDOWN`/`TRUNC` move toward zero. These operations start with the exact
+binary64 input value and return the nearest representable finite binary64
+result; a non-finite intermediate or result is `#NUM!`.
 
 #### 13.6.4 Text
 
-`CONCAT` takes one or more scalar or range arguments, flattens ranges row-major,
-and applies the concatenation conversion from section 13.3. The other text
-functions take scalar input and use that same conversion.
+`CONCAT` and `TEXTJOIN(delimiter, ignore_empty, ...)` flatten ranges row-major
+and apply the concatenation conversion from section 13.3; `CONCATENATE` joins
+scalars. The other text functions take scalar input and use that same
+conversion.
 
 `LEFT(text[, count])` and `RIGHT(text[, count])` default `count` to `1`.
-`MID(text, start, count)` uses a one-based `start`. Counts MUST be non-negative
-integral Numbers and `start` MUST be a positive integral Number; violations
-return `#NUM!`. A position beyond the end returns empty Text. Positions and
-`LEN` count Unicode scalar values, not bytes, UTF-16 code units, or grapheme
-clusters.
+`MID(text, start, count)` and `REPLACE(old, start, count, new)` use a one-based
+`start`. Counts MUST be non-negative integral Numbers and `start` MUST be a
+positive integral Number; violations return `#NUM!`. A position beyond the end
+returns empty Text. Positions and `LEN` count Unicode scalar values, not bytes,
+UTF-16 code units, or grapheme clusters.
 
-`LOWER` and `UPPER` change only ASCII `A` through `Z` or `a` through `z`;
-non-ASCII text is unchanged. `TRIM` removes leading and trailing U+0020 SPACE
-characters and collapses each internal run of U+0020 to one. It does not alter
-tabs, line breaks, or other Unicode whitespace.
+`LOWER`, `UPPER`, and `PROPER` change only ASCII `A` through `Z` or `a` through
+`z`; non-ASCII text is unchanged. `TRIM` removes leading and trailing U+0020
+SPACE characters and collapses each internal run of U+0020 to one. `CLEAN`
+strips ASCII control characters `U+0000` through `U+001F`. `FIND` is
+case-sensitive; `SEARCH` is ASCII case-insensitive with `*`/`?`/`~` wildcards.
+`SUBSTITUTE`, `EXACT`, `REPT`, `VALUE`, `NUMBERVALUE`, `T`, `CHAR`, and `CODE`
+provide deterministic string transformation and explicit-separator numeric
+parsing, enforcing text-byte budgets before allocation.
 
 #### 13.6.5 Lookup
 
@@ -961,27 +993,45 @@ equality rules in section 13.3 and returns the one-based position of the first
 match. An error encountered before a match propagates. No match returns
 `#N/A`.
 
-#### 13.6.6 Dates
+`VLOOKUP`, `HLOOKUP`, `LOOKUP`, and `XLOOKUP` perform column, row, or vector
+lookups (with `XLOOKUP` supporting lazy `if_not_found`, `match_mode` in
+`{-1, 0, 1, 2}`, and `search_mode` in `{-2, -1, 1, 2}`). `CHOOSE(index, ...)`
+evaluates only the selected branch. `ROWS` and `COLUMNS` return range
+dimensions (`1` for non-error scalars).
+
+#### 13.6.6 Pure dates
 
 `DATE(year, month, day)` requires three integral Numbers and constructs a strict
 proleptic Gregorian date. Years are `1` through `9999`; month and day MUST form
 a valid date and are not normalized across boundaries. This constructor does
 not admit authored scalar date year `0000`. Invalid inputs return `#NUM!`.
+`DATEVALUE(text)` parses strict ISO `YYYY-MM-DD` dates in `0001` through `9999`.
 
-`YEAR`, `MONTH`, and `DAY` each require exactly one Date or DateTime. For a
-DateTime they inspect the civil components in its stored offset, not the
-workbook display timezone. They return a Number.
+`YEAR`, `MONTH`, `DAY`, `WEEKDAY`, `WEEKNUM`, and `ISOWEEKNUM` inspect a Date or
+DateTime (using civil components in the DateTime's stored offset, never a host
+timezone). `DAYS`, `DATEDIF`, `EDATE`, `EOMONTH`, `NETWORKDAYS`, and `WORKDAY`
+perform pure calendar arithmetic over proleptic Gregorian dates in years `1`
+through `9999`.
 
-#### 13.6.7 Inspection
+#### 13.6.7 Financial
 
-`ISBLANK`, `ISNUMBER`, `ISTEXT`, and `ISERROR` each inspect exactly one scalar
-without propagating that scalar if it is an Error. Only the named type returns
-true; in particular, empty Text is not Blank. A range argument returns
-`#VALUE!`.
+`PMT`, `PV`, `FV`, `NPV`, `IRR`, `NPER`, `RATE`, `SLN`, and `DB` implement
+standard deterministic time-value-of-money and depreciation formulas. Iterative
+solvers (`IRR`, `RATE`) are strictly step-bounded and return `#NUM!` when they
+do not converge.
 
-Volatile functions such as `NOW`, `TODAY`, `RAND`, and `RANDBETWEEN` are not in
-the core profile. They would make identical source produce different results at
-different times.
+#### 13.6.8 Inspection
+
+`ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISLOGICAL`, `ISNONTEXT`, `ISERROR`, `ISNA`,
+`ISERR`, and `TYPE` inspect one value without propagating an Error. Only the
+named type returns true; in particular, empty Text is not Blank. `N(value)`
+converts scalars numerically (returning `0` for Text, Blank, Date, and DateTime)
+and propagates Errors. `NA()` takes zero arguments and returns `#N/A`.
+
+Volatile, external-I/O, and dynamic-reference functions such as `NOW`, `TODAY`,
+`RAND`, `RANDBETWEEN`, `OFFSET`, `INDIRECT`, and `WEBSERVICE` are deliberately
+excluded from the core profile so identical source always produces identical
+results.
 
 ## 14. Formula fills
 

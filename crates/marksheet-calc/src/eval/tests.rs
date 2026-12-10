@@ -814,3 +814,430 @@ mod context_compatibility {
         );
     }
 }
+
+mod expanded_functions {
+    use super::*;
+
+    fn assert_approx(actual: CalcValue, expected: f64, tolerance: f64) {
+        match actual {
+            CalcValue::Number(value) => assert!(
+                (value - expected).abs() <= tolerance,
+                "expected {expected} ± {tolerance}, got {value}"
+            ),
+            other => panic!("expected Number({expected}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn conditional_and_extra_aggregates() {
+        let ctx = TestContext::default()
+            .with("A1", CalcValue::Text("us".into()))
+            .with("A2", CalcValue::Text("eu".into()))
+            .with("A3", CalcValue::Text("US".into()))
+            .with("A4", CalcValue::Blank)
+            .with("B1", CalcValue::Number(10.0))
+            .with("B2", CalcValue::Number(20.0))
+            .with("B3", CalcValue::Number(30.0))
+            .with("B4", CalcValue::Number(40.0))
+            .with("C1", CalcValue::Number(2.0))
+            .with("C2", CalcValue::Number(3.0))
+            .with("C3", CalcValue::Number(4.0))
+            .with("C4", CalcValue::Number(5.0));
+
+        assert_eq!(value("=COUNTBLANK(A1:A4)", &ctx), CalcValue::Number(1.0));
+        assert_eq!(value("=PRODUCT(B1:B3)", &ctx), CalcValue::Number(6000.0));
+        assert_eq!(value("=PRODUCT(A4)", &ctx), CalcValue::Number(0.0));
+        assert_eq!(
+            value("=SUMPRODUCT(B1:B3,C1:C3)", &ctx),
+            CalcValue::Number(200.0)
+        );
+        assert_eq!(
+            value("=COUNTIF(A1:A4,\"us\")", &ctx),
+            CalcValue::Number(2.0)
+        );
+        assert_eq!(
+            value("=COUNTIF(B1:B4,\">15\")", &ctx),
+            CalcValue::Number(3.0)
+        );
+        assert_eq!(
+            value("=COUNTIF(A1:A4,\"u?\")", &ctx),
+            CalcValue::Number(2.0)
+        );
+        assert_eq!(
+            value("=SUMIF(A1:A4,\"us\",B1:B4)", &ctx),
+            CalcValue::Number(40.0)
+        );
+        assert_eq!(
+            value("=AVERAGEIF(A1:A4,\"us\",B1:B4)", &ctx),
+            CalcValue::Number(20.0)
+        );
+        assert_eq!(
+            value("=COUNTIFS(A1:A4,\"us\",B1:B4,\">15\")", &ctx),
+            CalcValue::Number(1.0)
+        );
+        assert_eq!(
+            value("=SUMIFS(C1:C4,A1:A4,\"us\",B1:B4,\">=10\")", &ctx),
+            CalcValue::Number(6.0)
+        );
+        assert_eq!(
+            value("=AVERAGEIFS(C1:C4,A1:A4,\"us\",B1:B4,\">=10\")", &ctx),
+            CalcValue::Number(3.0)
+        );
+    }
+
+    #[test]
+    fn statistics_functions() {
+        let ctx = TestContext::default()
+            .with("A1", CalcValue::Number(10.0))
+            .with("A2", CalcValue::Number(20.0))
+            .with("A3", CalcValue::Number(20.0))
+            .with("A4", CalcValue::Number(40.0))
+            .with("A5", CalcValue::Number(50.0));
+
+        assert_eq!(value("=MEDIAN(A1:A5)", &ctx), CalcValue::Number(20.0));
+        assert_eq!(value("=MEDIAN(1,2,3,4)", &ctx), CalcValue::Number(2.5));
+        assert_eq!(value("=LARGE(A1:A5,2)", &ctx), CalcValue::Number(40.0));
+        assert_eq!(value("=SMALL(A1:A5,1)", &ctx), CalcValue::Number(10.0));
+        assert_eq!(value("=RANK(20,A1:A5)", &ctx), CalcValue::Number(3.0));
+        assert_eq!(value("=RANK.EQ(20,A1:A5,1)", &ctx), CalcValue::Number(2.0));
+        assert_eq!(value("=RANK.AVG(20,A1:A5)", &ctx), CalcValue::Number(3.5));
+        assert_approx(value("=VAR.S(A1:A5)", &ctx), 270.0, 1e-9);
+        assert_approx(value("=VAR.P(A1:A5)", &ctx), 216.0, 1e-9);
+        assert_approx(value("=STDEV.S(A1:A5)", &ctx), 270.0_f64.sqrt(), 1e-9);
+        assert_approx(value("=STDEV.P(A1:A5)", &ctx), 216.0_f64.sqrt(), 1e-9);
+        assert_eq!(
+            value("=PERCENTILE.INC(A1:A5,0.5)", &ctx),
+            CalcValue::Number(20.0)
+        );
+        assert_eq!(
+            value("=PERCENTILE.EXC(A1:A5,0.5)", &ctx),
+            CalcValue::Number(20.0)
+        );
+        assert_eq!(
+            value("=QUARTILE.INC(A1:A5,3)", &ctx),
+            CalcValue::Number(40.0)
+        );
+        assert_eq!(
+            value("=QUARTILE.EXC(A1:A5,1)", &ctx),
+            CalcValue::Number(15.0)
+        );
+    }
+
+    #[test]
+    fn logic_and_information_functions() {
+        assert_eq!(value("=IFNA(#N/A,42)", &empty()), CalcValue::Number(42.0));
+        assert_eq!(
+            value("=IFNA(1/0,42)", &empty()),
+            CalcValue::Error(CellError::DivisionByZero)
+        );
+        assert_eq!(
+            value("=IFS(FALSE,1,TRUE,2,1/0,3)", &empty()),
+            CalcValue::Number(2.0)
+        );
+        assert_eq!(
+            value("=SWITCH(\"b\",\"a\",1,\"b\",2,9)", &empty()),
+            CalcValue::Number(2.0)
+        );
+        assert_eq!(
+            value("=SWITCH(\"z\",\"a\",1,9)", &empty()),
+            CalcValue::Number(9.0)
+        );
+        assert_eq!(
+            value("=XOR(TRUE,FALSE,FALSE)", &empty()),
+            CalcValue::Boolean(true)
+        );
+        assert_eq!(
+            value("=XOR(TRUE,TRUE)", &empty()),
+            CalcValue::Boolean(false)
+        );
+        assert_eq!(value("=ISNA(NA())", &empty()), CalcValue::Boolean(true));
+        assert_eq!(value("=ISERR(NA())", &empty()), CalcValue::Boolean(false));
+        assert_eq!(value("=ISERR(1/0)", &empty()), CalcValue::Boolean(true));
+        assert_eq!(
+            value("=ISLOGICAL(TRUE)", &empty()),
+            CalcValue::Boolean(true)
+        );
+        assert_eq!(value("=ISNONTEXT(123)", &empty()), CalcValue::Boolean(true));
+        assert_eq!(
+            value("=ISNONTEXT(\"x\")", &empty()),
+            CalcValue::Boolean(false)
+        );
+        assert_eq!(value("=TYPE(\"x\")", &empty()), CalcValue::Number(2.0));
+        assert_eq!(value("=TYPE(TRUE)", &empty()), CalcValue::Number(4.0));
+        assert_eq!(value("=TYPE(#N/A)", &empty()), CalcValue::Number(16.0));
+        assert_eq!(value("=N(TRUE)", &empty()), CalcValue::Number(1.0));
+        assert_eq!(value("=N(\"abc\")", &empty()), CalcValue::Number(0.0));
+    }
+
+    #[test]
+    fn math_and_trig_functions() {
+        assert_eq!(value("=SQRT(9)", &empty()), CalcValue::Number(3.0));
+        assert_eq!(
+            value("=SQRT(-1)", &empty()),
+            CalcValue::Error(CellError::Number)
+        );
+        assert_approx(
+            value("=SQRTPI(1)", &empty()),
+            std::f64::consts::PI.sqrt(),
+            1e-12,
+        );
+        assert_eq!(value("=POWER(2,10)", &empty()), CalcValue::Number(1024.0));
+        assert_eq!(value("=SIGN(-5)", &empty()), CalcValue::Number(-1.0));
+        assert_eq!(value("=TRUNC(-3.78,1)", &empty()), CalcValue::Number(-3.7));
+        assert_eq!(value("=CEILING(2.5,1)", &empty()), CalcValue::Number(3.0));
+        assert_eq!(
+            value("=CEILING.MATH(-5.5,2,0)", &empty()),
+            CalcValue::Number(-4.0)
+        );
+        assert_eq!(
+            value("=CEILING.MATH(-5.5,2,1)", &empty()),
+            CalcValue::Number(-6.0)
+        );
+        assert_eq!(value("=FLOOR(2.5,1)", &empty()), CalcValue::Number(2.0));
+        assert_eq!(
+            value("=FLOOR.MATH(-5.5,2,0)", &empty()),
+            CalcValue::Number(-6.0)
+        );
+        assert_eq!(
+            value("=FLOOR.MATH(-5.5,2,1)", &empty()),
+            CalcValue::Number(-4.0)
+        );
+        assert_eq!(value("=MROUND(10,3)", &empty()), CalcValue::Number(9.0));
+        assert_eq!(value("=EVEN(3)", &empty()), CalcValue::Number(4.0));
+        assert_eq!(value("=ODD(2)", &empty()), CalcValue::Number(3.0));
+        assert_eq!(value("=QUOTIENT(7,2)", &empty()), CalcValue::Number(3.0));
+        assert_approx(value("=PI()", &empty()), std::f64::consts::PI, 1e-12);
+        assert_approx(value("=LN(EXP(2))", &empty()), 2.0, 1e-12);
+        assert_approx(value("=LOG10(1000)", &empty()), 3.0, 1e-12);
+        assert_approx(value("=LOG(8,2)", &empty()), 3.0, 1e-12);
+        assert_approx(value("=SIN(RADIANS(30))", &empty()), 0.5, 1e-12);
+        assert_approx(value("=COS(RADIANS(60))", &empty()), 0.5, 1e-12);
+        assert_approx(value("=TAN(RADIANS(45))", &empty()), 1.0, 1e-12);
+        assert_approx(value("=DEGREES(ASIN(0.5))", &empty()), 30.0, 1e-12);
+        assert_approx(value("=DEGREES(ACOS(0.5))", &empty()), 60.0, 1e-12);
+        assert_approx(value("=DEGREES(ATAN(1))", &empty()), 45.0, 1e-12);
+        assert_approx(value("=DEGREES(ATAN2(1,1))", &empty()), 45.0, 1e-12);
+        assert_eq!(value("=FACT(5)", &empty()), CalcValue::Number(120.0));
+        assert_eq!(value("=GCD(24,36,60)", &empty()), CalcValue::Number(12.0));
+        assert_eq!(value("=LCM(4,6,15)", &empty()), CalcValue::Number(60.0));
+        assert_eq!(value("=COMBIN(10,3)", &empty()), CalcValue::Number(120.0));
+        assert_eq!(value("=PERMUT(5,3)", &empty()), CalcValue::Number(60.0));
+    }
+
+    #[test]
+    fn text_functions_and_rept_budget() {
+        let ctx = TestContext::default()
+            .with("A1", CalcValue::Text("alpha".into()))
+            .with("A2", CalcValue::Blank)
+            .with("A3", CalcValue::Text("beta".into()));
+
+        assert_eq!(
+            value("=CONCATENATE(\"hi\",\" \",\"there\")", &ctx),
+            CalcValue::Text("hi there".into())
+        );
+        assert_eq!(
+            value("=TEXTJOIN(\", \",TRUE,A1:A3)", &ctx),
+            CalcValue::Text("alpha, beta".into())
+        );
+        assert_eq!(
+            value("=SUBSTITUTE(\"a-b-a\",\"a\",\"x\",2)", &ctx),
+            CalcValue::Text("a-b-x".into())
+        );
+        assert_eq!(
+            value("=REPLACE(\"abcdef\",2,3,\"XY\")", &ctx),
+            CalcValue::Text("aXYef".into())
+        );
+        assert_eq!(
+            value("=FIND(\"cd\",\"abcdef\")", &ctx),
+            CalcValue::Number(3.0)
+        );
+        assert_eq!(
+            value("=SEARCH(\"c?e\",\"ABCDEF\")", &ctx),
+            CalcValue::Number(3.0)
+        );
+        assert_eq!(
+            value("=EXACT(\"Abc\",\"abc\")", &ctx),
+            CalcValue::Boolean(false)
+        );
+        assert_eq!(
+            value("=REPT(\"ab\",3)", &ctx),
+            CalcValue::Text("ababab".into())
+        );
+        assert_eq!(
+            value("=PROPER(\"hello WORLD-test\")", &ctx),
+            CalcValue::Text("Hello World-Test".into())
+        );
+        assert_eq!(value("=VALUE(\" 12.5% \")", &ctx), CalcValue::Number(0.125));
+        assert_eq!(
+            value("=NUMBERVALUE(\"1.234,56\",\",\",\".\")", &ctx),
+            CalcValue::Number(1234.56)
+        );
+        assert_eq!(value("=T(123)", &ctx), CalcValue::Text(String::new()));
+        assert_eq!(value("=T(\"ok\")", &ctx), CalcValue::Text("ok".into()));
+        assert_eq!(value("=CHAR(65)", &ctx), CalcValue::Text("A".into()));
+        assert_eq!(value("=CODE(\"A\")", &ctx), CalcValue::Number(65.0));
+
+        // Oversized REPT must hit the text byte limit before allocating.
+        let formula = parse("=REPT(\"x\",100000000)", &ParseLimits::default()).unwrap();
+        let error = evaluate(
+            &formula,
+            &empty(),
+            &EvaluationLimits {
+                max_text_bytes: 1024,
+                ..EvaluationLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            EvaluationError::TextByteLimitExceeded { .. }
+        ));
+    }
+
+    #[test]
+    fn lookup_functions() {
+        let ctx = TestContext::default()
+            .with("A1", CalcValue::Number(10.0))
+            .with("B1", CalcValue::Text("low".into()))
+            .with("A2", CalcValue::Number(20.0))
+            .with("B2", CalcValue::Text("mid".into()))
+            .with("A3", CalcValue::Number(30.0))
+            .with("B3", CalcValue::Text("high".into()));
+
+        assert_eq!(
+            value("=VLOOKUP(20,A1:B3,2,FALSE)", &ctx),
+            CalcValue::Text("mid".into())
+        );
+        assert_eq!(
+            value("=VLOOKUP(25,A1:B3,2,TRUE)", &ctx),
+            CalcValue::Text("mid".into())
+        );
+        assert_eq!(
+            value("=HLOOKUP(10,A1:B3,2,FALSE)", &ctx),
+            CalcValue::Number(20.0)
+        );
+        assert_eq!(
+            value("=XLOOKUP(99,A1:A3,B1:B3,\"none\")", &ctx),
+            CalcValue::Text("none".into())
+        );
+        assert_eq!(
+            value("=XLOOKUP(25,A1:A3,B1:B3,\"none\",-1)", &ctx),
+            CalcValue::Text("mid".into())
+        );
+        assert_eq!(
+            value("=XLOOKUP(25,A1:A3,B1:B3,\"none\",1)", &ctx),
+            CalcValue::Text("high".into())
+        );
+        assert_eq!(
+            value("=XLOOKUP(\"h*\",B1:B3,A1:A3,\"none\",2)", &ctx),
+            CalcValue::Number(30.0)
+        );
+        assert_eq!(
+            value("=LOOKUP(25,A1:A3,B1:B3)", &ctx),
+            CalcValue::Text("mid".into())
+        );
+        assert_eq!(
+            value("=CHOOSE(2,1/0,\"picked\",1/0)", &ctx),
+            CalcValue::Text("picked".into())
+        );
+        assert_eq!(value("=ROWS(A1:B3)", &ctx), CalcValue::Number(3.0));
+        assert_eq!(value("=COLUMNS(A1:B3)", &ctx), CalcValue::Number(2.0));
+    }
+
+    #[test]
+    fn pure_date_functions() {
+        let ctx = TestContext::default()
+            .with(
+                "A1",
+                CalcValue::Date(Date::from_calendar_date(2026, Month::January, 1).unwrap()),
+            )
+            .with(
+                "A2",
+                CalcValue::Date(Date::from_calendar_date(2026, Month::January, 19).unwrap()),
+            );
+
+        assert_eq!(
+            value("=DAYS(DATE(2026,1,10),DATE(2026,1,1))", &ctx),
+            CalcValue::Number(9.0)
+        );
+        assert_eq!(
+            value("=DATEDIF(DATE(2024,1,15),DATE(2026,3,20),\"Y\")", &ctx),
+            CalcValue::Number(2.0)
+        );
+        assert_eq!(
+            value("=DATEDIF(DATE(2024,1,15),DATE(2026,3,20),\"YM\")", &ctx),
+            CalcValue::Number(2.0)
+        );
+        assert_eq!(
+            value("=EDATE(DATE(2026,1,31),1)", &ctx),
+            CalcValue::Date(Date::from_calendar_date(2026, Month::February, 28).unwrap())
+        );
+        assert_eq!(
+            value("=EOMONTH(DATE(2024,2,5),0)", &ctx),
+            CalcValue::Date(Date::from_calendar_date(2024, Month::February, 29).unwrap())
+        );
+        assert_eq!(
+            value("=WEEKDAY(DATE(2026,1,5),2)", &ctx),
+            CalcValue::Number(1.0)
+        );
+        assert_eq!(
+            value("=ISOWEEKNUM(DATE(2026,1,1))", &ctx),
+            CalcValue::Number(1.0)
+        );
+        assert_eq!(
+            value("=WEEKNUM(DATE(2026,1,8),1)", &ctx),
+            CalcValue::Number(2.0)
+        );
+        // Jan 1..Jan 10, 2026: Thu 1, Fri 2, Mon 5..Fri 9 = 7 weekdays minus Jan 1 holiday = 6.
+        assert_eq!(
+            value("=NETWORKDAYS(DATE(2026,1,1),DATE(2026,1,10),A1)", &ctx),
+            CalcValue::Number(6.0)
+        );
+        // Starting Saturday Jan 3, 2026 + 5 workdays = Friday Jan 9, 2026.
+        assert_eq!(
+            value("=WORKDAY(DATE(2026,1,3),5)", &ctx),
+            CalcValue::Date(Date::from_calendar_date(2026, Month::January, 9).unwrap())
+        );
+        assert_eq!(
+            value("=WORKDAY(DATE(2026,1,3),10)", &ctx),
+            CalcValue::Date(Date::from_calendar_date(2026, Month::January, 16).unwrap())
+        );
+        assert_eq!(
+            value("=DATEVALUE(\"2026-07-04\")", &ctx),
+            CalcValue::Date(Date::from_calendar_date(2026, Month::July, 4).unwrap())
+        );
+    }
+
+    #[test]
+    fn financial_functions() {
+        let ctx = TestContext::default()
+            .with("A1", CalcValue::Number(-100.0))
+            .with("A2", CalcValue::Number(50.0))
+            .with("A3", CalcValue::Number(60.0));
+
+        assert_approx(
+            value("=PMT(0.05/12,360,200000)", &ctx),
+            -1_073.643_246,
+            1e-5,
+        );
+        assert_approx(value("=PV(0.08/12,240,-500)", &ctx), 59_777.145_85, 1e-4);
+        assert_approx(value("=FV(0.06/12,120,-100,-1000)", &ctx), 18_207.331, 1e-2);
+        assert_approx(
+            value("=NPV(0.1,-10000,3000,4200,6800)", &ctx),
+            1_188.443_412,
+            1e-4,
+        );
+        assert_approx(value("=IRR(A1:A3)", &ctx), 0.063_941_029_8, 1e-6);
+        assert_approx(
+            value("=NPER(0.05/12,-1000,100000)", &ctx),
+            129.628_471_66,
+            1e-6,
+        );
+        assert_approx(value("=RATE(48,-200,8000)", &ctx), 0.007_701_472, 1e-6);
+        assert_eq!(
+            value("=SLN(30000,7500,10)", &ctx),
+            CalcValue::Number(2250.0)
+        );
+        assert_approx(value("=DB(1000000,100000,6,1,7)", &ctx), 186_083.33, 1e-2);
+    }
+}

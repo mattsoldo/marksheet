@@ -2742,7 +2742,7 @@ mod tests {
 
         if let SheetItem::Block(block) = &mut formula_workbook.sheets[0].items[0] {
             block.cells[0][0].value =
-                Value::Formula(FormulaSource::new("=XLOOKUP(A1,A1:A2,B1:B2)").unwrap());
+                Value::Formula(FormulaSource::new("=OFFSET(A1,1,1)").unwrap());
         }
         assert_eq!(
             export_xlsx(&formula_workbook, ConversionLimits::default())

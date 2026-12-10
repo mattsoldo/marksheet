@@ -13021,7 +13021,7 @@ mod tests {
             None,
             "0",
             false,
-            "XLOOKUP(A1,B1:B2,C1:C2)",
+            "OFFSET(A1,B1:B2,C1:C2)",
             true,
             None,
             "",
@@ -13300,7 +13300,7 @@ mod tests {
         let mut report =
             ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
         let worksheet = parse_worksheet(
-            br#"<worksheet><sheetData><row r="1"><c r="A1" t="e"><f>XLOOKUP(1,1,1)</f><v>#SPILL!</v></c><c r="B1" t="e"><f>SUM(1,2)</f><v>#SPILL!</v></c></row></sheetData></worksheet>"#,
+            br#"<worksheet><sheetData><row r="1"><c r="A1" t="e"><f>OFFSET(1,1,1)</f><v>#SPILL!</v></c><c r="B1" t="e"><f>SUM(1,2)</f><v>#SPILL!</v></c></row></sheetData></worksheet>"#,
             "xl/worksheets/sheet1.xml",
             &context,
             &mut report,
@@ -13364,7 +13364,7 @@ mod tests {
         let mut report =
             ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
         let worksheet = parse_worksheet(
-            br#"<worksheet><sheetData><row r="1"><c r="A1" t="str"><f>XLOOKUP(1,1,1)</f><v>cached text</v></c><c r="B1" t="b"><f>XLOOKUP(1,1,1)</f><v>1</v></c><c r="C1" t="e"><f>XLOOKUP(1,1,1)</f><v>#N/A</v></c><c r="D1" s="1"><f>XLOOKUP(1,1,1)</f><v>2</v></c><c r="E1"><f>XLOOKUP(1,1,1)</f><v></v></c><c r="F1"><f t="normal">SUM(</f><v>73</v></c><c r="G1"><f>XLOOKUP(1,1,1)</f></c><c r="H1"><f>IF(TRUE,1)</f></c></row></sheetData></worksheet>"#,
+            br#"<worksheet><sheetData><row r="1"><c r="A1" t="str"><f>OFFSET(1,1,1)</f><v>cached text</v></c><c r="B1" t="b"><f>OFFSET(1,1,1)</f><v>1</v></c><c r="C1" t="e"><f>OFFSET(1,1,1)</f><v>#N/A</v></c><c r="D1" s="1"><f>OFFSET(1,1,1)</f><v>2</v></c><c r="E1"><f>OFFSET(1,1,1)</f><v></v></c><c r="F1"><f t="normal">SUM(</f><v>73</v></c><c r="G1"><f>OFFSET(1,1,1)</f></c><c r="H1"><f>IF(TRUE,1)</f></c></row></sheetData></worksheet>"#,
             "xl/worksheets/sheet1.xml",
             &context,
             &mut report,
@@ -13796,7 +13796,7 @@ mod tests {
     #[test]
     fn formula_records_without_direct_caches_never_materialize_scalar_snapshots() {
         let (worksheet, report) = parse_shared_formula_worksheet(
-            br#"<worksheet><sheetData><row r="1"><c r="A1"><f>XLOOKUP(1,1,1)</f></c><c r="B1" t="str"><f>XLOOKUP(1,1,1)</f></c><c r="C1" t="b"><f>XLOOKUP(1,1,1)</f></c><c r="D1" t="e"><f>XLOOKUP(1,1,1)</f></c><c r="E1"><f/></c><c r="F1" t="str"><f/></c><c r="G1" t="b"><f/></c><c r="H1" t="e"><f/></c><c r="I1"><f/><v/></c><c r="J1" t="str"><f/><v/></c></row></sheetData></worksheet>"#,
+            br#"<worksheet><sheetData><row r="1"><c r="A1"><f>OFFSET(1,1,1)</f></c><c r="B1" t="str"><f>OFFSET(1,1,1)</f></c><c r="C1" t="b"><f>OFFSET(1,1,1)</f></c><c r="D1" t="e"><f>OFFSET(1,1,1)</f></c><c r="E1"><f/></c><c r="F1" t="str"><f/></c><c r="G1" t="b"><f/></c><c r="H1" t="e"><f/></c><c r="I1"><f/><v/></c><c r="J1" t="str"><f/><v/></c></row></sheetData></worksheet>"#,
             ConversionLimits::default(),
         );
 
@@ -13851,7 +13851,7 @@ mod tests {
     #[test]
     fn absent_formula_caches_reexport_as_normal_name_errors() {
         let exported = export_xlsx(&basic_workbook(), ConversionLimits::default()).unwrap();
-        let worksheet = r#"<worksheet><sheetData><row r="1"><c r="A1"><f>XLOOKUP(1,1,1)</f></c><c r="B1" t="str"><f>XLOOKUP(1,1,1)</f></c><c r="C1" t="b"><f/></c><c r="D1" t="e"><f/></c></row></sheetData></worksheet>"#;
+        let worksheet = r#"<worksheet><sheetData><row r="1"><c r="A1"><f>OFFSET(1,1,1)</f></c><c r="B1" t="str"><f>OFFSET(1,1,1)</f></c><c r="C1" t="b"><f/></c><c r="D1" t="e"><f/></c></row></sheetData></worksheet>"#;
         let bytes = rewrite_package(
             &exported.value,
             &[("xl/worksheets/sheet1.xml", worksheet)],
@@ -13915,7 +13915,7 @@ mod tests {
         let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml");
         let changed = worksheet.replace(
             "<c r=\"A1\"><f>1</f></c>",
-            "<c r=\"A1\"><f>XLOOKUP(1,1,1)</f><v>41</v></c>",
+            "<c r=\"A1\"><f>OFFSET(1,1,1)</f><v>41</v></c>",
         );
         assert_ne!(changed, worksheet);
         let bytes = rewrite_package(
@@ -14002,7 +14002,7 @@ mod tests {
         let mut report =
             ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
         let error = parse_worksheet(
-            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f>XLOOKUP(1,1,1)</f><unknown><v>41</v></unknown></c></row></sheetData></worksheet>",
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f>OFFSET(1,1,1)</f><unknown><v>41</v></unknown></c></row></sheetData></worksheet>",
             "xl/worksheets/sheet1.xml",
             &context,
             &mut report,
@@ -14315,7 +14315,7 @@ mod tests {
         let mut report =
             ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
         let worksheet = parse_worksheet(
-            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"$A$1:$A$3\">SUM(1,2)</f><v>3</v></c><c r=\"B1\"><f t=\"array\" ref=\"B1:B2\">XLOOKUP(1,1,1)</f><v>41</v></c></row><row r=\"2\"><c r=\"A2\"><v>4</v></c><c r=\"B2\"><v>42</v></c></row><row r=\"3\"><c r=\"A3\"><v>5</v></c></row></sheetData></worksheet>",
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"$A$1:$A$3\">SUM(1,2)</f><v>3</v></c><c r=\"B1\"><f t=\"array\" ref=\"B1:B2\">OFFSET(1,1,1)</f><v>41</v></c></row><row r=\"2\"><c r=\"A2\"><v>4</v></c><c r=\"B2\"><v>42</v></c></row><row r=\"3\"><c r=\"A3\"><v>5</v></c></row></sheetData></worksheet>",
             "xl/worksheets/sheet1.xml",
             &context,
             &mut report,
@@ -14374,7 +14374,7 @@ mod tests {
         let mut report =
             ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
         let worksheet = parse_worksheet(
-            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1\">SUM(1,2)</f><v>3</v></c><c r=\"B1\"><f t=\"array\" ref=\"B1\">XLOOKUP(1,1,1)</f><v>41</v></c><c r=\"C1\"><f t=\"array\" ref=\"C1\">XLOOKUP(1,1,1)</f><v></v></c><c r=\"D1\"><f t=\"array\" ref=\"D1\">XLOOKUP(1,1,1)</f></c></row></sheetData></worksheet>",
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1\">SUM(1,2)</f><v>3</v></c><c r=\"B1\"><f t=\"array\" ref=\"B1\">OFFSET(1,1,1)</f><v>41</v></c><c r=\"C1\"><f t=\"array\" ref=\"C1\">OFFSET(1,1,1)</f><v></v></c><c r=\"D1\"><f t=\"array\" ref=\"D1\">OFFSET(1,1,1)</f></c></row></sheetData></worksheet>",
             "xl/worksheets/sheet1.xml",
             &context,
             &mut report,
@@ -14629,7 +14629,7 @@ mod tests {
         let mut report =
             ConversionReport::new(FormatDescriptor::xlsx(), FormatDescriptor::marksheet_ir());
         let worksheet = parse_worksheet(
-            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f t=\"dataTable\" ref=\"B1:C2\" dt2D=\"1\" r1=\"A1\" r2=\"A1\" ca=\"1\"/><v>41</v></c><c r=\"C1\"><v>42</v></c><c r=\"D1\"><f t=\"dataTable\" ref=\"D1:E1\" dtr=\"1\" r1=\"A1\" del1=\"0\"/><v></v></c><c r=\"F1\"><f t=\"dataTable\" ref=\"F1:F2\" dtr=\"0\" r1=\"A1\">SUM(A1:A1)</f><v>9</v></c><c r=\"G1\"><f t=\"dataTable\" ref=\"G1:G2\" dtr=\"0\" r1=\"A1\">XLOOKUP(A1,A1,A1)</f><v>10</v></c><c r=\"H1\" s=\"1\"><f t=\"dataTable\" ref=\"H1:H2\" dtr=\"0\" r1=\"A1\"/><v>60</v></c></row><row r=\"2\"><c r=\"B2\"><v>43</v></c><c r=\"C2\"><v>44</v></c><c r=\"F2\"><v>11</v></c><c r=\"G2\"><v>12</v></c></row></sheetData></worksheet>",
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f t=\"dataTable\" ref=\"B1:C2\" dt2D=\"1\" r1=\"A1\" r2=\"A1\" ca=\"1\"/><v>41</v></c><c r=\"C1\"><v>42</v></c><c r=\"D1\"><f t=\"dataTable\" ref=\"D1:E1\" dtr=\"1\" r1=\"A1\" del1=\"0\"/><v></v></c><c r=\"F1\"><f t=\"dataTable\" ref=\"F1:F2\" dtr=\"0\" r1=\"A1\">SUM(A1:A1)</f><v>9</v></c><c r=\"G1\"><f t=\"dataTable\" ref=\"G1:G2\" dtr=\"0\" r1=\"A1\">OFFSET(A1,A1,A1)</f><v>10</v></c><c r=\"H1\" s=\"1\"><f t=\"dataTable\" ref=\"H1:H2\" dtr=\"0\" r1=\"A1\"/><v>60</v></c></row><row r=\"2\"><c r=\"B2\"><v>43</v></c><c r=\"C2\"><v>44</v></c><c r=\"F2\"><v>11</v></c><c r=\"G2\"><v>12</v></c></row></sheetData></worksheet>",
             "xl/worksheets/sheet1.xml",
             &context,
             &mut report,
@@ -14897,7 +14897,7 @@ mod tests {
     #[test]
     fn unsupported_shared_masters_recover_direct_caches_without_becoming_group_sources() {
         let (worksheet, report) = parse_shared_formula_worksheet(
-            b"<worksheet><sheetData><row r=\"2\"><c r=\"B2\"><f t=\"shared\" si=\"7\" ref=\"B2:B3\">XLOOKUP(A1,A1,A1)</f><v>3</v></c><c r=\"C2\"><f t=\"shared\" si=\"8\" ref=\"C2:C3\">XLOOKUP(A1,A1,A1)</f><v></v></c><c r=\"D2\"><f t=\"shared\" si=\"9\" ref=\"D2:D3\">XLOOKUP(A1,A1,A1)</f></c><c r=\"E2\"><f t=\"shared\">XLOOKUP(A1,A1,A1)</f><v>12</v></c></row><row r=\"3\"><c r=\"B3\"><f t=\"shared\" si=\"7\"/><v>9</v></c><c r=\"C3\"><f t=\"shared\" si=\"8\"/><v>10</v></c><c r=\"D3\"><f t=\"shared\" si=\"9\"/><v>11</v></c></row></sheetData></worksheet>",
+            b"<worksheet><sheetData><row r=\"2\"><c r=\"B2\"><f t=\"shared\" si=\"7\" ref=\"B2:B3\">OFFSET(A1,A1,A1)</f><v>3</v></c><c r=\"C2\"><f t=\"shared\" si=\"8\" ref=\"C2:C3\">OFFSET(A1,A1,A1)</f><v></v></c><c r=\"D2\"><f t=\"shared\" si=\"9\" ref=\"D2:D3\">OFFSET(A1,A1,A1)</f></c><c r=\"E2\"><f t=\"shared\">OFFSET(A1,A1,A1)</f><v>12</v></c></row><row r=\"3\"><c r=\"B3\"><f t=\"shared\" si=\"7\"/><v>9</v></c><c r=\"C3\"><f t=\"shared\" si=\"8\"/><v>10</v></c><c r=\"D3\"><f t=\"shared\" si=\"9\"/><v>11</v></c></row></sheetData></worksheet>",
             ConversionLimits::default(),
         );
 
@@ -15149,11 +15149,11 @@ mod tests {
         let table_xml = package_text(&exported.value, "xl/tables/table1.xml");
         let changed_table = table_xml.replace(
             "[@Amount]*2",
-            "XLOOKUP([@Amount],sales[Amount],sales[Total])",
+            "OFFSET([@Amount],sales[Amount],sales[Total])",
         );
         let worksheet = package_text(&exported.value, "xl/worksheets/sheet1.xml");
         let changed_worksheet =
-            worksheet.replace("<f>[@Amount]*2</f>", "<f>XLOOKUP(1,1,1)</f><v>4</v>");
+            worksheet.replace("<f>[@Amount]*2</f>", "<f>OFFSET(1,1,1)</f><v>4</v>");
         assert_ne!(changed_table, table_xml);
         assert_ne!(changed_worksheet, worksheet);
         let bytes = rewrite_package(
@@ -15254,7 +15254,7 @@ mod tests {
         assert!(worksheet.contains("<c r=\"B5\" s=\"1\"><f>[@Amount]*2</f>"));
         assert!(package_text(&exported.value, "xl/styles.xml").contains("<xf numFmtId=\"14\""));
         let changed_worksheet = worksheet
-            .replacen("<f>[@Amount]*2</f>", "<f>XLOOKUP(1,1,1)</f><v>4</v>", 1)
+            .replacen("<f>[@Amount]*2</f>", "<f>OFFSET(1,1,1)</f><v>4</v>", 1)
             .replacen(
                 "<f>[@Amount]*2</f>",
                 "<f t=\"array\" ref=\"B3:B4\">[@Amount]*2</f><v>6</v>",
@@ -20099,7 +20099,7 @@ mod tests {
                 None,
                 "1.9999999999999998",
                 true,
-                "XLOOKUP(1,A1:A1,A1:A1)",
+                "OFFSET(1,A1:A1,A1:A1)",
                 true,
                 None,
                 "",
@@ -20437,7 +20437,7 @@ mod tests {
                 None,
                 "60",
                 true,
-                "XLOOKUP(1,A1:A1,A1:A1)",
+                "OFFSET(1,A1:A1,A1:A1)",
                 true,
                 None,
                 "",

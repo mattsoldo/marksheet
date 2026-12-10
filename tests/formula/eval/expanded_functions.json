@@ -1,0 +1,33 @@
+{
+  "schema": "marksheet.formula-conformance@1",
+  "profile": "portable-a1@1",
+  "cases": [
+    { "id": "eval.function.countblank.basic", "cells": { "A1": { "kind": "blank" }, "A2": { "kind": "text", "value": "" }, "A3": { "kind": "number", "value": 5 } }, "formula": "=COUNTBLANK(A1:A3)", "expect": { "value": { "kind": "number", "value": 1 } } },
+    { "id": "eval.function.product.basic", "formula": "=PRODUCT(2,3,4)", "expect": { "value": { "kind": "number", "value": 24 } } },
+    { "id": "eval.function.sumproduct.basic", "cells": { "A1": { "kind": "number", "value": 2 }, "A2": { "kind": "number", "value": 3 }, "B1": { "kind": "number", "value": 4 }, "B2": { "kind": "number", "value": 5 } }, "formula": "=SUMPRODUCT(A1:A2,B1:B2)", "expect": { "value": { "kind": "number", "value": 23 } } },
+    { "id": "eval.function.countif.wildcard", "cells": { "A1": { "kind": "text", "value": "apple" }, "A2": { "kind": "text", "value": "Apricot" }, "A3": { "kind": "text", "value": "banana" } }, "formula": "=COUNTIF(A1:A3,\"ap*\")", "expect": { "value": { "kind": "number", "value": 2 } } },
+    { "id": "eval.function.sumifs.multi", "cells": { "A1": { "kind": "text", "value": "us" }, "A2": { "kind": "text", "value": "us" }, "A3": { "kind": "text", "value": "eu" }, "B1": { "kind": "number", "value": 10 }, "B2": { "kind": "number", "value": 25 }, "B3": { "kind": "number", "value": 40 }, "C1": { "kind": "number", "value": 1 }, "C2": { "kind": "number", "value": 2 }, "C3": { "kind": "number", "value": 3 } }, "formula": "=SUMIFS(C1:C3,A1:A3,\"US\",B1:B3,\">15\")", "expect": { "value": { "kind": "number", "value": 2 } } },
+    { "id": "eval.function.median.even", "formula": "=MEDIAN(10,20,30,40)", "expect": { "value": { "kind": "number", "value": 25 } } },
+    { "id": "eval.function.stdev.sample", "formula": "=STDEV.S(2,4,4,4,5,5,7,9)", "expect": { "value": { "kind": "number", "value": 2.138089935299395 } } },
+    { "id": "eval.function.stdev.population", "formula": "=STDEV.P(2,4,4,4,5,5,7,9)", "expect": { "value": { "kind": "number", "value": 2 } } },
+    { "id": "eval.function.ifna.catches-only-na", "formula": "=IFNA(NA(),99)", "expect": { "value": { "kind": "number", "value": 99 } } },
+    { "id": "eval.function.ifna.passes-div0", "formula": "=IFNA(1/0,99)", "expect": { "value": { "kind": "error", "value": "#DIV/0!" } } },
+    { "id": "eval.function.ifs.lazy", "formula": "=IFS(FALSE,1/0,TRUE,7,1/0,9)", "expect": { "value": { "kind": "number", "value": 7 } } },
+    { "id": "eval.function.switch.default", "formula": "=SWITCH(3,1,\"a\",2,\"b\",\"other\")", "expect": { "value": { "kind": "text", "value": "other" } } },
+    { "id": "eval.function.xor.parity", "formula": "=XOR(TRUE,FALSE,TRUE)", "expect": { "value": { "kind": "boolean", "value": false } } },
+    { "id": "eval.function.math.power-and-sqrt", "formula": "=SQRT(POWER(3,2)+POWER(4,2))", "expect": { "value": { "kind": "number", "value": 5 } } },
+    { "id": "eval.function.math.ceiling-math", "formula": "=CEILING.MATH(-5.5,2,1)", "expect": { "value": { "kind": "number", "value": -6 } } },
+    { "id": "eval.function.math.combin", "formula": "=COMBIN(6,2)", "expect": { "value": { "kind": "number", "value": 15 } } },
+    { "id": "eval.function.text.textjoin", "cells": { "A1": { "kind": "text", "value": "a" }, "A2": { "kind": "blank" }, "A3": { "kind": "text", "value": "b" } }, "formula": "=TEXTJOIN(\"-\",TRUE,A1:A3)", "expect": { "value": { "kind": "text", "value": "a-b" } } },
+    { "id": "eval.function.text.substitute", "formula": "=SUBSTITUTE(\"a-b-a\",\"a\",\"z\",2)", "expect": { "value": { "kind": "text", "value": "a-b-z" } } },
+    { "id": "eval.function.text.search-wildcard", "formula": "=SEARCH(\"b?d\",\"ABCDE\")", "expect": { "value": { "kind": "number", "value": 2 } } },
+    { "id": "eval.function.lookup.xlookup-lazy-fallback", "cells": { "A1": { "kind": "text", "value": "x" }, "B1": { "kind": "number", "value": 10 } }, "formula": "=XLOOKUP(\"x\",A1:A1,B1:B1,1/0)", "expect": { "value": { "kind": "number", "value": 10 } } },
+    { "id": "eval.function.lookup.vlookup-exact", "cells": { "A1": { "kind": "text", "value": "k1" }, "B1": { "kind": "number", "value": 11 }, "A2": { "kind": "text", "value": "k2" }, "B2": { "kind": "number", "value": 22 } }, "formula": "=VLOOKUP(\"k2\",A1:B2,2,FALSE)", "expect": { "value": { "kind": "number", "value": 22 } } },
+    { "id": "eval.function.lookup.choose-lazy", "formula": "=CHOOSE(1,42,1/0)", "expect": { "value": { "kind": "number", "value": 42 } } },
+    { "id": "eval.function.date.days", "formula": "=DAYS(DATE(2026,1,15),DATE(2026,1,1))", "expect": { "value": { "kind": "number", "value": 14 } } },
+    { "id": "eval.function.date.eomonth-leap", "formula": "=EOMONTH(DATE(2024,1,15),1)", "expect": { "value": { "kind": "date", "value": "2024-02-29" } } },
+    { "id": "eval.function.date.workday-weekend-start", "formula": "=WORKDAY(DATE(2026,1,3),5)", "expect": { "value": { "kind": "date", "value": "2026-01-09" } } },
+    { "id": "eval.function.financial.sln", "formula": "=SLN(30000,7500,10)", "expect": { "value": { "kind": "number", "value": 2250 } } },
+    { "id": "eval.function.inspection.isna-and-type", "formula": "=IF(ISNA(NA()),TYPE(\"ok\"),0)", "expect": { "value": { "kind": "number", "value": 2 } } }
+  ]
+}

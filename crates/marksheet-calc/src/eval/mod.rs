@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use marksheet_model::{ByteSpan, CellError, canonical_number};
-use time::{Date, Month, format_description::well_known::Rfc3339};
+use time::format_description::well_known::Rfc3339;
 
 use crate::formula::{
     BinaryOperator, Expr, ExprKind, Formula, FunctionCall, Literal, Reference, UnaryOperator,
@@ -338,21 +338,45 @@ impl<C: EvaluationContext + ?Sized> Evaluator<'_, C> {
 
     fn call(&mut self, call: &FunctionCall) -> Result<RuntimeValue, EvaluationError> {
         match call.name.as_str() {
-            "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" => self.aggregate(call),
+            "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" | "COUNTBLANK" | "PRODUCT"
+            | "SUMPRODUCT" => self.aggregate(call),
+            "COUNTIF" | "SUMIF" | "AVERAGEIF" | "COUNTIFS" | "SUMIFS" | "AVERAGEIFS" => {
+                self.conditional_aggregate(call)
+            }
+            "MEDIAN" | "LARGE" | "SMALL" | "RANK" | "RANK.EQ" | "RANK.AVG" | "VAR" | "VAR.S"
+            | "VARP" | "VAR.P" | "STDEV" | "STDEV.S" | "STDEVP" | "STDEV.P" | "PERCENTILE"
+            | "PERCENTILE.INC" | "PERCENTILE.EXC" | "QUARTILE" | "QUARTILE.INC"
+            | "QUARTILE.EXC" => self.stats_function(call),
             "IF" => self.function_if(call),
             "IFERROR" => self.function_iferror(call),
+            "IFNA" => self.function_ifna(call),
+            "IFS" => self.function_ifs(call),
+            "SWITCH" => self.function_switch(call),
             "AND" => self.function_and_or(call, false),
             "OR" => self.function_and_or(call, true),
+            "XOR" => self.function_xor(call),
             "NOT" => self.function_not(call),
-            "ABS" | "INT" | "MOD" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" => {
-                self.numeric_function(call)
-            }
-            "CONCAT" | "LEFT" | "RIGHT" | "MID" | "LEN" | "LOWER" | "UPPER" | "TRIM" => {
+            "ABS" | "INT" | "MOD" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "SQRT" | "SQRTPI"
+            | "POWER" | "SIGN" | "TRUNC" | "CEILING" | "CEILING.MATH" | "FLOOR" | "FLOOR.MATH"
+            | "MROUND" | "EVEN" | "ODD" | "QUOTIENT" | "PI" | "EXP" | "LN" | "LOG10" | "LOG"
+            | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "ATAN2" | "DEGREES"
+            | "RADIANS" | "FACT" | "GCD" | "LCM" | "COMBIN" | "PERMUT" => self.math_function(call),
+            "CONCAT" | "CONCATENATE" | "TEXTJOIN" | "LEFT" | "RIGHT" | "MID" | "LEN" | "LOWER"
+            | "UPPER" | "PROPER" | "TRIM" | "CLEAN" | "SUBSTITUTE" | "REPLACE" | "FIND"
+            | "SEARCH" | "EXACT" | "REPT" | "VALUE" | "NUMBERVALUE" | "T" | "CHAR" | "CODE" => {
                 self.text_function(call)
             }
-            "INDEX" | "MATCH" => self.lookup_function(call),
-            "DATE" | "YEAR" | "MONTH" | "DAY" => self.date_function(call),
-            "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" => self.inspection_function(call),
+            "INDEX" | "MATCH" | "VLOOKUP" | "HLOOKUP" | "XLOOKUP" | "LOOKUP" | "CHOOSE"
+            | "ROWS" | "COLUMNS" => self.lookup_function(call),
+            "DATE" | "YEAR" | "MONTH" | "DAY" | "DAYS" | "DATEDIF" | "EDATE" | "EOMONTH"
+            | "WEEKDAY" | "WEEKNUM" | "ISOWEEKNUM" | "NETWORKDAYS" | "WORKDAY" | "DATEVALUE" => {
+                self.date_function(call)
+            }
+            "PMT" | "PV" | "FV" | "NPV" | "IRR" | "NPER" | "RATE" | "SLN" | "DB" => {
+                self.financial_function(call)
+            }
+            "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" | "ISNA" | "ISERR" | "ISLOGICAL"
+            | "ISNONTEXT" | "TYPE" | "N" | "NA" => self.inspection_function(call),
             _ => Ok(RuntimeValue::Scalar(CalcValue::Error(CellError::Name))),
         }
     }
@@ -583,9 +607,16 @@ fn exact_mode(value: &CalcValue) -> Result<(), CellError> {
     }
 }
 
-// Function implementations are kept in their own module so every function
-// shares the same work accounting and left-to-right traversal helpers.
+// Function implementations are split by domain so every function shares the
+// same work accounting and left-to-right traversal helpers.
+mod criteria;
+mod date;
+mod financial;
 mod functions;
+mod lookup;
+mod math;
+mod stats;
+mod text;
 
 #[cfg(test)]
 mod tests;

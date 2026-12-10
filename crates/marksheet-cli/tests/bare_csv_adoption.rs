@@ -271,7 +271,7 @@ fn bare_csv_promotion_preserves_payload_bytes() {
 fn bare_csv_promotion_preserves_unknown_functions_without_importing_them() {
     let temporary = TempDirectory::new("bare-csv-unknown-function-promotion");
     let source = temporary.path().join("source.data");
-    let payload = b"\"=XLOOKUP(A1,A1:A2,B1:B2)\"\n";
+    let payload = b"\"=OFFSET(A1,A1:A2,B1:B2)\"\n";
     fs::write(&source, payload).expect("write bare CSV formula");
     let output = temporary.path().join("promoted.ms");
 
@@ -295,7 +295,7 @@ fn bare_csv_promotion_preserves_unknown_functions_without_importing_them() {
     );
     assert_eq!(
         fs::read(output).expect("read promoted Marksheet"),
-        b"#!marksheet 0.1\n@sheet sheet1 \"Sheet 1\"\n@block A1 csv\n\"=XLOOKUP(A1,A1:A2,B1:B2)\"\n@end\n"
+        b"#!marksheet 0.1\n@sheet sheet1 \"Sheet 1\"\n@block A1 csv\n\"=OFFSET(A1,A1:A2,B1:B2)\"\n@end\n"
     );
 }
 

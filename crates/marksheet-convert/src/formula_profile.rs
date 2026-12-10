@@ -52,6 +52,8 @@ enum Arity {
     Exact(usize),
     OneOf(&'static [usize]),
     AtLeast(usize),
+    EvenAtLeast(usize),
+    OddAtLeast(usize),
 }
 
 impl Arity {
@@ -60,20 +62,33 @@ impl Arity {
             Self::Exact(expected) => actual == expected,
             Self::OneOf(expected) => expected.contains(&actual),
             Self::AtLeast(minimum) => actual >= minimum,
+            Self::EvenAtLeast(minimum) => actual >= minimum && actual % 2 == 0,
+            Self::OddAtLeast(minimum) => actual >= minimum && actual % 2 == 1,
         }
     }
 
     const fn description(self) -> &'static str {
         match self {
+            Self::Exact(0) => "0 arguments",
             Self::Exact(1) => "exactly 1 argument",
             Self::Exact(2) => "exactly 2 arguments",
             Self::Exact(3) => "exactly 3 arguments",
+            Self::Exact(4) => "exactly 4 arguments",
             Self::Exact(_) => "the evaluator-defined exact argument count",
             Self::OneOf(&[1, 2]) => "1 or 2 arguments",
+            Self::OneOf(&[1, 2, 3]) => "1 to 3 arguments",
             Self::OneOf(&[2, 3]) => "2 or 3 arguments",
+            Self::OneOf(&[3, 4]) => "3 or 4 arguments",
+            Self::OneOf(&[4, 5]) => "4 or 5 arguments",
+            Self::OneOf(&[3, 4, 5]) => "3 to 5 arguments",
+            Self::OneOf(&[3, 4, 5, 6]) => "3 to 6 arguments",
             Self::OneOf(_) => "an evaluator-defined argument count",
             Self::AtLeast(1) => "at least 1 argument",
+            Self::AtLeast(2) => "at least 2 arguments",
+            Self::AtLeast(3) => "at least 3 arguments",
             Self::AtLeast(_) => "the evaluator-defined minimum argument count",
+            Self::EvenAtLeast(_) => "an even number of arguments (at least 2)",
+            Self::OddAtLeast(_) => "a target range plus one or more range/criteria pairs",
         }
     }
 }
@@ -110,15 +125,38 @@ pub(crate) fn validate_formula_expression(expression: &Expr) -> Result<(), Formu
 
 fn function_arity(name: &str) -> Option<Arity> {
     Some(match name {
-        "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" | "AND" | "OR" | "CONCAT" => {
+        "PI" | "NA" => Arity::Exact(0),
+        "COUNTBLANK" | "NOT" | "ABS" | "INT" | "SQRT" | "SQRTPI" | "SIGN" | "EVEN" | "ODD"
+        | "EXP" | "LN" | "LOG10" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "DEGREES"
+        | "RADIANS" | "FACT" | "LEN" | "LOWER" | "UPPER" | "PROPER" | "TRIM" | "CLEAN"
+        | "VALUE" | "T" | "CHAR" | "CODE" | "ROWS" | "COLUMNS" | "YEAR" | "MONTH" | "DAY"
+        | "ISOWEEKNUM" | "DATEVALUE" | "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" | "ISNA"
+        | "ISERR" | "ISLOGICAL" | "ISNONTEXT" | "TYPE" | "N" => Arity::Exact(1),
+        "COUNTIF" | "LARGE" | "SMALL" | "PERCENTILE" | "PERCENTILE.INC" | "PERCENTILE.EXC"
+        | "QUARTILE" | "QUARTILE.INC" | "QUARTILE.EXC" | "IFERROR" | "IFNA" | "MOD" | "POWER"
+        | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "CEILING" | "FLOOR" | "MROUND" | "QUOTIENT"
+        | "ATAN2" | "COMBIN" | "PERMUT" | "EXACT" | "REPT" | "DAYS" | "EDATE" | "EOMONTH" => {
+            Arity::Exact(2)
+        }
+        "IF" | "MID" | "DATE" | "DATEDIF" | "SLN" => Arity::Exact(3),
+        "REPLACE" => Arity::Exact(4),
+        "TRUNC" | "LOG" | "LEFT" | "RIGHT" | "WEEKDAY" | "WEEKNUM" | "IRR" => Arity::OneOf(&[1, 2]),
+        "CEILING.MATH" | "FLOOR.MATH" | "NUMBERVALUE" => Arity::OneOf(&[1, 2, 3]),
+        "SUMIF" | "AVERAGEIF" | "RANK" | "RANK.EQ" | "RANK.AVG" | "FIND" | "SEARCH" | "INDEX"
+        | "MATCH" | "LOOKUP" | "NETWORKDAYS" | "WORKDAY" => Arity::OneOf(&[2, 3]),
+        "SUBSTITUTE" | "VLOOKUP" | "HLOOKUP" => Arity::OneOf(&[3, 4]),
+        "DB" => Arity::OneOf(&[4, 5]),
+        "PMT" | "PV" | "FV" | "NPER" => Arity::OneOf(&[3, 4, 5]),
+        "XLOOKUP" | "RATE" => Arity::OneOf(&[3, 4, 5, 6]),
+        "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" | "PRODUCT" | "SUMPRODUCT"
+        | "MEDIAN" | "VAR" | "VAR.S" | "VARP" | "VAR.P" | "STDEV" | "STDEV.S" | "STDEVP"
+        | "STDEV.P" | "AND" | "OR" | "XOR" | "GCD" | "LCM" | "CONCAT" | "CONCATENATE" => {
             Arity::AtLeast(1)
         }
-        "IF" | "MID" | "DATE" => Arity::Exact(3),
-        "IFERROR" | "MOD" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" => Arity::Exact(2),
-        "NOT" | "ABS" | "INT" | "LEN" | "LOWER" | "UPPER" | "TRIM" | "YEAR" | "MONTH" | "DAY"
-        | "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" => Arity::Exact(1),
-        "LEFT" | "RIGHT" => Arity::OneOf(&[1, 2]),
-        "INDEX" | "MATCH" => Arity::OneOf(&[2, 3]),
+        "CHOOSE" | "NPV" => Arity::AtLeast(2),
+        "SWITCH" | "TEXTJOIN" => Arity::AtLeast(3),
+        "COUNTIFS" | "IFS" => Arity::EvenAtLeast(2),
+        "SUMIFS" | "AVERAGEIFS" => Arity::OddAtLeast(3),
         _ => return None,
     })
 }
@@ -145,11 +183,25 @@ mod tests {
                 ..
             } if name == "IF"
         ));
+        assert!(matches!(
+            validate("=IFS(TRUE,1,FALSE)"),
+            Err(FormulaProfileError::InvalidArity { .. })
+        ));
+        assert!(matches!(
+            validate("=SUMIFS(A1:A2,B1:B2)"),
+            Err(FormulaProfileError::InvalidArity { .. })
+        ));
+        assert!(matches!(
+            validate("=PI(1)"),
+            Err(FormulaProfileError::InvalidArity { .. })
+        ));
     }
 
     #[test]
     fn accepts_optional_and_variable_arities() {
         for source in [
+            "=PI()",
+            "=NA()",
             "=LEFT(\"abc\")",
             "=LEFT(\"abc\",2)",
             "=INDEX(A1:A2,1)",
@@ -158,6 +210,12 @@ mod tests {
             "=SUM(1,2,3)",
             "=CONCAT(\"a\")",
             "=CONCAT(\"a\",\"b\")",
+            "=XLOOKUP(A1,A1:A2,B1:B2)",
+            "=XLOOKUP(A1,A1:A2,B1:B2,\"missing\",0,1)",
+            "=STDEV.S(A1:A5)",
+            "=SUMIFS(C1:C5,A1:A5,\">0\",B1:B5,\"us\")",
+            "=IFS(A1>10,\"high\",TRUE,\"low\")",
+            "=PMT(0.05/12,360,200000)",
         ] {
             validate(source).unwrap_or_else(|error| panic!("{source}: {error}"));
         }
@@ -170,7 +228,11 @@ mod tests {
             Err(FormulaProfileError::InvalidArity { .. })
         ));
         assert!(matches!(
-            validate("=IF(TRUE,XLOOKUP(A1,A1:A2,B1:B2),0)"),
+            validate("=IF(TRUE,OFFSET(A1,1,1),0)"),
+            Err(FormulaProfileError::UnsupportedFunction { .. })
+        ));
+        assert!(matches!(
+            validate("=TODAY()"),
             Err(FormulaProfileError::UnsupportedFunction { .. })
         ));
     }
