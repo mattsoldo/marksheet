@@ -201,7 +201,7 @@ without touching the original file or making any network calls. Pass
 | Path | Description |
 | --- | --- |
 | `SPEC.md`, `PRODUCT.md`, `IMPLEMENTATION.md` | Normative Draft 0.1 format, product, and engine specifications |
-| `crates/marksheet-core` | Workbook semantic model, A1 coordinates, styles, diagnostics (`#![forbid(unsafe_code)]`) |
+| `crates/marksheet-model` | Workbook semantic model, A1 coordinates, styles, diagnostics (`#![forbid(unsafe_code)]`) |
 | `crates/marksheet-syntax` | Lossless parser and canonical formatter for all 4 source forms |
 | `crates/marksheet-calc` | Deterministic 148-function `portable-a1@1` evaluator with step/cell/text budgets |
 | `crates/marksheet-edit` | Source-aware atomic transactions, inverse patches, undo/redo, rebase, semantic diff |
