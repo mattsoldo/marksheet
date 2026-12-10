@@ -1,0 +1,39 @@
+{
+  "name": "@marksheet/wasm",
+  "version": "0.1.0",
+  "description": "Worker-oriented WebAssembly bindings and TypeScript protocol for Marksheet plain-text spreadsheets",
+  "license": "MIT",
+  "type": "module",
+  "homepage": "https://marksheet.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mattsoldo/marksheet.git",
+    "directory": "bindings/wasm"
+  },
+  "exports": {
+    "./client": {
+      "types": "./web/client.d.ts",
+      "default": "./web/client.js"
+    },
+    "./protocol": {
+      "types": "./protocol.d.ts",
+      "default": "./web/protocol.js"
+    },
+    "./worker": "./web/worker.js",
+    "./file-save": {
+      "types": "./web/file-save.d.ts",
+      "default": "./web/file-save.js"
+    }
+  },
+  "files": [
+    "protocol.d.ts",
+    "marksheet_wasm.d.ts",
+    "README.md",
+    "web/client.js",
+    "web/client.d.ts",
+    "web/protocol.js",
+    "web/worker.js",
+    "web/file-save.js",
+    "web/file-save.d.ts"
+  ]
+}

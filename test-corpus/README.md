@@ -135,7 +135,7 @@ test-corpus/
     ├── download.sh            fetches everything
     ├── build_manifest.py      regenerates manifest.json
     ├── LICENSES/              license text for every source, incl. POI NOTICE
-    └── xlsx/                  downloaded files (gitignored), one subdir per producer
+    └── xlsx/                  vendored files, one subdir per producer
 ```
 
 ## The corpus
