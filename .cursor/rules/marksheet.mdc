@@ -1,0 +1,17 @@
+---
+description: Author, inspect, calculate, test, and minimally edit Marksheet (.ms) plain-text spreadsheets safely.
+globs:
+  - "**/*.ms"
+alwaysApply: false
+---
+
+# Marksheet (.ms) authoring rules
+
+- Marksheet selects one of four source forms from content (not file extension): extended (`#!marksheet 0.1`), aligned-grid (`│`), Markdown table (`|`), or bare RFC 4180 CSV. Preserve the existing source form during ordinary edits.
+- Extended workbooks support both `pipe` (`|`, preferred for readable hand-authored tables) and `csv` (`,`) block/table encodings (`@table costs A1 pipe` or `@block A1 csv`).
+- Always inspect unfamiliar workbooks with `marksheet inspect` (or `marksheet_inspect` via MCP) before editing.
+- Use `marksheet set` and `marksheet append-table-row` (or MCP equivalents) for source-preserving cell edits and row appends so comments, quoting, and unrelated lines stay untouched.
+- Never overwrite a fill-owned calculated column cell (`virtual_formula != null`); edit the `@fill` directive in source instead.
+- Validate and run assertions after every edit with `marksheet test <file>` (or `marksheet check --format json <file>`).
+- Core formulas follow `portable-a1@1` (148 pure deterministic Excel-compatible functions; zero volatile functions like `TODAY`, `NOW`, `RAND`, `OFFSET`, `INDIRECT`).
+- Never assume XLSX or CSV conversion is lossless without reading the `marksheet-conversion@1` report.

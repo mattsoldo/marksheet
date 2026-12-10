@@ -174,9 +174,16 @@ class ToolServer:
             self._expect_keys(arguments, {"path", "target_format"}, {"options"})
             path = self._path(arguments, "path")
             target_format = self._string(arguments, "target_format")
-            if target_format not in {"marksheet", "xlsx", "csv"}:
+            if target_format not in {
+                "marksheet",
+                "xlsx",
+                "csv",
+                "aligned-grid",
+                "markdown-table",
+            }:
                 raise ToolError(
-                    "invalid_arguments", "target_format must be marksheet, xlsx, or csv"
+                    "invalid_arguments",
+                    "target_format must be marksheet, xlsx, csv, aligned-grid, or markdown-table",
                 )
             options = arguments.get("options", {})
             if not isinstance(options, dict):

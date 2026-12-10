@@ -1,0 +1,6 @@
+interface:
+  display_name: "Marksheet"
+  short_description: "Plain-text Git-friendly spreadsheets (.ms) with 148 deterministic formulas, assertions@1 testing, and XLSX round-trip"
+  default_prompt: "Use $marksheet to inspect, edit, calculate, test, or convert this spreadsheet workbook safely."
+policy:
+  allow_implicit_invocation: true

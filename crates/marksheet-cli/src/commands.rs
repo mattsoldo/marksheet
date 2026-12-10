@@ -2200,6 +2200,7 @@ pub(crate) enum CliError {
     },
     Render(io::Error),
     Lsp(io::Error),
+    Mcp(io::Error),
     Write {
         path: PathBuf,
         source: io::Error,
@@ -2225,6 +2226,7 @@ impl fmt::Display for CliError {
             }
             Self::Render(source) => write!(formatter, "could not write diagnostics: {source}"),
             Self::Lsp(source) => write!(formatter, "language server failed: {source}"),
+            Self::Mcp(source) => write!(formatter, "MCP server failed: {source}"),
             Self::Write { path, source } => {
                 write!(formatter, "could not write {}: {source}", path.display())
             }

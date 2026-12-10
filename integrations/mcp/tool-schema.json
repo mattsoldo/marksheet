@@ -168,7 +168,9 @@
           "required": ["path", "target_format"],
           "properties": {
             "path": { "$ref": "#/$defs/path" },
-            "target_format": { "enum": ["marksheet", "xlsx", "csv"] },
+            "target_format": {
+              "enum": ["marksheet", "xlsx", "csv", "aligned-grid", "markdown-table"]
+            },
             "options": {
               "type": "object",
               "additionalProperties": false,

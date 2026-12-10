@@ -1,0 +1,19 @@
+{
+  "name": "marksheet",
+  "owner": {
+    "name": "Matthew Soldo",
+    "url": "https://marksheet.dev"
+  },
+  "metadata": {
+    "description": "Official Marksheet plugin marketplace for Claude Code."
+  },
+  "plugins": [
+    {
+      "name": "marksheet",
+      "source": "./",
+      "description": "Create, inspect, calculate, test, diff, convert, and minimally edit Marksheet (.ms) plain-text spreadsheets via native MCP tools, automatic validation hooks, and authoring skills.",
+      "version": "0.1.0",
+      "keywords": ["spreadsheet", "csv", "xlsx", "formulas", "marksheet"]
+    }
+  ]
+}

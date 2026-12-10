@@ -27,9 +27,9 @@ Rent      │ 1500 │ 1
 Utilities │  200 │ 1
 ```
 
-Every row has the same width. Use a whole-cell JSON string when leading or
-trailing space, tabs, controls, or a potentially structural `│` belong to the
-cell value.
+Run `marksheet align file.ms` to align columns cleanly. Use a whole-cell JSON
+string when leading or trailing space, tabs, controls, or a potentially
+structural `│` belong to the cell value.
 
 A Markdown table is also valid for copy and paste when its first two rows are
 a header and portable delimiter, it has at least two columns, and all body rows
@@ -50,13 +50,9 @@ Extended documents begin at byte zero with:
 #!marksheet 0.1
 ```
 
-The filename extension does not select the form. Because `#!marksheet` at byte
-zero is reserved, a bare CSV first field beginning with that text must be CSV
-quoted; a first field beginning U+FEFF must likewise be quoted so it cannot
-encode as a forbidden byte-order mark. Writers also protect data that would
-accidentally form an aligned or Markdown signature. Preserve the current source
-form during ordinary edits; promote a markerless document only when an
-explicitly requested feature requires it.
+The filename extension does not select the form. Promote a markerless file
+explicitly with `marksheet promote file.csv --encoding pipe` only when an
+explicitly requested feature requires extended syntax.
 
 ## Workbook declarations
 
@@ -74,37 +70,39 @@ identifier:
 @sheet inputs "Budget Inputs"
 ```
 
-## Sparse cells and tables
+## Sparse cells and tables (`pipe` or `csv`)
 
-Block and table bodies use strict RFC 4180 CSV and end with a physical `@end`
-line outside quoted data.
+Block and table bodies support `pipe` (`|`, default for readable hand-authored
+workbooks) and `csv` (`,`), both using RFC 4180 quoting and ending with a
+physical `@end` line outside quoted data:
 
 ```marksheet
-@block F1 csv
-Setting,Value
-Tax rate,0.2
+@block F1 pipe
+Setting|Value
+Tax rate|0.2
 @end
 
-@table costs A1 csv
-Item,Cost,Quantity,Subtotal
-Rent,1500,1,
-Utilities,200,1,
+@table costs A1 pipe
+Item|Cost|Quantity|Subtotal
+Rent|1500|1|
+Utilities|200|1|
 @end
 ```
 
 Absence differs from an authored blank field. Empty text is written as `'`.
 Text that looks typed uses a leading apostrophe, such as `'00123` or
-`'=SUM(A1:A2)`.
+`'=SUM(A1:A2)`. Numbers canonicalize in plain decimal notation for exponents
+`-6 <= e < 21` and scientific notation outside that range.
 
-## Formulas, fills, and references
+## Formulas, fills, and references (`portable-a1@1`)
 
 ```marksheet
 @fill costs[Subtotal] =[@Cost]*[@Quantity]
 
-@block A1 csv
-Metric,Value
-Total,=SUM(costs[Subtotal])
-After tax,=B2*(1-tax_rate)
+@block A1 pipe
+Metric|Value
+Total|=SUM(costs[Subtotal])
+After tax|=B2*(1-tax_rate)
 @end
 ```
 
@@ -112,8 +110,18 @@ After tax,=B2*(1-tax_rate)
 - Sheet references use the stable sheet ID: `inputs!G2`.
 - Structured references include `costs[Cost]`, `costs[#Headers]`, and current
   row `[@Cost]` inside table formulas.
-- Formula strings use the `portable-a1@1` profile; validate function names and
-  arities with `marksheet check` rather than assuming Excel compatibility.
+- `portable-a1@1` includes **148 pure deterministic Excel-compatible functions**:
+  - Aggregation & Conditional: `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `COUNTBLANK`, `PRODUCT`, `SUMPRODUCT`, `COUNTIF`, `SUMIF`, `AVERAGEIF`, `COUNTIFS`, `SUMIFS`, `AVERAGEIFS`
+  - Statistics: `MEDIAN`, `LARGE`, `SMALL`, `RANK`, `RANK.EQ`, `RANK.AVG`, `VAR`, `VAR.S`, `VARP`, `VAR.P`, `STDEV`, `STDEV.S`, `STDEVP`, `STDEV.P`, `PERCENTILE`, `PERCENTILE.INC`, `PERCENTILE.EXC`, `QUARTILE`, `QUARTILE.INC`, `QUARTILE.EXC`
+  - Logic: `IF`, `AND`, `OR`, `XOR`, `NOT`, `IFERROR`, `IFNA`, `IFS`, `SWITCH`
+  - Math & Trig: `ABS`, `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `TRUNC`, `INT`, `MOD`, `SQRT`, `SQRTPI`, `POWER`, `SIGN`, `CEILING`, `CEILING.MATH`, `FLOOR`, `FLOOR.MATH`, `MROUND`, `EVEN`, `ODD`, `QUOTIENT`, `PI`, `EXP`, `LN`, `LOG`, `LOG10`, `SIN`, `COS`, `TAN`, `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `DEGREES`, `RADIANS`, `FACT`, `GCD`, `LCM`, `COMBIN`, `PERMUT`
+  - Text: `CONCAT`, `CONCATENATE`, `TEXTJOIN`, `LEFT`, `RIGHT`, `MID`, `LEN`, `LOWER`, `UPPER`, `PROPER`, `TRIM`, `CLEAN`, `SUBSTITUTE`, `REPLACE`, `FIND`, `SEARCH`, `EXACT`, `REPT`, `VALUE`, `NUMBERVALUE`, `T`, `CHAR`, `CODE`
+  - Lookup: `INDEX`, `MATCH`, `VLOOKUP`, `HLOOKUP`, `XLOOKUP`, `LOOKUP`, `CHOOSE`, `ROWS`, `COLUMNS`
+  - Pure Dates: `DATE`, `YEAR`, `MONTH`, `DAY`, `DAYS`, `DATEDIF`, `EDATE`, `EOMONTH`, `WEEKDAY`, `WEEKNUM`, `ISOWEEKNUM`, `NETWORKDAYS`, `WORKDAY`, `DATEVALUE`
+  - Financial: `PMT`, `PV`, `FV`, `NPV`, `IRR`, `NPER`, `RATE`, `SLN`, `DB`
+  - Inspection: `ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`, `ISNA`, `ISERR`, `ISLOGICAL`, `ISNONTEXT`, `TYPE`, `N`, `NA`
+- Volatile, network, and dynamic-reference functions (`TODAY`, `NOW`, `RAND`,
+  `OFFSET`, `INDIRECT`, `WEBSERVICE`) are intentionally excluded.
 
 ## Presentation and geometry
 
@@ -128,15 +136,16 @@ After tax,=B2*(1-tax_rate)
 Later focused declarations win for the properties they set. Presentation does
 not author absent cells.
 
-## Extensions
+## Extensions & Assertions
 
 ```marksheet
 @use assertions@1
 @extension assertions@1 "checks"
-assert inputs!A1 >= 0
+assert B2 = 2060
+assert B4 >= 1600
 @end
 ```
 
-Optional unsupported extensions are preserved with warnings. Unsupported
-required extensions make calculation/rendering incomplete. Payload text is
-opaque to the core and cannot request code installation or network access.
+Run `marksheet test workbook.ms` to validate the workbook and execute every
+`assertions@1` block. Optional unsupported extensions are preserved with
+warnings; unsupported required extensions make calculation incomplete.

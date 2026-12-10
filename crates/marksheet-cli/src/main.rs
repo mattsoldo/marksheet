@@ -8,6 +8,7 @@
 mod automation;
 mod commands;
 mod lsp;
+mod mcp;
 mod render;
 mod ux;
 
@@ -30,6 +31,12 @@ struct Cli {
 enum Command {
     /// Run the Marksheet language server over standard input/output.
     Lsp,
+    /// Run the native Marksheet Model Context Protocol (MCP) server over stdio.
+    Mcp {
+        /// Workspace root directory that confines all file tool operations.
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+    },
     /// Validate Marksheet source and report all recoverable diagnostics.
     Check {
         /// Diagnostic output format.
@@ -260,6 +267,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Lsp => lsp::run().map_err(commands::CliError::Lsp),
+        Command::Mcp { workspace } => mcp::run(&workspace).map_err(commands::CliError::Mcp),
         Command::Check { format, path } => commands::check(&path, format),
         Command::Test { format, path } => ux::test_workbook(&path, format),
         Command::Inspect { format, path } => automation::inspect(&path, format),

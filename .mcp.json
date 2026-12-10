@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "marksheet": {
+      "command": "marksheet",
+      "args": ["mcp", "--workspace", "."]
+    }
+  }
+}

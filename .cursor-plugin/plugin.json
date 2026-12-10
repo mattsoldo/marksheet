@@ -1,0 +1,16 @@
+{
+  "name": "marksheet",
+  "displayName": "Marksheet",
+  "version": "0.1.0",
+  "description": "Plain-text, Git-friendly spreadsheets (.ms) with 148 deterministic formulas, assertions@1 checks, native MCP server, and lossless XLSX round-trip.",
+  "author": {
+    "name": "Matthew Soldo",
+    "url": "https://marksheet.dev"
+  },
+  "homepage": "https://marksheet.dev",
+  "repository": "https://github.com/mattsoldo/marksheet",
+  "license": "MIT",
+  "rules": ".cursor/rules",
+  "skills": "skills",
+  "mcpServers": ".mcp.json"
+}

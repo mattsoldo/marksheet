@@ -1,13 +1,31 @@
-# Codex adapter
+# Marksheet for OpenAI Codex
 
-Install or symlink the canonical `integrations/skill` directory as
-`.codex/skills/marksheet` in the target project. Do not copy and modify the
-guidance: `harness.json` deliberately points to the one canonical skill.
+## 1. Install the `marksheet` CLI
 
-Codex can use the ordinary `marksheet` CLI from its shell. Hosts that bridge
-local structured tools may start `integrations/mcp/marksheet_tool_server.py`
-with the project root as `--workspace` and expose the operations from
-`tool-schema.json`.
+```sh
+brew install mattsoldo/tap/marksheet
+# or: cargo install marksheet-cli
+```
 
-The adapter adds no workbook syntax, parser, network access, or installation
-behavior.
+## 2. Register the native MCP server
+
+```sh
+codex mcp add marksheet -- marksheet mcp --workspace .
+```
+
+Or add directly to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.marksheet]
+command = "marksheet"
+args = ["mcp", "--workspace", "."]
+```
+
+## 3. Install the `$marksheet` skill
+
+```sh
+npx skills add mattsoldo/marksheet
+```
+
+The skill includes `skills/marksheet/agents/openai.yaml` so Codex surfaces it
+with a clean title, description, and default prompt.

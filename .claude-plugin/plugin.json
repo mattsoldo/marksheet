@@ -1,0 +1,23 @@
+{
+  "name": "marksheet",
+  "version": "0.1.0",
+  "description": "Plain-text, Git-friendly spreadsheets (.ms, CSV, aligned │ grids, Markdown tables) with 148 deterministic formulas, assertions@1 testing, source-preserving edits, and lossless XLSX round-trip.",
+  "author": {
+    "name": "Matthew Soldo",
+    "url": "https://marksheet.dev"
+  },
+  "homepage": "https://marksheet.dev",
+  "repository": "https://github.com/mattsoldo/marksheet",
+  "license": "MIT",
+  "keywords": [
+    "spreadsheet",
+    "marksheet",
+    "csv",
+    "xlsx",
+    "formulas",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": "./.mcp.json"
+}

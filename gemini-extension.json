@@ -1,0 +1,12 @@
+{
+  "name": "marksheet",
+  "version": "0.1.0",
+  "description": "Plain-text, Git-friendly spreadsheets (.ms) with 148 pure deterministic formulas, assertions@1 testing, and honest XLSX/CSV conversion.",
+  "contextFileName": "skills/marksheet/SKILL.md",
+  "mcpServers": {
+    "marksheet": {
+      "command": "marksheet",
+      "args": ["mcp", "--workspace", "."]
+    }
+  }
+}

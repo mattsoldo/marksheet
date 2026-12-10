@@ -1,11 +1,17 @@
 # Marksheet agent workflows
 
+## Scaffold or create a workbook
+
+Use `marksheet init demo.ms` (templates: `budget`, `table`, `minimal`) or author
+a pipe-delimited extended workbook directly, then run `marksheet test demo.ms`
+and `marksheet calc demo.ms --format table`.
+
 ## Create or add a sheet
 
 Choose stable lowercase IDs before labels. Add a new `@sheet` at the intended
-source position, author only finite blocks/tables, then run `marksheet check`
-and `marksheet inspect`. A new worksheet is source text; do not hide it in an
-extension payload.
+source position, author only finite blocks/tables (`pipe` or `csv`), then run
+`marksheet test` and `marksheet inspect`. A new worksheet is source text; do
+not hide it in an extension payload.
 
 ## Change a named input
 
@@ -14,7 +20,7 @@ Inspect the name, then use the semantic edit boundary:
 ```sh
 marksheet get budget.ms tax_rate
 marksheet set budget.ms tax_rate 0.25
-marksheet get budget.ms 'summary!B2:B4'
+marksheet calc budget.ms summary!A1:B4 --format table
 ```
 
 The edit result lists exact byte patches. If the name is range-shaped or
@@ -39,13 +45,13 @@ Do not retry an append in that state: doing so would duplicate the record.
 Inspect the current workbook and repair the assertion or edited value from the
 new source. A true refusal has `changed:false`.
 
-## Repair invalid CSV
+## Repair invalid CSV or pipe blocks
 
 Use byte/line spans from `marksheet check --format json`. Check for:
 
 - nonrectangular records;
 - unescaped `"` inside a quoted field;
-- an `@end` line that is still inside CSV quote state;
+- an `@end` line that is still inside quote state;
 - text requiring a leading apostrophe; and
 - malformed ISO-looking dates/datetimes.
 
@@ -71,10 +77,10 @@ marksheet convert budget.ms --to csv --sheet summary --range A1:B4 \
 
 `lossless` means every reported feature is exact. `lossy` means at least one
 approximation/omission. `unsupported` writes no successful artifact. For a
-lossless-only workflow, pass `options.strict: true` through `marksheet-tools@1`
-or use `marksheet convert --strict`; this refuses `lossy` and `unsupported`
-reports and writes no artifact while still returning the structured report.
-Preserve the report with the artifact when fidelity matters.
+lossless-only workflow, pass `--strict` (`strict: true` in MCP); this refuses
+`lossy` and `unsupported` reports and writes no artifact while still returning
+the structured report. Preserve the report with the artifact when fidelity
+matters.
 
 ## External changes and conflicts
 
