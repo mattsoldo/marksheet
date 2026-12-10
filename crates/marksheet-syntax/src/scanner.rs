@@ -7,7 +7,7 @@ use crate::cst::{
 };
 use crate::diagnostic::error;
 use crate::{DiagnosticCollector, SourceForm, SyntaxLimits};
-use marksheet_model::{Coordinate, TableId};
+use marksheet_model::{BlockEncoding, Coordinate, TableId};
 
 pub(crate) struct ScanResult {
     pub cst: Cst,
@@ -372,16 +372,16 @@ impl Scanner<'_, '_> {
         let mut retain_limited_container = false;
         let records =
             if self.limits.max_csv_field_bytes.is_none() && self.limits.max_csv_cells.is_none() {
-                parse_csv(self.source, body, self.diagnostics).0
+                parse_csv(self.source, body, b',', self.diagnostics).0
             } else if let Err(limit) =
-                check_csv_limits(self.source, body, self.limits, &mut self.csv_cells)
+                check_csv_limits(self.source, body, b',', self.limits, &mut self.csv_cells)
             {
                 self.diagnostics
                     .resource_limit("MS1102", limit.message, limit.span);
                 retain_limited_container = true;
                 Vec::new()
             } else {
-                parse_csv(self.source, body, self.diagnostics).0
+                parse_csv(self.source, body, b',', self.diagnostics).0
             };
         if self.diagnostics.is_terminal() && !retain_limited_container {
             return;
@@ -470,6 +470,8 @@ impl Scanner<'_, '_> {
     fn scan_csv(&mut self, directive: Directive, kind: CsvKind) {
         let block_start = directive.line.span.start;
         let body_start = directive.line.span.end;
+        let encoding = block_encoding(self.source, directive.arguments);
+        let delimiter = encoding.delimiter();
         // Once a recognized CSV-bearing directive has a malformed header, its
         // body is recovery-owned.  In particular, an unterminated quote in
         // that body must not make an exact `@end` look like CSV data and leak
@@ -479,22 +481,26 @@ impl Scanner<'_, '_> {
         {
             find_csv_recovery_terminator(self.source, body_start)
         } else {
-            find_csv_terminator(self.source, body_start)
+            find_csv_terminator(self.source, body_start, delimiter)
         };
         let body = Span::new(body_start, body_end);
         let mut retain_limited_container = false;
         let (records, malformed_csv) =
             if self.limits.max_csv_field_bytes.is_none() && self.limits.max_csv_cells.is_none() {
-                parse_csv(self.source, body, self.diagnostics)
-            } else if let Err(limit) =
-                check_csv_limits(self.source, body, self.limits, &mut self.csv_cells)
-            {
+                parse_csv(self.source, body, delimiter, self.diagnostics)
+            } else if let Err(limit) = check_csv_limits(
+                self.source,
+                body,
+                delimiter,
+                self.limits,
+                &mut self.csv_cells,
+            ) {
                 self.diagnostics
                     .resource_limit("MS1102", limit.message, limit.span);
                 retain_limited_container = true;
                 (Vec::new(), false)
             } else {
-                parse_csv(self.source, body, self.diagnostics)
+                parse_csv(self.source, body, delimiter, self.diagnostics)
             };
         if self.diagnostics.is_terminal() && !retain_limited_container {
             return;
@@ -519,6 +525,7 @@ impl Scanner<'_, '_> {
         let end = terminator.map_or(self.source.len(), |line| line.span.end);
         self.nodes.push(Node::CsvBlock(CsvBlock {
             kind,
+            encoding,
             directive,
             body,
             records,
@@ -638,7 +645,7 @@ fn extension_payload_line(source: &[u8], start: usize) -> Line {
 
 /// Locate `@end` while deliberately tracking only quote state needed for the
 /// outer boundary. Detailed CSV errors are emitted by `parse_csv`.
-fn find_csv_terminator(source: &[u8], start: usize) -> (usize, Option<Line>) {
+fn find_csv_terminator(source: &[u8], start: usize, delimiter: u8) -> (usize, Option<Line>) {
     let mut cursor = start;
     let mut in_quotes = false;
     let mut at_field_start = true;
@@ -657,7 +664,7 @@ fn find_csv_terminator(source: &[u8], start: usize) -> (usize, Option<Line>) {
                     in_quotes = true;
                     at_field_start = false;
                 }
-                b',' if !in_quotes => at_field_start = true,
+                byte if byte == delimiter && !in_quotes => at_field_start = true,
                 _ if !in_quotes => at_field_start = false,
                 _ => {}
             }
@@ -719,7 +726,7 @@ fn csv_header_requires_recovery(source: &[u8], directive: &Directive, kind: CsvK
         .filter(|token| !token.is_empty())
         .collect::<Vec<_>>();
     let expected = if kind == CsvKind::Block { 2 } else { 3 };
-    if tokens.len() != expected || tokens.last() != Some(&b"csv".as_slice()) {
+    if tokens.len() != expected || !matches!(tokens.last().copied(), Some(b"csv" | b"pipe")) {
         return true;
     }
 
@@ -916,6 +923,7 @@ struct CsvLimit {
 fn check_csv_limits(
     source: &[u8],
     body: Span,
+    delimiter: u8,
     limits: &SyntaxLimits,
     total_cells: &mut usize,
 ) -> Result<(), CsvLimit> {
@@ -951,7 +959,7 @@ fn check_csv_limits(
                 cursor += 1;
                 check_csv_field_bytes(field_start, cursor, limits.max_csv_field_bytes)?;
             }
-            b',' => {
+            byte if byte == delimiter => {
                 accept_csv_cell(
                     Span::new(field_start, cursor),
                     total_cells,
@@ -1106,6 +1114,7 @@ fn accept_csv_cell(
 fn parse_csv(
     source: &[u8],
     body: Span,
+    delimiter: u8,
     diagnostics: &mut DiagnosticCollector,
 ) -> (Vec<CsvRecord>, bool) {
     let mut malformed = false;
@@ -1171,7 +1180,7 @@ fn parse_csv(
             }
         } else {
             while cursor < body.end
-                && source[cursor] != b','
+                && source[cursor] != delimiter
                 && source[cursor] != b'\n'
                 && source[cursor] != b'\r'
             {
@@ -1194,11 +1203,12 @@ fn parse_csv(
         if quoted
             && closed_quote
             && cursor < body.end
-            && !matches!(source[cursor], b',' | b'\n' | b'\r')
+            && source[cursor] != delimiter
+            && !matches!(source[cursor], b'\n' | b'\r')
         {
             let invalid_start = cursor;
             while cursor < body.end
-                && source[cursor] != b','
+                && source[cursor] != delimiter
                 && source[cursor] != b'\n'
                 && source[cursor] != b'\r'
             {
@@ -1231,7 +1241,7 @@ fn parse_csv(
             });
             break;
         }
-        if source[cursor] == b',' {
+        if source[cursor] == delimiter {
             cursor += 1;
             // A delimiter at the end of the body denotes a final blank field.
             if cursor == body.end {
@@ -1284,6 +1294,17 @@ fn parse_csv(
     }
 
     (records, malformed)
+}
+
+/// Selects the scanner dialect before semantic validation. Invalid or quoted
+/// encoding tokens keep CSV recovery; lowering emits the precise diagnostic.
+fn block_encoding(source: &[u8], arguments: Span) -> BlockEncoding {
+    source[arguments.range()]
+        .split(u8::is_ascii_whitespace)
+        .rfind(|token| !token.is_empty())
+        .and_then(|token| std::str::from_utf8(token).ok())
+        .and_then(BlockEncoding::parse)
+        .unwrap_or_default()
 }
 
 /// Parses the aligned form one physical row at a time.  It intentionally does

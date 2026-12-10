@@ -51,6 +51,7 @@ pub fn canonicalize(document: &ParsedDocument) -> Result<Vec<u8>, Vec<Diagnostic
                 format_csv_records(
                     &mut output,
                     &csv.records,
+                    b',',
                     false,
                     true,
                     canonicalize_formulas,
@@ -479,13 +480,21 @@ fn format_csv_block(
     canonicalize_formulas: bool,
 ) {
     format_directive(output, source, &block.directive, canonicalize_formulas);
-    format_csv_records(output, &block.records, true, false, canonicalize_formulas);
+    format_csv_records(
+        output,
+        &block.records,
+        block.encoding.delimiter(),
+        true,
+        false,
+        canonicalize_formulas,
+    );
     output.extend_from_slice(b"@end\n");
 }
 
 fn format_csv_records(
     output: &mut Vec<u8>,
     records: &[CsvRecord],
+    delimiter: u8,
     protect_end: bool,
     protect_rich_marker: bool,
     canonicalize_formulas: bool,
@@ -495,7 +504,7 @@ fn format_csv_records(
     for (row_index, record) in records.iter().enumerate() {
         for (index, field) in record.fields.iter().enumerate() {
             if index != 0 {
-                output.push(b',');
+                output.push(delimiter);
             }
             let scalar = canonical_scalar(
                 &Value::from_csv_field(&field.decoded),
@@ -511,11 +520,12 @@ fn format_csv_records(
                 && index == 0
                 && record.fields.len() == 1;
             output.extend_from_slice(
-                csv_quote(
+                delimited_quote(
                     &scalar,
                     must_quote_end
                         || must_quote_source_form_marker
                         || must_quote_markdown_signature,
+                    delimiter,
                 )
                 .as_bytes(),
             );
@@ -858,10 +868,14 @@ fn canonical_formula(source: &str, canonicalize_formulas: bool) -> String {
 }
 
 fn csv_quote(value: &str, force: bool) -> String {
+    delimited_quote(value, force, b',')
+}
+
+fn delimited_quote(value: &str, force: bool, delimiter: u8) -> String {
     if force
         || value
             .bytes()
-            .any(|byte| matches!(byte, b',' | b'"' | b'\n' | b'\r'))
+            .any(|byte| byte == delimiter || matches!(byte, b'"' | b'\n' | b'\r'))
     {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
@@ -1074,12 +1088,12 @@ mod tests {
 
     #[test]
     fn directive_numeric_properties_use_model_canonical_spelling() {
-        let source = b"#!marksheet 0.1\n@style tiny font-size=0.0000001\n@sheet s \"Sheet\"\n@column a width=0.0000001\n@row 1 height=100000000000000000000\n";
+        let source = b"#!marksheet 0.1\n@style tiny font-size=0.0000001\n@sheet s \"Sheet\"\n@column a width=0.0000001\n@row 1 height=100000000000000000000\n@row 2 height=1000000000000000000000\n";
 
         let once = canonical(source);
         assert_eq!(
             once,
-            b"#!marksheet 0.1\n@style tiny font-size=1e-7\n\n@sheet s \"Sheet\"\n@column A width=1e-7\n@row 1 height=1e20\n"
+            b"#!marksheet 0.1\n@style tiny font-size=1e-7\n\n@sheet s \"Sheet\"\n@column A width=1e-7\n@row 1 height=100000000000000000000\n@row 2 height=1e21\n"
         );
 
         let reparsed = parse(&once);

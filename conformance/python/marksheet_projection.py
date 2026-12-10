@@ -1885,15 +1885,16 @@ class MarksheetProjection:
         if len(tokens) != expected:
             self.diagnostic("MS1101", line)
             return self._consume_csv_recovery(line_index, line)
-        # The encoding keyword is the bare literal `csv`; a JSON string that
-        # decodes to `csv` is a different spelling. Recovery still skips the
-        # block body so its CSV lines are not read as directives.
+        # The encoding keyword is a bare literal (`csv` or `pipe`); a JSON string
+        # is a different spelling. Recovery still skips the block body so its lines
+        # are not read as directives.
         if tokens[-1].quoted:
             self.diagnostic("MS1101", line)
             return self._consume_csv_recovery(line_index, line)
-        if tokens[-1].text != "csv":
+        if tokens[-1].text not in {"csv", "pipe"}:
             self.diagnostic("MS1101", line)
             return self._consume_csv_recovery(line_index, line)
+        delimiter = 0x7C if tokens[-1].text == "pipe" else 0x2C
         if self._current_sheet is None:
             self.diagnostic("MS1101", line)
             return self._consume_csv_recovery(line_index, line)
@@ -1914,10 +1915,10 @@ class MarksheetProjection:
                 self.duplicate_declaration(line)
                 return self._consume_csv_recovery(line_index, line)
 
-        end_index, payload_start, payload_end = self._find_csv_end(line_index + 1)
+        end_index, payload_start, payload_end = self._find_csv_end(line_index + 1, delimiter=delimiter)
         missing_terminator = end_index is None
         csv_diagnostics_start = len(self.diagnostics.items)
-        rows = self._parse_csv(payload_start, payload_end, line)
+        rows = self._parse_csv(payload_start, payload_end, line, delimiter=delimiter)
         if missing_terminator and not any(
             diagnostic.code == "MS1102"
             for diagnostic in self.diagnostics.items[csv_diagnostics_start:]
@@ -1999,7 +2000,7 @@ class MarksheetProjection:
             return True
         tokens = [token for token in remainder.split(" ") if token]
         expected = 2 if directive == "block" else 3
-        if len(tokens) != expected or tokens[-1] != "csv":
+        if len(tokens) != expected or tokens[-1] not in {"csv", "pipe"}:
             return True
         anchor_index = 1 if directive == "table" else 0
         if parse_cell(tokens[anchor_index]) is None:
@@ -2018,7 +2019,7 @@ class MarksheetProjection:
                 return index, payload_start, line.start
         return None, payload_start, len(self.data)
 
-    def _find_csv_end(self, start_index: int) -> tuple[int | None, int, int]:
+    def _find_csv_end(self, start_index: int, *, delimiter: int = 0x2C) -> tuple[int | None, int, int]:
         if start_index >= len(self.lines):
             return None, len(self.data), len(self.data)
         in_quotes = False
@@ -2029,12 +2030,14 @@ class MarksheetProjection:
             content = self.data[line.start:line.content_end]
             if not in_quotes and content == b"@end":
                 return index, payload_start, line.start
-            in_quotes = self._csv_quote_state(self.data[line.start:line.end], in_quotes)
+            in_quotes = self._csv_quote_state(
+                self.data[line.start:line.end], in_quotes, delimiter=delimiter
+            )
             index += 1
         return None, payload_start, len(self.data)
 
     @staticmethod
-    def _csv_quote_state(chunk: bytes, in_quotes: bool) -> bool:
+    def _csv_quote_state(chunk: bytes, in_quotes: bool, *, delimiter: int = 0x2C) -> bool:
         # Match the Rust scanner's boundary state: a quote starts a CSV field
         # only at field start. Full malformed-CSV checks happen in _parse_csv,
         # after the terminator is located. A doubled quote remains in a quoted
@@ -2052,7 +2055,7 @@ class MarksheetProjection:
             elif byte == 0x22 and at_field_start:
                 in_quotes = True
                 at_field_start = False
-            elif byte == 0x2C:
+            elif byte == delimiter:
                 at_field_start = True
             else:
                 at_field_start = False
@@ -2065,6 +2068,7 @@ class MarksheetProjection:
         end: int,
         directive_line: PhysicalLine,
         *,
+        delimiter: int = 0x2C,
         structural_only: bool = False,
         diagnostics_at_source: bool = False,
         diagnostics_only: bool = False,
@@ -2156,7 +2160,7 @@ class MarksheetProjection:
                 index += 1
                 continue
             if after_quote:
-                if byte == 0x2C:
+                if byte == delimiter:
                     if len(row) >= MAX_CSV_FIELDS_PER_ROW - 1:
                         csv_diagnostic("MS1102", index)
                         return None
@@ -2189,7 +2193,7 @@ class MarksheetProjection:
                     field_quoted = True
                 index += 1
                 continue
-            if byte == 0x2C:
+            if byte == delimiter:
                 if len(row) >= MAX_CSV_FIELDS_PER_ROW - 1:
                     csv_diagnostic("MS1102", index)
                     return None

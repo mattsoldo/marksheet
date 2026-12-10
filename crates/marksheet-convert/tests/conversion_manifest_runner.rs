@@ -558,8 +558,7 @@ fn source_span_matches(actual: &JsonValue, expected: &JsonValue, source: &[u8]) 
         return false;
     };
     std::str::from_utf8(bytes)
-        .ok()
-        .is_some_and(|text| text.starts_with(expected.as_str().expect("source expectation")))
+        .is_ok_and(|text| text.starts_with(expected.as_str().expect("source expectation")))
 }
 
 fn fixture_root() -> PathBuf {

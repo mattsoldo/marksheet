@@ -945,10 +945,15 @@ fn parse_number(value: &str) -> Option<f64> {
 
 /// Returns the canonical decimal spelling for a finite binary64 number.
 ///
-/// The formatter compares Rust's shortest round-trippable display spelling
-/// with an equivalent normalized scientific spelling. The shorter byte string
-/// wins; ties prefer the display spelling, which avoids an exponent when both
-/// spellings are equally compact. Negative zero is emitted as `-0`.
+/// The digit sequence is the shortest one that round-trips to the same
+/// binary64 value, closest to the exact value, with exact ties resolved to
+/// an even last digit. Placement follows the ECMAScript `Number::toString` rule:
+/// with `e` the decimal exponent of the first significant digit (the value is
+/// `d.ddd × 10^e`), numbers with `-7 < e < 21` use plain positional notation
+/// (`60000`, `0.32`, `0.000001`, `100000000000000000000`), and all others use
+/// normalized scientific notation with a lowercase `e`, no `+` sign, and no
+/// leading exponent zeroes (`1e21`, `1.5e-7`). Negative zero is emitted as
+/// `-0`.
 ///
 /// # Errors
 ///
@@ -966,14 +971,109 @@ pub fn canonical_number(value: f64) -> Result<String, CanonicalNumberError> {
         });
     }
 
-    let display = value.to_string();
-    let scientific = normalized_scientific(&display);
-    Ok(if scientific.len() < display.len() {
-        scientific
+    let (digits, exponent) = shortest_digits(value.abs());
+    let digits = digits.to_string();
+    let mut result = String::with_capacity(digits.len() + 24);
+    if value.is_sign_negative() {
+        result.push('-');
+    }
+    if !(PLAIN_MIN_EXPONENT..PLAIN_MAX_EXPONENT).contains(&exponent) {
+        result.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            result.push('.');
+            result.push_str(&digits[1..]);
+        }
+        result.push('e');
+        result.push_str(&exponent.to_string());
+        return Ok(result);
+    }
+
+    let integer_digits = usize::try_from(exponent + 1).unwrap_or(0);
+    if exponent < 0 {
+        result.push_str("0.");
+        for _ in 0..(-exponent - 1) {
+            result.push('0');
+        }
+        result.push_str(&digits);
+    } else if integer_digits >= digits.len() {
+        result.push_str(&digits);
+        for _ in digits.len()..integer_digits {
+            result.push('0');
+        }
     } else {
-        display
-    })
+        result.push_str(&digits[..integer_digits]);
+        result.push('.');
+        result.push_str(&digits[integer_digits..]);
+    }
+    Ok(result)
 }
+
+/// Returns the shortest round-tripping significand digits of a finite,
+/// positive binary64 value (as an integer without trailing zeroes) and the
+/// decimal exponent of its leading digit, so the value is
+/// `d1.d2…dk × 10^exponent`.
+fn shortest_digits(magnitude: f64) -> (u64, i32) {
+    let (mut digits, exponent) = parse_scientific(&format!("{magnitude:e}"));
+    let length = decimal_length(digits);
+    if digits % 2 == 1 && length <= 17 {
+        let rounded = parse_scientific_digits(&format!("{magnitude:.40e}"));
+        let exact = if rounded.0.len() == decimal_length(digits) as usize + 1 {
+            parse_scientific_digits(&format!("{magnitude:.800e}"))
+        } else {
+            rounded
+        };
+        let scale = exponent - i32::try_from(length).unwrap_or(0);
+        for (midpoint, alternative) in
+            [(digits * 10 - 5, digits - 1), (digits * 10 + 5, digits + 1)]
+        {
+            let midpoint_exponent =
+                scale + i32::try_from(decimal_length(midpoint)).unwrap_or(0) - 1;
+            let alternative_exponent =
+                scale + 1 + i32::try_from(decimal_length(alternative)).unwrap_or(0) - 1;
+            if alternative != 0
+                && exact == (midpoint.to_string(), midpoint_exponent)
+                && format!("{alternative}e{}", scale + 1)
+                    .parse::<f64>()
+                    .is_ok_and(|parsed| parsed.to_bits() == magnitude.to_bits())
+            {
+                let mut alternative = alternative;
+                while alternative % 10 == 0 {
+                    alternative /= 10;
+                }
+                return (alternative, alternative_exponent);
+            }
+        }
+    }
+    while digits % 10 == 0 && digits != 0 {
+        digits /= 10;
+    }
+    (digits, exponent)
+}
+
+fn parse_scientific_digits(text: &str) -> (String, i32) {
+    let (mantissa, exponent) = text.split_once('e').unwrap_or((text, "0"));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let digits = digits.trim_end_matches('0');
+    (
+        if digits.is_empty() { "0" } else { digits }.to_owned(),
+        exponent.parse().unwrap_or(0),
+    )
+}
+
+fn parse_scientific(text: &str) -> (u64, i32) {
+    let (digits, exponent) = parse_scientific_digits(text);
+    (digits.parse().unwrap_or(0), exponent)
+}
+
+fn decimal_length(value: u64) -> u32 {
+    value.checked_ilog10().unwrap_or(0) + 1
+}
+
+/// Smallest decimal exponent (inclusive) spelled in plain notation.
+const PLAIN_MIN_EXPONENT: i32 = -6;
+/// Decimal exponent (exclusive) at which plain notation gives way to
+/// scientific notation.
+const PLAIN_MAX_EXPONENT: i32 = 21;
 
 /// The error returned by [`canonical_number`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -986,44 +1086,6 @@ impl fmt::Display for CanonicalNumberError {
     }
 }
 impl std::error::Error for CanonicalNumberError {}
-
-/// Converts a shortest decimal spelling into a normalized, equal-value
-/// scientific spelling. `f64::to_string` only emits ASCII decimal syntax.
-fn normalized_scientific(display: &str) -> String {
-    let (negative, unsigned) = match display.strip_prefix('-') {
-        Some(unsigned) => (true, unsigned),
-        None => (false, display),
-    };
-    let (source_mantissa, explicit_exponent) = match unsigned.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().unwrap_or(0)),
-        None => (unsigned, 0),
-    };
-    let decimal_position = source_mantissa.find('.').unwrap_or(source_mantissa.len());
-    let digits: String = source_mantissa
-        .chars()
-        .filter(|character| *character != '.')
-        .collect();
-    let leading_zeroes = digits.bytes().take_while(|digit| *digit == b'0').count();
-    let significant = digits[leading_zeroes..].trim_end_matches('0');
-
-    // `canonical_number` handles zero before reaching this helper.
-    debug_assert!(!significant.is_empty());
-    let exponent = explicit_exponent + i32::try_from(decimal_position).unwrap_or(i32::MAX)
-        - 1
-        - i32::try_from(leading_zeroes).unwrap_or(i32::MAX);
-    let mut result = String::new();
-    if negative {
-        result.push('-');
-    }
-    result.push(char::from(significant.as_bytes()[0]));
-    if significant.len() > 1 {
-        result.push('.');
-        result.push_str(&significant[1..]);
-    }
-    result.push('e');
-    result.push_str(&exponent.to_string());
-    result
-}
 fn looks_like_date(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() == 10 && has_date_prefix(bytes) && bytes[8..].iter().all(u8::is_ascii_digit)
@@ -1141,11 +1203,52 @@ impl Cell {
     }
 }
 
-/// A sparse rectangular CSV block.
+/// The delimiter encoding used by a sparse rectangular block.
+///
+/// Both encodings use RFC 4180-style quoting; only the field delimiter differs.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum BlockEncoding {
+    #[default]
+    Csv,
+    Pipe,
+}
+
+impl BlockEncoding {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Pipe => "pipe",
+        }
+    }
+
+    #[must_use]
+    pub const fn delimiter(self) -> u8 {
+        match self {
+            Self::Csv => b',',
+            Self::Pipe => b'|',
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "csv" => Some(Self::Csv),
+            "pipe" => Some(Self::Pipe),
+            _ => None,
+        }
+    }
+}
+
+/// A sparse rectangular delimited block.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Block {
     pub anchor: Coordinate,
     pub cells: Vec<Vec<Cell>>,
+    /// The source encoding is retained for canonical output and source-aware
+    /// edits, but omitted from the Draft 0.1 semantic projection.
+    #[serde(skip)]
+    pub encoding: BlockEncoding,
     pub origin: Option<Origin>,
 }
 impl Block {
@@ -1153,6 +1256,19 @@ impl Block {
     ///
     /// Returns an error for an empty or non-rectangular cell matrix.
     pub fn new(anchor: Coordinate, cells: Vec<Vec<Cell>>) -> Result<Self, BlockError> {
+        Self::new_with_encoding(anchor, cells, BlockEncoding::Csv)
+    }
+
+    /// Creates a rectangular block with an explicit source encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty or non-rectangular cell matrix.
+    pub fn new_with_encoding(
+        anchor: Coordinate,
+        cells: Vec<Vec<Cell>>,
+        encoding: BlockEncoding,
+    ) -> Result<Self, BlockError> {
         let width = cells.first().ok_or(BlockError::Empty)?.len();
         if width == 0 {
             return Err(BlockError::Empty);
@@ -1163,6 +1279,7 @@ impl Block {
         Ok(Self {
             anchor,
             cells,
+            encoding,
             origin: None,
         })
     }
@@ -1854,7 +1971,10 @@ mod tests {
     #[test]
     fn canonical_numbers_are_shortest_and_round_trip() {
         for (value, expected) in [
-            (1e20, "1e20"),
+            (60_000.0, "60000"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e21"),
+            (1e-6, "0.000001"),
             (1e-7, "1e-7"),
             (12.5, "12.5"),
             (-0.0, "-0"),

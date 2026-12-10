@@ -466,54 +466,60 @@ inputs!B7:D20
 Because sheet identifiers are restricted identifiers, quoted sheet names are
 not part of the core grammar.
 
-## 9. Blocks
+## 9. Delimited blocks
 
-An unnamed block places a rectangular CSV payload on the current sheet:
+An unnamed block places a rectangular `csv` or `pipe` payload on the current sheet:
 
 ```text
-@block A1 csv
-Name,Quantity,Price
-Widget,4,12.50
-Gadget,2,8.00
+@block A1 pipe
+Name|Quantity|Price
+Widget|4|12.50
+Gadget|2|8.00
 @end
 ```
 
-`A1` is the upper-left cell. The first CSV field maps to `A1`; subsequent fields
+`csv` uses `,` as its field delimiter and `pipe` uses `|` as its field delimiter.
+Both encodings use RFC 4180 quoting (`"` with `""` escaping); only the field
+delimiter differs. In a `pipe` block, commas are ordinary unquoted data and
+literal `|` characters are quoted.
+
+`A1` is the upper-left cell. The first field maps to `A1`; subsequent fields
 advance across columns and subsequent records advance down rows.
 
 - A block MUST contain at least one record and one field.
 - Every record in a block MUST contain the same number of fields.
 - The `@end` terminator MUST appear alone on a physical line outside a quoted
-  CSV field.
-- To store a one-field row whose value is `@end`, the field MUST be CSV-quoted.
+  field.
+- To store a one-field row whose value is `@end`, the field MUST be quoted.
 - A block reserves its complete rectangular footprint, including blank fields.
 - Block footprints on the same sheet MUST NOT overlap.
 
 Sheets are sparse because any number of blocks can be anchored at distant
 coordinates without representing the intervening cells.
 
-The bare CSV form is semantically equivalent to one unnamed block at `A1`, as
-defined in section 5.1. Its CSV payload occupies the whole document and has no
+The bare CSV form is semantically equivalent to one unnamed `csv` block at `A1`,
+as defined in section 5.1. Its CSV payload occupies the whole document and has no
 `@block` line or `@end` terminator.
 
-### 9.1 CSV dialect
+### 9.1 Delimited dialects
 
-The core `csv` body follows the field, quote, and record rules of
+The core `csv` and `pipe` bodies follow the field, quote, and record rules of
 [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180), with these requirements:
 
-- the delimiter is comma;
+- the delimiter is `,` for `csv` and `|` for `pipe`;
 - the quote character is `"`;
 - a quote inside a quoted field is written `""`;
-- quoted fields MAY contain commas and newlines;
+- quoted fields MAY contain delimiters and newlines;
 - LF and CRLF records are accepted;
 - a CRLF sequence inside a quoted field decodes to one LF scalar, while the
   original field bytes remain available to lossless source-aware tools;
-- canonical output uses LF; and
-- canonical output quotes a field only when required by CSV syntax, by the
-  `@end` terminator rule, or by the bare-form marker rule in section 5.1.
+- canonical output uses LF and preserves each block's `csv` or `pipe` encoding; and
+- canonical output quotes a field only when required by the block's delimiter
+  or quoting syntax, by the `@end` terminator rule, or by the bare-form marker
+  rule in section 5.1.
 
-CSV quoting does not make a value textual. Scalar interpretation happens after
-CSV decoding.
+Field quoting does not make a value textual. Scalar interpretation happens after
+decoding.
 
 ## 10. Tables
 
@@ -582,10 +588,21 @@ The number grammar is:
 -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
 ```
 
-Core calculation uses IEEE 754 binary64 semantics. A canonical serializer emits
-the shortest decimal representation that round-trips to the same finite value.
-NaN and infinity are not source number literals; calculations that would
-produce them return an error.
+Core calculation uses IEEE 754 binary64 semantics. NaN and infinity are not
+source number literals; calculations that would produce them return an error.
+
+Both plain (`60000`) and exponent (`6e4`) spellings are valid input. The
+canonical spelling of a finite number matches ECMAScript `Number::toString`
+(without a `+` sign on positive exponents):
+
+1. Zero is `0`; negative zero is `-0`.
+2. Otherwise, let `d1 d2 … dk` be the shortest decimal significand closest to
+   the exact value that round-trips to the same binary64 value, resolving exact
+   ties to an even last digit `dk`.
+3. If `-6 <= x <= 20` (where the value is `±d1.d2…dk × 10^x`), emit plain
+   positional notation (`2000`, `60000`, `0.000001`, `100000000000000000000`).
+4. Otherwise, emit `d1[.d2…dk]e[x]` (`1e21`, `1.5e-7`), prefixed with `-` when
+   negative.
 
 ### 11.2 Dates and datetimes
 

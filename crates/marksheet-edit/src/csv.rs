@@ -6,7 +6,7 @@
 
 use std::fmt::{self, Write as _};
 
-use marksheet_model::{CanonicalNumberError, Value, canonical_number};
+use marksheet_model::{BlockEncoding, CanonicalNumberError, Value, canonical_number};
 
 /// Context which affects the legal spelling of an otherwise independent CSV
 /// field.
@@ -106,7 +106,11 @@ impl From<CanonicalNumberError> for EncodeError {
 ///
 /// Returns an error when a manually-constructed model value has no portable
 /// Marksheet spelling (for example, a non-finite number).
-pub fn encode_field(value: &Value, context: FieldContext) -> Result<Vec<u8>, EncodeError> {
+pub fn encode_field(
+    value: &Value,
+    context: FieldContext,
+    encoding: BlockEncoding,
+) -> Result<Vec<u8>, EncodeError> {
     let scalar = encode_scalar(value)?;
     let must_quote = (matches!(context, FieldContext::SoleFieldRecord) && scalar == "@end")
         || (matches!(context, FieldContext::BareCsvFirstField)
@@ -114,7 +118,7 @@ pub fn encode_field(value: &Value, context: FieldContext) -> Result<Vec<u8>, Enc
                 || scalar.starts_with('\u{feff}')
                 || contains_qualified_aligned_delimiter(&scalar)))
         || matches!(context, FieldContext::BareCsvMarkdownSignature);
-    Ok(quote_csv_field(&scalar, must_quote))
+    Ok(quote_field(&scalar, must_quote, encoding.delimiter()))
 }
 
 fn contains_qualified_aligned_delimiter(value: &str) -> bool {
@@ -282,11 +286,11 @@ fn encode_datetime_components(
     Ok(scalar)
 }
 
-fn quote_csv_field(scalar: &str, force: bool) -> Vec<u8> {
+fn quote_field(scalar: &str, force: bool, delimiter: u8) -> Vec<u8> {
     if !force
         && !scalar
             .bytes()
-            .any(|byte| matches!(byte, b',' | b'"' | b'\n' | b'\r'))
+            .any(|byte| byte == delimiter || matches!(byte, b'"' | b'\n' | b'\r'))
     {
         return scalar.as_bytes().to_vec();
     }
@@ -326,7 +330,8 @@ mod tests {
     }
 
     fn assert_round_trip(value: &Value, context: FieldContext) {
-        let encoded = encode_field(value, context).expect("representable value");
+        let encoded =
+            encode_field(value, context, BlockEncoding::Csv).expect("representable value");
         assert_eq!(parse_one_field(&encoded), *value, "encoded={encoded:?}");
     }
 
@@ -366,7 +371,12 @@ mod tests {
         assert_eq!(encode_scalar(&Value::Blank).unwrap(), "");
         assert_eq!(encode_scalar(&Value::Text(String::new())).unwrap(), "'");
         assert_eq!(encode_scalar(&Value::Number(-0.0)).unwrap(), "-0");
-        assert_eq!(encode_scalar(&Value::Number(1e20)).unwrap(), "1e20");
+        assert_eq!(
+            encode_scalar(&Value::Number(1e20)).unwrap(),
+            "100000000000000000000"
+        );
+        assert_eq!(encode_scalar(&Value::Number(60000.0)).unwrap(), "60000");
+        assert_eq!(encode_scalar(&Value::Number(1e21)).unwrap(), "1e21");
         assert_eq!(
             encode_scalar(&Value::from_csv_field("2024-02-29")).unwrap(),
             "2024-02-29"
@@ -410,11 +420,33 @@ mod tests {
             ("a\nb", b"\"a\nb\"".as_slice()),
         ];
         for (text, expected) in cases {
-            let encoded =
-                encode_field(&Value::Text(text.to_owned()), FieldContext::DelimitedRecord).unwrap();
+            let encoded = encode_field(
+                &Value::Text(text.to_owned()),
+                FieldContext::DelimitedRecord,
+                BlockEncoding::Csv,
+            )
+            .unwrap();
             assert_eq!(encoded, expected);
             assert_round_trip(&Value::Text(text.to_owned()), FieldContext::SoleFieldRecord);
         }
+        assert_eq!(
+            encode_field(
+                &Value::Text("a,b".to_owned()),
+                FieldContext::DelimitedRecord,
+                BlockEncoding::Pipe,
+            )
+            .unwrap(),
+            b"a,b"
+        );
+        assert_eq!(
+            encode_field(
+                &Value::Text("a|b".to_owned()),
+                FieldContext::DelimitedRecord,
+                BlockEncoding::Pipe,
+            )
+            .unwrap(),
+            b"\"a|b\""
+        );
     }
 
     /// A quoted field would carry the raw byte into source, where SPEC
@@ -424,7 +456,7 @@ mod tests {
     fn text_holding_a_carriage_return_has_no_source_encoding() {
         for context in [FieldContext::DelimitedRecord, FieldContext::SoleFieldRecord] {
             assert_eq!(
-                encode_field(&Value::Text("a\rb".to_owned()), context),
+                encode_field(&Value::Text("a\rb".to_owned()), context, BlockEncoding::Csv),
                 Err(EncodeError::CarriageReturnInText)
             );
         }
@@ -438,11 +470,11 @@ mod tests {
     fn sole_end_field_is_quoted_but_delimited_end_field_is_not() {
         let value = Value::Text("@end".to_owned());
         assert_eq!(
-            encode_field(&value, FieldContext::SoleFieldRecord).unwrap(),
+            encode_field(&value, FieldContext::SoleFieldRecord, BlockEncoding::Csv).unwrap(),
             b"\"@end\""
         );
         assert_eq!(
-            encode_field(&value, FieldContext::DelimitedRecord).unwrap(),
+            encode_field(&value, FieldContext::DelimitedRecord, BlockEncoding::Csv).unwrap(),
             b"@end"
         );
         assert_round_trip(&value, FieldContext::SoleFieldRecord);
@@ -452,11 +484,12 @@ mod tests {
     fn bare_first_field_quotes_profile_selectors_and_byte_order_marks() {
         let marker = Value::Text("#!marksheet 0.1".to_owned());
         assert_eq!(
-            encode_field(&marker, FieldContext::BareCsvFirstField).unwrap(),
+            encode_field(&marker, FieldContext::BareCsvFirstField, BlockEncoding::Csv).unwrap(),
             b"\"#!marksheet 0.1\""
         );
         let bom = Value::Text("\u{feff}byte-order-mark-as-text".to_owned());
-        let encoded = encode_field(&bom, FieldContext::BareCsvFirstField).unwrap();
+        let encoded =
+            encode_field(&bom, FieldContext::BareCsvFirstField, BlockEncoding::Csv).unwrap();
         assert_eq!(encoded, b"\"\xef\xbb\xbfbyte-order-mark-as-text\"");
         let parsed = marksheet_syntax::parse(&encoded);
         assert!(parsed.is_bare_csv());
@@ -467,17 +500,27 @@ mod tests {
         );
         let aligned = Value::Text("A │ B".to_owned());
         assert_eq!(
-            encode_field(&aligned, FieldContext::BareCsvFirstField).unwrap(),
+            encode_field(
+                &aligned,
+                FieldContext::BareCsvFirstField,
+                BlockEncoding::Csv
+            )
+            .unwrap(),
             "\"A │ B\"".as_bytes()
         );
         let parsed = marksheet_syntax::parse(
-            &encode_field(&aligned, FieldContext::BareCsvFirstField).unwrap(),
+            &encode_field(
+                &aligned,
+                FieldContext::BareCsvFirstField,
+                BlockEncoding::Csv,
+            )
+            .unwrap(),
         );
         assert!(parsed.is_bare_csv());
         assert!(!parsed.has_errors(), "{:?}", parsed.diagnostics);
         let end = Value::Text("@end".to_owned());
         assert_eq!(
-            encode_field(&end, FieldContext::BareCsvFirstField).unwrap(),
+            encode_field(&end, FieldContext::BareCsvFirstField, BlockEncoding::Csv).unwrap(),
             b"@end"
         );
     }
@@ -490,7 +533,12 @@ mod tests {
             Value::Number(1.0),
             Value::Blank,
         ] {
-            let encoded = encode_field(&value, FieldContext::BareCsvMarkdownSignature).unwrap();
+            let encoded = encode_field(
+                &value,
+                FieldContext::BareCsvMarkdownSignature,
+                BlockEncoding::Csv,
+            )
+            .unwrap();
             assert_eq!(encoded.first(), Some(&b'"'), "{value:?}");
             assert_eq!(encoded.last(), Some(&b'"'), "{value:?}");
             assert_round_trip(&value, FieldContext::BareCsvMarkdownSignature);
@@ -515,7 +563,11 @@ mod tests {
     #[test]
     fn rejects_non_finite_numbers() {
         assert_eq!(
-            encode_field(&Value::Number(f64::NAN), FieldContext::DelimitedRecord),
+            encode_field(
+                &Value::Number(f64::NAN),
+                FieldContext::DelimitedRecord,
+                BlockEncoding::Csv
+            ),
             Err(EncodeError::NonFiniteNumber)
         );
     }

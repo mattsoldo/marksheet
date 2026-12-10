@@ -15,7 +15,7 @@ use marksheet_model::{
     ApplyTarget, Block, ByteSpan, Color, ColumnRange, Coordinate, Diagnostic, Fill, FillTarget,
     HorizontalAlignment, NameId, NameTarget, NumberFormat, Range, RowRange, SheetId, SheetItem,
     Style, StyleId, StyleProperties, Table, TableId, TableRegion, Value, VerticalAlignment,
-    Workbook, is_iso_4217_currency_code, resembles_cell_address,
+    Workbook, canonical_number, is_iso_4217_currency_code, resembles_cell_address,
 };
 use marksheet_syntax::{
     ParseOptions, ParsedDocument, SourceMap, SyntaxLimits, parse_with_options_and_limits,
@@ -951,13 +951,17 @@ fn plan_set_cell(
     } else {
         FieldContext::DelimitedRecord
     };
-    let mut replacement =
-        encode_field(value, context).map_err(|error| encode_error(index, error))?;
+    let mut replacement = encode_field(value, context, location.encoding)
+        .map_err(|error| encode_error(index, error))?;
     if base.document.is_bare_csv()
         && bare_csv_prefix_selects_markdown(source, location.field, &replacement)
     {
-        let quoted = encode_field(value, FieldContext::BareCsvMarkdownSignature)
-            .map_err(|error| encode_error(index, error))?;
+        let quoted = encode_field(
+            value,
+            FieldContext::BareCsvMarkdownSignature,
+            location.encoding,
+        )
+        .map_err(|error| encode_error(index, error))?;
         // Quotes only leave the signature when they change the physical field
         // count of the line the value lands on, which a header value with no
         // leading or trailing pipe cannot do.  Keeping the minimal spelling
@@ -1074,10 +1078,11 @@ fn plan_append_table_row(
     let mut record = Vec::new();
     for (field_index, field) in fields.iter().enumerate() {
         if field_index != 0 {
-            record.push(b',');
+            record.push(location.encoding.delimiter());
         }
         record.extend_from_slice(
-            &encode_field(field, field_context).map_err(|error| encode_error(index, error))?,
+            &encode_field(field, field_context, location.encoding)
+                .map_err(|error| encode_error(index, error))?,
         );
     }
     record.extend_from_slice(table_newline(source, location.body));
@@ -1760,10 +1765,10 @@ fn format_row_range(rows: RowRange) -> String {
 }
 
 fn format_finite_number(value: f64) -> Option<String> {
-    // Rust's finite float formatter emits the JSON number grammar used by
-    // Marksheet (including exponent notation when needed). Non-finite values
-    // are excluded before this helper is called.
-    value.is_finite().then(|| value.to_string())
+    // Emit the same canonical spelling as `marksheet fmt`, so edited
+    // directives need no further normalization. Non-finite values are
+    // excluded before this helper is called.
+    canonical_number(value).ok()
 }
 
 fn append_sheet_directive(

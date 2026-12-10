@@ -141,6 +141,11 @@ pub struct SheetSummary {
     /// Counts finite fill destinations that have not been materialized into source.
     pub virtual_cell_count: usize,
     pub footprint_count: usize,
+    /// Bounding box of authored cells, fill-derived cells, table or fill
+    /// footprints, and `@apply` style targets; `None` for a sheet with none of
+    /// these. A layout hint for renderers, never an instruction to allocate
+    /// the range densely.
+    pub extent: Option<Range>,
 }
 
 /// A sparse viewport projection. `cells` contains no synthetic empty cells.
@@ -718,6 +723,7 @@ pub struct WorkbookView {
     sparse_indexes: BTreeMap<SheetId, SheetSparseIndex>,
     style_indexes: BTreeMap<SheetId, SheetStyleIndex>,
     geometry_indexes: BTreeMap<SheetId, SheetGeometryIndex>,
+    extents: BTreeMap<SheetId, Option<Range>>,
     completeness: ViewCompleteness,
     diagnostics: Vec<Diagnostic>,
     limits: ViewLimits,
@@ -759,7 +765,7 @@ impl WorkbookView {
         limits.calculation.work.max_output_cells = limits.max_viewport_cells;
         let prepared = PreparedWorkbook::build(&workbook, limits.calculation.prepare)
             .map_err(ViewError::Preparation)?;
-        let sparse_indexes = prepared
+        let sparse_indexes: BTreeMap<_, _> = prepared
             .sheets
             .iter()
             .map(|sheet| (sheet.id.clone(), SheetSparseIndex::from_prepared(sheet)))
@@ -787,6 +793,19 @@ impl WorkbookView {
             .iter()
             .map(|sheet| (sheet.id.clone(), SheetGeometryIndex::from_sheet(sheet)))
             .collect();
+        let extents = prepared
+            .sheets
+            .iter()
+            .map(|prepared_sheet| {
+                let extent = sparse_indexes.get(&prepared_sheet.id).and_then(|sparse| {
+                    let applications = style_indexes
+                        .get(&prepared_sheet.id)
+                        .map_or(&[][..], |index| index.applications.as_slice());
+                    content_extent(sparse, prepared_sheet, applications)
+                });
+                (prepared_sheet.id.clone(), extent)
+            })
+            .collect();
         let mut all_diagnostics = diagnostics;
         let calculation = if prepare_calculation {
             let engine = ReferenceCalcEngine;
@@ -810,6 +829,7 @@ impl WorkbookView {
             sparse_indexes,
             style_indexes,
             geometry_indexes,
+            extents,
             completeness,
             diagnostics: all_diagnostics,
             limits,
@@ -859,9 +879,13 @@ impl WorkbookView {
                 .sheets
                 .iter()
                 .filter_map(|sheet| {
-                    self.prepared
-                        .sheet(&sheet.id)
-                        .map(|prepared| sheet_summary(sheet, prepared))
+                    self.prepared.sheet(&sheet.id).map(|prepared| {
+                        sheet_summary(
+                            sheet,
+                            prepared,
+                            self.extents.get(&sheet.id).copied().flatten(),
+                        )
+                    })
                 })
                 .collect(),
             completeness: self.completeness,
@@ -950,7 +974,11 @@ impl WorkbookView {
         }
 
         Ok(VisibleRegion {
-            sheet: sheet_summary(sheet, prepared_sheet),
+            sheet: sheet_summary(
+                sheet,
+                prepared_sheet,
+                self.extents.get(&sheet.id).copied().flatten(),
+            ),
             range: request.range,
             completeness: ViewCompleteness {
                 calculation_complete: self.completeness.calculation_complete
@@ -1088,7 +1116,7 @@ impl WorkbookView {
     }
 }
 
-fn sheet_summary(sheet: &Sheet, prepared: &PreparedSheet) -> SheetSummary {
+fn sheet_summary(sheet: &Sheet, prepared: &PreparedSheet, extent: Option<Range>) -> SheetSummary {
     SheetSummary {
         id: sheet.id.clone(),
         label: sheet.label.clone(),
@@ -1096,7 +1124,52 @@ fn sheet_summary(sheet: &Sheet, prepared: &PreparedSheet) -> SheetSummary {
         authored_cell_count: prepared.authored_cells.len(),
         virtual_cell_count: prepared.virtual_cells.len(),
         footprint_count: prepared.footprints.len(),
+        extent,
     }
+}
+
+/// Bounds a sheet's content in O(columns + footprints + applications): each
+/// column contributes only the first and last row of its sparse row set.
+fn content_extent(
+    sparse: &SheetSparseIndex,
+    prepared: &PreparedSheet,
+    applications: &[IndexedStyleApplication],
+) -> Option<Range> {
+    let cells = [
+        &sparse.authored_rows_by_column,
+        &sparse.virtual_rows_by_column,
+    ]
+    .into_iter()
+    .flat_map(|columns| columns.iter())
+    .filter_map(|(column, rows)| {
+        Some(Range::new(
+            Coordinate {
+                column: *column,
+                row: *rows.first()?,
+            },
+            Coordinate {
+                column: *column,
+                row: *rows.last()?,
+            },
+        ))
+    });
+    let footprints = prepared.footprints.iter().map(|footprint| footprint.range);
+    let styles = applications.iter().map(|application| application.range);
+    cells
+        .chain(footprints)
+        .chain(styles)
+        .reduce(|extent, range| {
+            Range::new(
+                Coordinate {
+                    column: extent.start.column.min(range.start.column),
+                    row: extent.start.row.min(range.start.row),
+                },
+                Coordinate {
+                    column: extent.end.column.max(range.end.column),
+                    row: extent.end.row.max(range.end.row),
+                },
+            )
+        })
 }
 
 /// Appends diagnostics in stable first-seen order without repeating persistent
@@ -2027,5 +2100,42 @@ mod tests {
             })
             .unwrap();
         assert_eq!(crossing.style_regions.len(), 2);
+    }
+
+    #[test]
+    fn sheet_extent_bounds_sparse_content_and_is_absent_for_an_empty_sheet() {
+        let document = parse(include_bytes!("../../../examples/budget.ms"));
+        let mut view = WorkbookView::from_document(&document, ViewLimits::default()).unwrap();
+        let region = view
+            .visible_region(&VisibleRegionRequest::new(
+                "inputs".parse().unwrap(),
+                Range::parse("A1:B2").unwrap(),
+            ))
+            .unwrap();
+        // The costs table (A1:D4) and the settings block (F1:G2), not the viewport.
+        assert_eq!(region.sheet.extent, Some(Range::parse("A1:G4").unwrap()));
+
+        let far = parse(b"#!marksheet 0.1\n@sheet data \"Data\"\n@block ZZ50000 pipe\n1\n@end\n");
+        let mut far_view = WorkbookView::from_document(&far, ViewLimits::default()).unwrap();
+        let far_region = far_view
+            .visible_region(&VisibleRegionRequest::new(
+                "data".parse().unwrap(),
+                Range::parse("A1:A1").unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(
+            far_region.sheet.extent,
+            Some(Range::parse("ZZ50000").unwrap())
+        );
+
+        let empty = parse(b"#!marksheet 0.1\n@sheet blank \"Blank\"\n");
+        let mut empty_view = WorkbookView::from_document(&empty, ViewLimits::default()).unwrap();
+        let empty_region = empty_view
+            .visible_region(&VisibleRegionRequest::new(
+                "blank".parse().unwrap(),
+                Range::parse("A1:A1").unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(empty_region.sheet.extent, None);
     }
 }

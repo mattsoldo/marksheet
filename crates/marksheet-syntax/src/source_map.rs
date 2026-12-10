@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use marksheet_model::{ByteSpan, Coordinate, NameId, SheetId, StyleId, TableId};
+use marksheet_model::{BlockEncoding, ByteSpan, Coordinate, NameId, SheetId, StyleId, TableId};
 
 use crate::cst::{
     AlignedGrid, BareCsv, Cst, CsvBlock, CsvKind, Directive, ExtensionBlock, Line, MarkdownTable,
@@ -55,6 +55,8 @@ pub struct CellLocation {
     /// The enclosing `@block` or `@table` construct, or the complete implicit
     /// bare-CSV, aligned-grid, or Markdown-table payload.
     pub container: ByteSpan,
+    /// The delimiter encoding that owns this field.
+    pub encoding: BlockEncoding,
 }
 
 /// A source location for one `@block` or `@table`.
@@ -62,6 +64,8 @@ pub struct CellLocation {
 pub struct CsvBlockLocation {
     /// Whether this construct is an unnamed block or a named table.
     pub kind: CsvKind,
+    /// The block's field delimiter encoding.
+    pub encoding: BlockEncoding,
     /// The directive line.
     pub directive: DirectiveLocation,
     /// Table identifier token for `@table`; absent for `@block` or malformed
@@ -542,6 +546,7 @@ impl<'a> Builder<'a> {
         };
         let location = CsvBlockLocation {
             kind: block.kind,
+            encoding: block.encoding,
             directive,
             table_id,
             anchor,
@@ -603,6 +608,7 @@ impl<'a> Builder<'a> {
                         trailing_padding: ByteSpan::empty(field.span.end as u64),
                         record: byte_span(record.span),
                         container: byte_span(block.span),
+                        encoding: block.encoding,
                     },
                 );
             }
@@ -645,6 +651,7 @@ impl<'a> Builder<'a> {
                         trailing_padding: ByteSpan::empty(field.span.end as u64),
                         record: byte_span(record.span),
                         container: byte_span(csv.span),
+                        encoding: BlockEncoding::Csv,
                     },
                 );
             }
@@ -687,6 +694,7 @@ impl<'a> Builder<'a> {
                         trailing_padding: byte_span(field.trailing_padding),
                         record: byte_span(record.span),
                         container: byte_span(grid.span),
+                        encoding: BlockEncoding::Csv,
                     },
                 );
             }
@@ -734,6 +742,7 @@ impl<'a> Builder<'a> {
                         trailing_padding: byte_span(field.trailing_padding),
                         record: byte_span(record.span),
                         container: byte_span(table.span),
+                        encoding: BlockEncoding::Csv,
                     },
                 );
             }

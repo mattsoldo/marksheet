@@ -1308,7 +1308,7 @@ fn validate_diagnostic_budget(source: &[u8], _limits: &SessionLimits) -> Result<
         match byte {
             b'\n' => records = records.saturating_add(1),
             b'=' => formulas = formulas.saturating_add(1),
-            b',' => delimiters = delimiters.saturating_add(1),
+            b',' | b'|' => delimiters = delimiters.saturating_add(1),
             _ => {}
         }
     }
@@ -1346,7 +1346,7 @@ fn validate_diagnostic_budget(source: &[u8], _limits: &SessionLimits) -> Result<
         return Err(WorkerError::new(
             WorkerErrorCode::Limit,
             format!(
-                "source has {delimiters} CSV field delimiters, exceeding the {MAX_CSV_FIELD_DELIMITERS} worker limit"
+                "source has {delimiters} field delimiters, exceeding the {MAX_CSV_FIELD_DELIMITERS} worker limit"
             ),
         ));
     }
@@ -2462,7 +2462,7 @@ mod tests {
 
         let error = WorkbenchSession::open(source, SessionLimits::default()).unwrap_err();
         assert_eq!(error.code, WorkerErrorCode::Limit);
-        assert!(error.message.contains("CSV field delimiters"));
+        assert!(error.message.contains("field delimiters"));
     }
 
     #[test]

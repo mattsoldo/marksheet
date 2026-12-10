@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use marksheet_model::BlockEncoding;
+
 /// A half-open byte span into the original document.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Span {
@@ -79,6 +81,8 @@ pub struct CsvRecord {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CsvBlock {
     pub kind: CsvKind,
+    /// The encoding selected by the directive's bare final argument.
+    pub encoding: BlockEncoding,
     pub directive: Directive,
     /// All bytes after the directive newline and before the terminator.
     pub body: Span,

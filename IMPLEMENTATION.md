@@ -201,13 +201,14 @@ SheetItem
   Block | Table | Fill | Apply | Column | Row | Extension | Comment | Blank
 ```
 
-A CSV field node stores:
+A delimited field node stores:
 
 - its raw byte span;
 - decoded value;
 - whether it was quoted;
 - record and field indexes; and
-- newline and delimiter trivia needed for a local rewrite.
+- its `csv` or `pipe` encoding plus newline and delimiter trivia needed for a
+  local rewrite.
 
 Extension payloads remain opaque byte slices unless a trusted, installed
 extension parser claims them.
@@ -218,7 +219,7 @@ The semantic pass:
 
 1. validates versions and workbook properties;
 2. creates sheets in source order;
-3. maps block and table fields to coordinates;
+3. maps CSV and pipe block/table fields to coordinates;
 4. detects footprint overlaps;
 5. parses scalar values and formula ASTs;
 6. resolves tables and named ranges after the complete file is known;
@@ -427,10 +428,11 @@ EditTransaction
 
 Examples:
 
-- Editing `inputs!B2` replaces one CSV field token.
+- Editing `inputs!B2` replaces one delimited field token.
 - Editing `sheet1!B2` in a bare document replaces one CSV field token and keeps
   the source bare.
-- Appending a table row inserts one CSV record before that table's `@end`.
+- Appending a table row inserts one record before that table's `@end`, using
+  that table's authored delimiter.
 - Changing a block anchor edits one directive argument.
 - Renaming a sheet label edits one quoted string.
 - Renaming a sheet ID edits the declaration and all resolved formula/name
@@ -585,7 +587,7 @@ It should teach an agent to:
 - preserve source locality and avoid canonicalizing unrelated content;
 - validate after every material edit;
 - inspect calculated results and diagnostics;
-- use explicit text escapes and CSV quoting correctly;
+- use explicit text escapes and selected-dialect quoting correctly;
 - avoid unsupported required extensions; and
 - request conversion reports rather than assume XLSX or CSV fidelity.
 

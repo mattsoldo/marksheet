@@ -147,7 +147,7 @@ The core consists of:
 1. A format and formula-profile version.
 2. Workbook metadata and deterministic calculation settings.
 3. Ordered sheets with stable machine IDs and human labels.
-4. Sparse, A1-anchored CSV blocks.
+4. Sparse, A1-anchored comma (`csv`) or pipe (`pipe`) delimited blocks.
 5. Named tables with headers and structured references.
 6. Scalar values, including numbers, text, booleans, dates, and datetimes.
 7. A portable formula language with cell, range, sheet, table, and name
@@ -331,11 +331,12 @@ Marksheet is ready for a stable 1.0 when:
 
 ## 14. Open design questions
 
-Draft 0.1 intentionally leaves these decisions open for implementation feedback:
+Draft 0.1 retains `.ms` as the recommended filename extension (mirroring `.md`,
+with content-based `#!marksheet` and source-form detection disambiguating it
+from legacy `groff` manuscript files) and intentionally leaves these decisions
+open for implementation feedback:
 
-- whether `.ms` should remain the recommended extension despite its historical
-  use by `groff` manuscript files;
-- the exact breadth of the first portable formula-function set;
+- the exact breadth of future portable formula profiles beyond `portable-a1@1`;
 - the best lossless-edit representation and source-map API;
 - thresholds and packaging for extremely large workbooks; and
 - whether a future directory form should be a core packaging profile or an

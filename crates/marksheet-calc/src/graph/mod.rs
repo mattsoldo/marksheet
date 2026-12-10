@@ -270,13 +270,11 @@ impl DependencyGraph {
     }
 
     /// Iterates cells read by `cell` in stable key order.
-    #[must_use]
     pub fn dependencies_of(&self, cell: &CellKey) -> impl DoubleEndedIterator<Item = &CellKey> {
         self.forward.get(cell).into_iter().flatten()
     }
 
     /// Iterates formulas that directly read `cell`, in stable key order.
-    #[must_use]
     pub fn dependents_of(&self, cell: &CellKey) -> impl DoubleEndedIterator<Item = &CellKey> {
         self.reverse.get(cell).into_iter().flatten()
     }
